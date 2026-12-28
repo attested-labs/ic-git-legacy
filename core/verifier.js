@@ -90,6 +90,17 @@ const Verifier = (() => {
     // domain set on a site later is checked once it is listed here and a
     // package carries it.
     domains: { 'ic-git.com': 'ic-git' },
+    // Zones: domains every name under which is ic-git's to give out, so an
+    // extension covers them all and learns which site a name is from the
+    // site host that serves it. No name under a zone is pinned and none
+    // takes a release: a name is a site's when a site host (readSiteHost:
+    // the git canister its only controller, the recorded module) lists it
+    // in its certified /.well-known/ic-domains, which the git canister
+    // writes there only for a name the authority proved by the domain's
+    // DNS (docs/TENANCY.md, "Custom domains"). What says which host to
+    // ask is a hint from anywhere; the host's certificate is what counts.
+    // A zone's own name is pinned above, or not covered.
+    zones: ['ic-git.com'],
   };
   const GET_SELECTOR = '693ec85e'; // keccak256("get(string)")[..4], as in tools/verify.mjs
   const SITE_SUFFIX = '#site'; // provenance.rs::SITE_KEY_SUFFIX
@@ -98,6 +109,7 @@ const Verifier = (() => {
   const GIT_KEY = 'ic-git#git'; // keys.rs::GIT_CANISTER_KEY: what the git canister runs
   const SITE_HOST_KEY = 'ic-git#site-host'; // keys.rs::SITE_HOST_KEY: the module the git canister installs in a site host
   const WELL_KNOWN = '/.well-known/ic-git-site'; // ic_git_serve::host::WELL_KNOWN: what a site host says it serves
+  const HOST_DOMAINS = '/.well-known/ic-domains'; // ic_git_serve::host::DOMAINS: the domains a site host serves its site at, a line each
   // The NNS root canister: the one controller of the system canisters a page
   // may call (the ledgers, the cycles minting canister).
   const NNS_ROOT = 'r7inp-6aaaa-aaaaa-aaabq-cai';
@@ -909,11 +921,12 @@ function unverifiableSubresource(servedPath, body) {
     each.sort(cmpBytes);
     return sha256(concat(...each));
   }
-  // The site host's answer at /.well-known/ic-git-site, asked of it as a
-  // query and taken only as its certificate covers it.
-  async function wellKnown(o, canisterId) {
+  // One of a site host's own answers (WELL_KNOWN, HOST_DOMAINS), asked of
+  // it as a query and taken only as its certificate covers it: the status,
+  // the body, and the time of the certificate.
+  async function certifiedGet(o, canisterId, path) {
     const cid = principalBytes(canisterId);
-    const [res] = await query(o, 'http_request', httpGet(WELL_KNOWN), canisterId);
+    const [res] = await query(o, 'http_request', httpGet(path), canisterId);
     const status = field(res, 'status_code'), headers = field(res, 'headers'), body = field(res, 'body');
     if (!Array.isArray(headers) || !headers.every(h => Array.isArray(h) && typeof h[0] === 'string' && typeof h[1] === 'string') || !isBytes(body)) throw new Error('its answer is malformed');
     const one = name => { const h = headers.filter(([k]) => k.toLowerCase() === name); return h.length === 1 ? h[0][1] : null; };
@@ -944,12 +957,30 @@ function unverifiableSubresource(servedPath, body) {
     const covered = headers.map(([k, v]) => [k.toLowerCase(), v])
       .filter(([k]) => k !== 'ic-certificate' && (k === 'ic-certificateexpression' || named.includes(k)));
     const hash = await sha256(concat(await rih([...covered, [':ic-cert-status', status]]), await sha256(body)));
-    const at = lookup(witness, ['http_expr', ...WELL_KNOWN.split('/').filter(Boolean), '<$>', await sha256(te.encode(expr)), '', hash]);
-    if (at.status !== 'found') throw new Error(status === 404 ? 'it serves no commit' : 'its answer is not the one its certificate covers');
+    const at = lookup(witness, ['http_expr', ...path.split('/').filter(Boolean), '<$>', await sha256(te.encode(expr)), '', hash]);
+    if (at.status !== 'found') throw new Error(status === 404 && path === WELL_KNOWN ? 'it serves no commit' : 'its answer is not the one its certificate covers');
     if (status !== 200) throw new Error('its certified answer is ' + status);
+    return { body, time };
+  }
+  // What the site host says it serves: the repo, the commit, and the git
+  // canister that copied it.
+  async function wellKnown(o, canisterId) {
+    const { body, time } = await certifiedGet(o, canisterId, WELL_KNOWN);
     let info;
     try { info = JSON.parse(td.decode(body)); } catch (_) { throw new Error('its certified answer is not JSON'); }
     return { repo: info.repo, commit: info.commit, gitCanister: info.git_canister, time };
+  }
+  // The domains the site host serves its site at: its certified
+  // /.well-known/ic-domains, a name a line (host.rs `domains_file`). A
+  // line that is no domain as the host keeps one (`domain_form`) makes
+  // the whole answer no list: the host writes none.
+  const DOMAIN_FORM = /^(?=.{1,253}$)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/;
+  async function hostDomains(o, canisterId) {
+    const { body, time } = await certifiedGet(o, canisterId, HOST_DOMAINS);
+    const lines = td.decode(body).split('\n');
+    if (lines.pop() !== '') throw new Error('its certified list of domains is malformed');
+    if (lines.length > 8 || !lines.every(d => DOMAIN_FORM.test(d))) throw new Error('its certified list of domains is malformed');
+    return { domains: lines, time };
   }
 
   // The site host module, as the registry records it, against the module
@@ -1000,7 +1031,7 @@ function unverifiableSubresource(servedPath, body) {
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
     const checks = [];
     const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
-    const out = { canister: canisterId, siteHost: false, repo: null, commit: null, moduleHash: null, controllers: null, stale: false, checks };
+    const out = { canister: canisterId, siteHost: false, repo: null, commit: null, domains: [], moduleHash: null, controllers: null, stale: false, checks };
     const H1 = 'the git canister alone controls it (a site host)', H0 = 'it runs the site host module the registry records',
       H2 = 'its certified /.well-known/ic-git-site names the site it serves';
     const st = await readCanisterState(canisterId, o);
@@ -1022,7 +1053,23 @@ function unverifiableSubresource(servedPath, body) {
     if (typeof wk.repo !== 'string' || !wk.repo || typeof wk.commit !== 'string' || !/^[0-9a-f]{40}$/.test(wk.commit)) { check('H2', false, H2, 'it names no repo and commit'); return out; }
     if (Math.abs((o.now ?? Date.now()) - wk.time) > o.freshMs) out.stale = true;
     check('H2', true, H2, wk.repo + ' at ' + wk.commit.slice(0, 12));
-    return Object.assign(out, { siteHost: true, repo: wk.repo, commit: wk.commit });
+    Object.assign(out, { siteHost: true, repo: wk.repo, commit: wk.commit });
+    // The domains it serves that site at, by its certificate: what binds a
+    // name under a zone (DEFAULTS.zones) to this host's site. A list that
+    // cannot be read, or is as old as would make H2 stale, is no list:
+    // the host is a site host all the same, at its own address. With
+    // `domain`, that the list holds it is a check of its own.
+    let listed = null;
+    try {
+      const d = await hostDomains(o, canisterId);
+      if (Math.abs((o.now ?? Date.now()) - d.time) > o.freshMs) throw new Error('its certified list of domains is stale');
+      out.domains = d.domains;
+    } catch (e) { listed = e.message || String(e); }
+    if (typeof o.domain === 'string') {
+      const H3 = 'its certified /.well-known/ic-domains lists ' + o.domain;
+      check('H3', out.domains.includes(o.domain), H3, out.domains.includes(o.domain) ? 'the site ' + wk.repo + ' is served there' : listed || 'it lists ' + (out.domains.join(', ') || 'no domain'));
+    }
+    return out;
   }
 
   // --- backends: which canisters a verified page may call (docs/GOVERNANCE.md,
