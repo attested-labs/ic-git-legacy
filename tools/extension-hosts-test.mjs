@@ -372,6 +372,180 @@ await stepAsync('Chrome: a pinned page keeps the sandbox on the host, where its 
   for (const id of [101, domainRule.id]) assert.ok(gone.removeRuleIds.includes(id), 'unpin leaves rule ' + id);
 });
 
+// A worker that knows SITE_HOST as the site host of `repo`, and, with
+// `domain`, that the git canister names it for that repo: a pinned domain
+// of the repo's is then checked at it.
+const hosted = (file, names, repo, domain = false, store = {}) => {
+  const local = { siteHosts: { [SITE_HOST]: { repo, since: 1, cleared: true } }, clearedDomains: Object.keys(Verifier.DEFAULTS.domains),
+    ...(domain ? { repoHosts: { [repo]: { id: SITE_HOST, at: Date.now() } } } : {}) };
+  return load(file, names, store, { 'api.storage.local.get': k => (k in local ? { [k]: structuredClone(local[k]) } : {}) });
+};
+const [PINNED_DOMAIN, PINNED_REPO] = Object.entries(Verifier.DEFAULTS.domains)[0];
+
+await stepAsync('Chrome: a page other than the entrypoint is pinned by a rule of its own, at its address alone; a pinned domain\'s site at a site host is pinned at both', async () => {
+  const csp = r => r.action.responseHeaders.find(h => h.header === 'Content-Security-Policy');
+  const rules = async (log, fn) => {
+    log.length = 0;
+    await fn();
+    const calls = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules');
+    assert.equal(calls.length, 1, 'one change of the session rules');
+    return calls[0][1][0];
+  };
+  const HOSTED = 'https://' + SITE_HOST + '.icp0.io/';
+  {
+    const { w, log } = hosted('extension/background.js', ['pin', 'SiteHosts'], 'web');
+    await w.SiteHosts.ready;
+    const page = await rules(log, () => w.pin(104, SITE_HOST, 'web', P, 'earn/%5Bpool%5D/'));
+    assert.equal(page.addRules.length, 1);
+    assert.deepEqual([csp(page.addRules[0]).operation, csp(page.addRules[0]).value], ['append', P]);
+    for (const url of [HOSTED + 'earn/%5Bpool%5D/', 'https://u@' + SITE_HOST + '.icp0.io/earn/%5Bpool%5D/?x#y']) assert.ok(applies(page.addRules[0], url, 'main_frame'), url);
+    for (const url of [HOSTED, HOSTED + 'earn/', HOSTED + 'earn/%5Bpool%5D', HOSTED + 'earn/%5Bpool%5D/more', HOSTED + 'earn/%5bpool%5d/', HOSTED + 'x/earn/%5Bpool%5D/']) assert.ok(!applies(page.addRules[0], url, 'main_frame'), url + ' is pinned by another page\'s rule');
+    assert.ok(!applies(page.addRules[0], HOSTED + 'earn/%5Bpool%5D/', 'sub_frame'));
+  }
+  {
+    // The pinned domain's repo at a site host: the entrypoint and a page,
+    // each at the host's origin and at the domain.
+    const { w, log } = hosted('extension/background.js', ['pin', 'siteOf', 'SiteHosts'], PINNED_REPO, true);
+    await w.SiteHosts.ready;
+    assert.deepEqual(w.siteOf('https://' + PINNED_DOMAIN + '/earn/'), { host: SITE_HOST, repo: PINNED_REPO, domain: PINNED_DOMAIN, path: 'earn/', siteHost: true });
+    for (const [path, urls, not] of [['', ['/', '/index.html?q'], ['/earn/']], ['earn/', ['/earn/', '/earn/?q#f'], ['/', '/earn', '/earn/x']]]) {
+      const r = await rules(log, () => w.pin(105, SITE_HOST, PINNED_REPO, P, path));
+      assert.equal(r.addRules.length, 2, 'a rule at the host and one at the domain');
+      for (const origin of [HOSTED.slice(0, -1), 'https://' + PINNED_DOMAIN]) {
+        for (const u of urls) { const hit = r.addRules.filter(x => applies(x, origin + u, 'main_frame')); assert.equal(hit.length, 1, origin + u); assert.deepEqual([csp(hit[0]).operation, csp(hit[0]).value], ['append', P]); }
+        for (const u of not) assert.equal(r.addRules.filter(x => applies(x, origin + u, 'main_frame')).length, 0, origin + u);
+      }
+      assert.equal(r.addRules.filter(x => applies(x, 'https://' + git + '/site/' + PINNED_REPO + '/', 'main_frame')).length, 0, 'the git canister\'s host is pinned for a site checked at its site host');
+    }
+  }
+  {
+    // The pinned domain's repo on the git canister: a page other than the
+    // entrypoint is pinned at the domain alone.
+    const { w, log } = load('extension/background.js', ['pin', 'siteOf', 'SiteHosts']);
+    await w.SiteHosts.ready;
+    assert.deepEqual(w.siteOf('https://' + PINNED_DOMAIN + '/earn/'), { host: Verifier.DEFAULTS.git, repo: PINNED_REPO, domain: PINNED_DOMAIN, path: 'earn/' });
+    const r = await rules(log, () => w.pin(106, Verifier.DEFAULTS.git, PINNED_REPO, P, 'earn/'));
+    assert.equal(r.addRules.length, 1);
+    assert.ok(applies(r.addRules[0], 'https://' + PINNED_DOMAIN + '/earn/', 'main_frame'));
+    assert.equal(csp(r.addRules[0]).operation, 'append');
+    for (const url of ['https://' + PINNED_DOMAIN + '/', 'https://' + git + '/site/' + PINNED_REPO + '/earn/', 'https://' + git + '/site/' + PINNED_REPO + '/']) assert.ok(!applies(r.addRules[0], url, 'main_frame'), url);
+  }
+});
+
+await stepAsync('Chrome: when a pinned domain\'s repo is found at a site host, the rules its site on the git canister left at the domain go', async () => {
+  const store = { sites: {} };
+  const local = { clearedDomains: Object.keys(Verifier.DEFAULTS.domains) };
+  const { w, log } = load('extension/background.js', ['resolveRepo', 'keyOf', 'SiteHosts', 'domainsOf'], store, {
+    'api.storage.local.get': k => (k in local ? { [k]: structuredClone(local[k]) } : {}),
+    'api.storage.local.set': o => { Object.assign(local, structuredClone(o)); },
+    'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [], 'api.tabs.query': () => [],
+  });
+  await w.SiteHosts.ready;
+  const g = Verifier.DEFAULTS.git;
+  store.sites[w.keyOf(g, PINNED_REPO)] = { host: g, repo: PINNED_REPO, path: '', ruleId: 100 };
+  store.sites[w.keyOf(g, PINNED_REPO, 'earn/')] = { host: g, repo: PINNED_REPO, path: 'earn/', ruleId: 101 };
+  store.sites[w.keyOf(g, 'other')] = { host: g, repo: 'other', path: '', ruleId: 102 };
+  assert.deepEqual(w.domainsOf(g, PINNED_REPO), [PINNED_DOMAIN]);
+  Verifier.siteHostOf = async () => SITE_HOST;
+  Verifier.readSiteHost = async () => ({ siteHost: true, repo: PINNED_REPO, commit: 'c'.repeat(40), controllers: [g], checks: [] });
+  try {
+    log.length = 0;
+    await w.resolveRepo(PINNED_REPO, true);
+    assert.equal(w.SiteHosts.hostFor(PINNED_REPO), SITE_HOST);
+    assert.deepEqual(w.domainsOf(g, PINNED_REPO), []);
+    assert.deepEqual(w.domainsOf(SITE_HOST, PINNED_REPO), [PINNED_DOMAIN]);
+    const removed = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => a[0].removeRuleIds || []);
+    assert.deepEqual(removed.filter(id => id >= 1_000_000).sort(), [1_000_100, 1_000_101]);
+    // The same answer again changes nothing.
+    log.length = 0;
+    await w.resolveRepo(PINNED_REPO, true);
+    assert.equal(log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').length, 0);
+  } finally { delete Verifier.siteHostOf; delete Verifier.readSiteHost; }
+});
+
+await stepAsync('Chrome: a site keeps so many pages checked, the oldest going first with its rule; a rule id freed is used again', async () => {
+  const store = {};
+  const { w, log } = hosted('extension/background.js', ['record', 'keyOf', 'SiteHosts', 'PAGES'], 'web', false, store);
+  await w.SiteHosts.ready;
+  const r = { verified: true, policy: P, bytes: new TextEncoder().encode('<p>'), record: { commit: 'c'.repeat(40), bundleHash: 'b'.repeat(64) }, hash: 'a'.repeat(64), checks: [] };
+  const root = await w.record(SITE_HOST, 'web', r);
+  assert.deepEqual([root.path, root.ruleId, root.status], ['', 100, 'verified']);
+  const ids = [];
+  for (let i = 0; i < w.PAGES + 3; i++) ids.push((await w.record(SITE_HOST, 'web', r, 'p' + i + '/')).ruleId);
+  const kept = Object.values(store.sites);
+  assert.equal(kept.filter(s => s.path).length, w.PAGES, 'more pages are kept than the limit');
+  assert.ok(kept.some(s => !s.path && s.ruleId === 100), 'the entrypoint went with its pages');
+  assert.deepEqual(kept.filter(s => s.path).map(s => s.path).sort(), Array.from({ length: w.PAGES }, (_, i) => 'p' + (i + 3) + '/').sort(), 'the pages checked last are the ones kept');
+  assert.equal(new Set(kept.map(s => s.ruleId)).size, kept.length, 'two pages share a rule id');
+  assert.ok(Math.max(...ids) <= 100 + w.PAGES + 1, 'rule ids grow with every page checked: ' + Math.max(...ids));
+  const removed = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => (a[0].addRules || []).length ? [] : a[0].removeRuleIds);
+  for (const id of ids.slice(0, 3)) assert.ok(removed.includes(id), 'the rule of a page dropped (' + id + ') stays');
+  // A page checked again keeps its key and its rule.
+  const again = await w.record(SITE_HOST, 'web', r, 'p5/');
+  assert.equal(again.ruleId, store.sites[w.keyOf(SITE_HOST, 'web', 'p5/')].ruleId);
+  assert.equal(Object.values(store.sites).filter(s => s.path).length, w.PAGES);
+});
+
+await stepAsync('Chrome: at an origin of a site\'s own, a page moving its own address keeps OK anywhere there', async () => {
+  for (const [name, mk, base, key] of [
+    ['a site host', () => hosted('extension/background.js', ['moved', 'given', 'keyOf', 'SiteHosts'], 'web'), 'https://' + SITE_HOST + '.icp0.io/', w => w.keyOf(SITE_HOST, 'web', 'earn/')],
+    ['a pinned domain', () => load('extension/background.js', ['moved', 'given', 'keyOf', 'SiteHosts']), 'https://' + PINNED_DOMAIN + '/', w => w.keyOf(Verifier.DEFAULTS.git, PINNED_REPO)],
+    ['a pinned domain at a site host', () => hosted('extension/background.js', ['moved', 'given', 'keyOf', 'SiteHosts'], PINNED_REPO, true), 'https://' + PINNED_DOMAIN + '/', w => w.keyOf(SITE_HOST, PINNED_REPO, 'a')],
+  ]) {
+    const { w, log } = mk();
+    await w.SiteHosts.ready;
+    w.given.set(7, { key: key(w), navStart: 1, written: true });
+    log.length = 0;
+    for (const url of [base, base + 'borrow', base + 'earn/%5Bpool%5D/?a=1#b', base + 'x/y/z.html', base + 'index.html']) await w.moved(7, { url }, { url });
+    assert.ok(w.given.has(7), name + ': a move within the origin took the verdict back');
+    assert.equal(lastBadge(log, 7), null, name + ': the badge changed');
+    // Leaving the origin is a load, and the verdict goes.
+    await w.moved(7, { url: 'https://example.com/' }, { url: 'https://example.com/' });
+    assert.ok(!w.given.has(7), name + ': a load elsewhere kept the verdict');
+  }
+  // After a restart the tab's OK is known from storage, by its page's key.
+  const store = {};
+  let { w } = hosted('extension/background.js', ['moved', 'given', 'keyOf', 'shown', 'SiteHosts'], 'web', false, store);
+  await w.SiteHosts.ready;
+  await w.shown.set(7, w.keyOf(SITE_HOST, 'web', 'earn/'));
+  const again = hosted('extension/background.js', ['moved', 'shown', 'SiteHosts'], 'web', false, store);
+  await again.w.SiteHosts.ready;
+  again.log.length = 0;
+  await again.w.moved(7, { url: 'https://' + SITE_HOST + '.icp0.io/borrow' }, { url: 'https://' + SITE_HOST + '.icp0.io/borrow' });
+  assert.equal(lastBadge(again.log, 7), null, 'after a restart, a move within the origin changed the badge');
+  assert.ok(await again.w.shown.get(7), 'after a restart, a move within the origin took the verdict back');
+});
+
+await stepAsync('Firefox: at an origin of a site\'s own, a page moving its own address keeps OK anywhere there', async () => {
+  for (const [name, mk, base] of [
+    ['a site host', () => hosted('extension-firefox/background.js', ['moved', 'results', 'SiteHosts'], 'web'), 'https://' + SITE_HOST + '.icp0.io/'],
+    ['a pinned domain', () => load('extension-firefox/background.js', ['moved', 'results', 'SiteHosts']), 'https://' + PINNED_DOMAIN + '/'],
+    ['a pinned domain at a site host', () => hosted('extension-firefox/background.js', ['moved', 'results', 'SiteHosts'], PINNED_REPO, true), 'https://' + PINNED_DOMAIN + '/'],
+  ]) {
+    const { w, log } = mk();
+    await w.SiteHosts.ready;
+    w.results.set(7, { url: base + 'earn/', status: 'verified', site: { repo: 'web' } });
+    log.length = 0;
+    for (const url of [base, base + 'borrow', base + 'earn/%5Bpool%5D/?a=1#b', base + 'x/y/z.html']) await w.moved(7, { url });
+    assert.ok(w.results.has(7), name + ': a move within the origin took the verdict back');
+    assert.equal(lastBadge(log, 7), null, name + ': the badge changed');
+    await w.moved(7, { url: 'https://example.com/' });
+    assert.ok(!w.results.has(7), name + ': a load elsewhere kept the verdict');
+  }
+});
+
+await stepAsync('Firefox: a page other than the entrypoint is held and checked by its own path, against its own bytes', async () => {
+  const src = read('extension-firefox/background.js');
+  assert.match(src, /const \{ host, repo, path \} = at;\n\s+if \(!own\(at\) && await allowed\(d\.tabId, keyOf\(host, repo\)\)\) \{ settle\(d, 'allowed', \{ repo \}\); return bytes; \}\n\s+const site = \(await load\(\)\)\[keyOf\(host, repo, path\)\];/, 'decide() does not read the page\'s own state');
+  assert.match(src, /await sha256\(bytes\) === \(site\.hash \|\| site\.bundleHash\)/, 'decide() does not compare what arrived with the page\'s own hash');
+  assert.match(src, /const mine = await check\(host, repo, bytes, path\)/, 'what arrived is not checked as the page at its path');
+  assert.match(src, /site = await verifySite\(host, repo, path\)/, 'the headers listener does not check the page at its path');
+  const { w } = hosted('extension-firefox/background.js', ['entryUrl', 'keyOf', 'SiteHosts'], 'web');
+  await w.SiteHosts.ready;
+  assert.equal(w.entryUrl(SITE_HOST, 'web', 'earn/'), 'https://' + SITE_HOST + '.icp0.io/earn/');
+  assert.notEqual(w.keyOf(SITE_HOST, 'web', 'earn/'), w.keyOf(SITE_HOST, 'web'));
+});
+
 await stepAsync('Chrome: "open anyway" on the host sets the sandbox, not no policy at all', async () => {
   const { w, log } = load('extension/background.js', ['allow']);
   await w.allow(7, Verifier.DEFAULTS.git, 'a');

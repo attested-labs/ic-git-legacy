@@ -52,9 +52,20 @@
 // A site may also be served at a domain of its own, a whole origin. The
 // domains the core pins (Verifier.DEFAULTS.domains) are covered as the
 // hosts are: a pinned domain's entrypoint is that site's, checked as the
-// git canister serves it on its own host, and what the tab shows comes
-// from there, never from the domain, whose DNS anyone who holds it can
-// point anywhere. Every other page at the domain is covered by no record.
+// git canister serves it on its own host -- or, when the site has a site
+// host, as that host serves it at its own origin (SiteHosts.hostFor) --
+// and what the tab shows comes from there, never from the domain, whose
+// DNS anyone who holds it can point anywhere.
+//
+// At an origin of a site's own (a pinned domain, a site host) every
+// address is a page of the site if the recorded commit holds an HTML page
+// for it: the file at that path, a directory's index.html, or the
+// bundle's 200.html, which the serving answers every other address with
+// (Verifier.verify with `path`). Each is checked and pinned as the
+// entrypoint is, under a policy of its own, the first time a tab loads
+// it. A page that moves its own address within its origin
+// (history.pushState, as an app's router does) loads nothing: the checked
+// page is still the one running, and its verdict stands.
 // Three things of the domain's are never taken: a service worker there
 // (one registered before this package covered the domain, which would
 // answer the page's requests itself), "open anyway", and the headers the
@@ -66,6 +77,7 @@
 // checked where it is: verify with `siteHost`, which reads the repo from
 // the host's certified answer, the page from the host, and the objects
 // from the git canister. What the tab shows is still the bytes checked.
+// Its other pages are checked as its root is (above).
 // Its rules are dynamic (SiteHosts.rules), its content scripts registered
 // (SiteHosts.cover), and rules.json's rule 18 runs no script on a page
 // that says it is an ic-git site at a host not yet known, until the
@@ -91,9 +103,32 @@ const isSiteHost = host => !HOSTS.includes(host);
 // A page at an origin of its own: a pinned domain's, or a site host's.
 const own = at => Boolean(at && (at.domain || at.siteHost));
 const originOf = host => 'https://' + host + '.raw.icp0.io';
-// The pinned domains, each the site of one repo on the git canister.
-const DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo, host: Verifier.DEFAULTS.git }));
-const domainsOf = (host, repo) => DOMAINS.filter(d => d.host === host && d.repo === repo).map(d => d.domain);
+// The pinned domains, each the site of one repo. Where its page is
+// checked: at the repo's site host, when the git canister names one and
+// it is known for that repo's (SiteHosts.resolve); else on the git
+// canister's own host.
+const DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
+const hostOfDomain = d => SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
+const domainsOf = (host, repo) => DOMAINS.filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => d.domain);
+// The pinned domain a URL is at, or undefined.
+const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS.find(d => o === 'https://' + d.domain); } catch (_) { return undefined; } };
+// Before a URL at a pinned domain is read as a site's (siteOf): which
+// host its repo has, asked if it is not known or the answer is old.
+const settled = async href => { await SiteHosts.ready; const d = domainAt(href); if (d) await resolveRepo(d.repo); };
+// Ask which host a pinned domain's repo has (again, with `force`). When
+// the answer changes, the domain is another site's in state from then on
+// (the site on the other host), and the rules the site it was pinned for
+// left at the domain go: two pinned policies there would each refuse the
+// other's scripts.
+async function resolveRepo(repo, force) {
+  const was = SiteHosts.hostFor(repo);
+  const now = await SiteHosts.resolve(repo, force).catch(() => was);
+  if (now === was) return;
+  await exclusive(async () => {
+    const stale = Object.values(await load()).filter(s => s.repo === repo && s.ruleId && !domainsOf(s.host, s.repo).length).map(s => DOMAIN_RULE_BASE + s.ruleId);
+    if (stale.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: stale });
+  });
+}
 // The registry is read through both; they must return the same answer.
 const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];
 const REFRESH_MINUTES = 10;
@@ -139,51 +174,67 @@ const twoRpcs = {
 const load = async () => (await chrome.storage.session.get('sites')).sites || {};
 const save = async sites => chrome.storage.session.set({ sites });
 
-// The entrypoint of a repo's site, as a DNR regex: /site/<repo>/ or its
-// index.html, and the root of each domain pinned to it, with any query and
-// fragment (a navigation's URL is matched with its fragment on). Other
-// paths under /site/, and at a domain, are covered by no record and keep
-// the static policy.
+// A page of a repo's site, as a DNR regex. The entrypoint (`path` empty):
+// /site/<repo>/ or its index.html, and the root of each domain pinned to
+// it. Another page, at an origin of the site's own: that path there, as
+// the URL spells it. Either with any query and fragment (a navigation's
+// URL is matched with its fragment on). Other paths under /site/ are
+// covered by no record and keep the static policy, as does an address at
+// an origin of a site's own until its page is checked.
 const escape = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-// A site's entrypoint: under /site/ on a host, or a site host's root.
-const siteUrl = (host, repo) => isSiteHost(host) ? SiteHosts.origin(host) + '/' : originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
+// A site's page: under /site/ on a host, or at a site host's own origin.
+const siteUrl = (host, repo, path = '') => (isSiteHost(host) ? SiteHosts.origin(host) + '/' : originOf(host) + '/site/' + encodeURIComponent(repo) + '/') + path;
 // A user name in the URL is no part of the origin, so it is allowed, as
 // siteOf allows it. Without `domains`, the site's host only.
-const entryRegexOf = urls => '^https://([^/?#@]*@)?(' + urls
-  .map(u => escape(u.replace(/^https:\/\//, ''))).join('|') + ')(index\\.html)?(\\?[^#]*)?(#.*)?$';
-const entryRegex = (host, repo, domains = true) => entryRegexOf([siteUrl(host, repo), ...(domains ? domainsOf(host, repo) : []).map(d => 'https://' + d + '/')]);
-// A rule for one site's entrypoint. Case matters (DNR's default is that it
+const entryRegexOf = (urls, path = '') => '^https://([^/?#@]*@)?(' + urls
+  .map(u => escape(u.replace(/^https:\/\//, ''))).join('|') + ')' + (path ? escape(path) : '(index\\.html)?') + '(\\?[^#]*)?(#.*)?$';
+const entryRegex = (host, repo, domains = true, path = '') => entryRegexOf([siteUrl(host, repo), ...(domains ? domainsOf(host, repo) : []).map(d => 'https://' + d + '/')], path);
+// A rule for one page of a site. Case matters (DNR's default is that it
 // does not): /site/Foo/ and /site/foo/ are different sites to siteOf.
-const entryCondition = (host, repo, domains = true) => ({ regexFilter: entryRegex(host, repo, domains), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
-// The roots of the domains pinned to a site, and nothing on its host.
-const domainCondition = (host, repo) => ({ regexFilter: entryRegexOf(domainsOf(host, repo).map(d => 'https://' + d + '/')), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
-// A site's key in state: its host and repo.
-const keyOf = (host, repo) => host + '/' + repo;
+const entryCondition = (host, repo, domains = true, path = '') => ({ regexFilter: entryRegex(host, repo, domains, path), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
+// That page at the domains pinned to a site, and nothing on its host.
+const domainCondition = (host, repo, path = '') => ({ regexFilter: entryRegexOf(domainsOf(host, repo).map(d => 'https://' + d + '/'), path), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
+// A page's key in state: its site's (host and repo), and for a page other
+// than the entrypoint its path after a line feed, which no URL's path
+// holds. siteKey: the site's part of it.
+const keyOf = (host, repo, path = '') => host + '/' + repo + (path ? '\n' + path : '');
+const siteKey = key => key.split('\n')[0];
 
-// Which site a URL is the entrypoint of -- { host, repo, domain } -- or
-// null. A pinned domain's root is its site's entrypoint, the same site as
-// on the git canister's host, with the same checked state; `domain` says
-// the page is at the domain. A known site host's root is its site's, a
-// site of its own (`siteHost`; its host is the site host's id). Reads the
-// known site hosts: after SiteHosts.ready.
+// Which page of which site a URL is -- { host, repo, path, domain,
+// siteHost } -- or null. `path` is empty for the entrypoint. On the two
+// hosts only a site's entrypoint is a page of it. A pinned domain's pages
+// are its site's, the same site as on the host that serves it (the git
+// canister's, or the repo's site host: `siteHost`), with the same checked
+// state; `domain` says the page is at the domain. A known site host's
+// pages are its site's, a site of its own (`siteHost`; its host is the
+// site host's id). Reads the known site hosts, and which of the pinned
+// domains' repos have one: after SiteHosts.ready, and for a URL at a
+// pinned domain after settled().
 function siteOf(href) {
   if (SiteHosts.covers(href)) return SiteHosts.at(href);
   try {
     const u = new URL(href);
     const d = DOMAINS.find(d => u.origin === 'https://' + d.domain);
-    if (d) return /^\/(index\.html)?$/.test(u.pathname) ? { host: d.host, repo: d.repo, domain: d.domain } : null;
+    if (d) {
+      const path = SiteHosts.pagePath(u.pathname), host = hostOfDomain(d);
+      return path === null ? null : { host, repo: d.repo, domain: d.domain, path, ...(isSiteHost(host) ? { siteHost: true } : {}) };
+    }
     const host = HOSTS.find(h => u.origin === originOf(h));
     if (!host) return null;
     const m = /^\/site\/([^/]+)\/(index\.html)?$/.exec(u.pathname);
-    return m ? { host, repo: decodeURIComponent(m[1]) } : null;
+    return m ? { host, repo: decodeURIComponent(m[1]), path: '' } : null;
   } catch (_) { return null; } // not a URL, or a malformed escape
 }
 
-// Session rule ids: one per site, from 100 up, remembered in state.
+// Session rule ids: one per page, the lowest free from 100 up (below the
+// backends' base), remembered in state.
 function ruleIdFor(sites, key) {
   if (sites[key] && sites[key].ruleId) return sites[key].ruleId;
-  const used = Object.values(sites).map(s => s.ruleId || 0);
-  return Math.max(99, ...used) + 1;
+  const used = new Set(Object.values(sites).map(s => s.ruleId || 0));
+  let id = 100;
+  while (used.has(id)) id++;
+  if (id >= BACKEND_RULE_BASE) throw new Error('no rule id is free for another page');
+  return id;
 }
 
 // The pinned policy. On the host, with the canister's sandbox, in place
@@ -203,11 +254,14 @@ function ruleIdFor(sites, key) {
 // a higher-priority rule has appended to (docs/EXTENSION.md,
 // "Measurements", 23). A Content-Security-Policy-Report-Only header is
 // another header, which no rule here names.
-async function pin(ruleId, host, repo, policy) {
+async function pin(ruleId, host, repo, policy, path = '') {
   const csp = (operation, value) => ({ type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation, value }] });
-  const addRules = [{ id: ruleId, priority: PINNED_PRIORITY, action: isSiteHost(host) ? csp('append', policy) : csp('set', sandboxed(policy)), condition: entryCondition(host, repo, false) }];
+  const addRules = [];
+  // On the two hosts a site has one page, its entrypoint: a pinned
+  // domain's other pages are pinned at the domain alone.
+  if (isSiteHost(host) || !path) addRules.push({ id: ruleId, priority: PINNED_PRIORITY, action: isSiteHost(host) ? csp('append', policy) : csp('set', sandboxed(policy)), condition: entryCondition(host, repo, false, path) });
   if (domainsOf(host, repo).length) {
-    addRules.push({ id: DOMAIN_RULE_BASE + ruleId, priority: PINNED_PRIORITY, action: csp('append', policy), condition: domainCondition(host, repo) });
+    addRules.push({ id: DOMAIN_RULE_BASE + ruleId, priority: PINNED_PRIORITY, action: csp('append', policy), condition: domainCondition(host, repo, path) });
   }
   await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId, DOMAIN_RULE_BASE + ruleId], addRules });
 }
@@ -309,13 +363,13 @@ const exclusive = fn => {
 // Full check: registry record, served bytes, object walk, reference scan,
 // the policy to pin, and the backends the page may call -- all as `host`
 // serves the site. Concurrent callers for one site share one run.
-function verifySite(host, repo) {
-  const key = keyOf(host, repo);
+function verifySite(host, repo, path = '') {
+  const key = keyOf(host, repo, path);
   if (inFlight.has(key)) return inFlight.get(key);
   const run = (async () => {
     // At a site host, the repo it serves is its own certified word, and
     // must be the one it was learned with.
-    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(isSiteHost(host) ? { siteHost: host } : { host }) };
+    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
     const r = await Verifier.verify(opts);
     // The backends only matter for a page that will run: a page that failed
     // runs nothing, and its stop page should say why it failed, not what
@@ -329,27 +383,37 @@ function verifySite(host, repo) {
       r.allowedBackends = be.allowed;
       r.warning = be.warning;
     }
-    return exclusive(() => record(host, repo, r));
+    return exclusive(() => record(host, repo, r, path));
   })();
   inFlight.set(key, run);
   run.finally(() => inFlight.delete(key)).catch(() => {});
   return run;
 }
 
-// Pin (or unpin) what a full check found and store it.
-async function record(host, repo, r) {
+// Pin (or unpin) what a full check found and store it. A site's pages
+// other than its entrypoint are kept up to PAGES of them: past that the
+// one checked longest ago goes, its rule with it, and is checked again
+// when a tab next loads it.
+const PAGES = 16;
+async function record(host, repo, r, path = '') {
   const sites = await load();
-  const key = keyOf(host, repo);
+  const key = keyOf(host, repo, path);
+  if (path) {
+    const others = Object.entries(sites).filter(([k, s]) => k !== key && s.path && siteKey(k) === keyOf(host, repo)).sort((a, b) => a[1].checkedAt - b[1].checkedAt);
+    for (const [k, s] of others.slice(0, Math.max(0, others.length - PAGES + 1))) { await unpin(s.ruleId); delete sites[k]; }
+  }
   const ruleId = ruleIdFor(sites, key);
   const site = {
-    host, repo, ruleId, checkedAt: Date.now(),
-    commit: r.record && r.record.commit, bundleHash: r.record && r.record.bundleHash,
+    host, repo, path, ruleId, checkedAt: Date.now(),
+    // `hash`: the page's own bytes, which for the entrypoint is the
+    // record's bundleHash.
+    commit: r.record && r.record.commit, bundleHash: r.record && r.record.bundleHash, hash: r.hash || null,
     checks: r.checks, via: r.via, policyError: r.policyError || null,
     backends: r.backends || [], allowedBackends: r.allowedBackends || [], warning: r.warning || '',
   };
   if (r.verified && r.policy) {
     const was = sites[key];
-    await pin(ruleId, host, repo, r.policy);
+    await pin(ruleId, host, repo, r.policy, path);
     site.status = 'verified';
     // A page loaded before this moment ran under an older rule (or none).
     site.pinnedAt = was && was.status === 'verified' && was.policy === r.policy ? was.pinnedAt : Date.now();
@@ -365,18 +429,18 @@ async function record(host, repo, r) {
   return site;
 }
 
-// Quick check on every visit: is the entrypoint still the recorded bytes?
-// If not -- a redeploy, a new record, or something rewriting the page on
-// its way here -- run the full check again.
+// Quick check on every visit: is the page still the checked bytes? If not
+// -- a redeploy, a new record, or something rewriting the page on its way
+// here -- run the full check again.
 async function recheck(site) {
   try {
-    const res = await fetch(siteUrl(site.host, site.repo), { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(siteUrl(site.host, site.repo, site.path), { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
     const bytes = new Uint8Array(await res.arrayBuffer());
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), x => x.toString(16).padStart(2, '0')).join('');
     // Served from the site's host still: a redirect means it moved.
-    if (res.ok && !res.redirected && hash === site.bundleHash) return site;
+    if (res.ok && !res.redirected && hash === (site.hash || site.bundleHash)) return site;
   } catch (_) { /* fall through to the full check */ }
-  return verifySite(site.host, site.repo);
+  return verifySite(site.host, site.repo, site.path);
 }
 
 // --- tabs: what each one is showing ---
@@ -438,9 +502,11 @@ const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
 // watched and a verdict no longer about it is taken back:
 // - at an origin of ours, a page that loads reports itself (content.js) and
 //   visit() answers it; what is left is a page moving its own address,
-//   which keeps OK only at the same site's entrypoint (another query or
-//   fragment) -- elsewhere, at another site's address above all, the page
-//   still running is not the one that was checked for it;
+//   which keeps OK at an address of the same site: on the two hosts its
+//   entrypoint alone (another query or fragment), at an origin of the
+//   site's own any address there, since the page still running is the
+//   checked one and the whole origin is its site's. At another site's
+//   address the page still running is not the one checked for it;
 // - anywhere else (an address this package may not even see) the verdict
 //   of the page before says nothing, and is cleared.
 // The page keeps its backend rules: it is still the page they were judged
@@ -477,9 +543,9 @@ async function moved(tabId, info, tab) {
   if (!g && given.has(tabId)) return;
   if (ours(href)) {
     const at = siteOf(href);
-    if (key && !(at && keyOf(at.host, at.repo) === key)) {
+    if (key && !(at && keyOf(at.host, at.repo) === siteKey(key))) {
       forget(tabId);
-      badge(tabId, 'moved', { repo: key.slice(key.indexOf('/') + 1) });
+      badge(tabId, 'moved', { repo: siteKey(key).slice(key.indexOf('/') + 1) });
     }
     return;
   }
@@ -526,7 +592,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     return { status: 'failed', site: summary(site, true) };
   }
   if (at === null) { badge(tabId, 'uncovered'); await tabRules(tabId, null, []); return { status: 'uncovered' }; }
-  const { host, repo } = at, key = keyOf(host, repo);
+  const { host, repo, path } = at, key = keyOf(host, repo, path);
   // What the tab may hear of the site: at a pinned domain or a site host,
   // never "open anyway", which would run there what no record attests.
   const sum = site => summary(site, own(at));
@@ -567,9 +633,9 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     // This tab's calls: the site's judged backends, before the page runs.
     await tabRules(tabId, key, known.allowedBackends || []);
     const fresh = Date.now() - known.checkedAt < REFRESH_MINUTES * 60_000;
-    (fresh ? recheck(known) : verifySite(host, repo)).then(async site => {
+    (fresh ? recheck(known) : verifySite(host, repo, path)).then(async site => {
       const g = given.get(tabId);
-      if (site.status !== 'verified' || site.policy !== known.policy || site.bundleHash !== known.bundleHash) {
+      if (site.status !== 'verified' || site.policy !== known.policy || site.bundleHash !== known.bundleHash || site.hash !== known.hash) {
         forget(tabId);
         tell(tabId, { type: 'result', status: site.status, reload: true, site: sum(site) });
       } else {
@@ -587,7 +653,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
   // too), or stop.
   badge(tabId, 'checking', { repo });
   await tabRules(tabId, null, []);
-  verifySite(host, repo).then(async site => {
+  verifySite(host, repo, path).then(async site => {
     const reload = site.status === 'verified';
     // The tab's rules before the reload: its first call is already allowed.
     if (reload) await tabRules(tabId, key, site.allowedBackends || []);
@@ -601,8 +667,8 @@ async function visit(tabId, href, navStart, contentType, controlled) {
 // it could not. Only now does a verified page's badge say OK, and only if
 // those bytes are still the tab's answer and the site still in the state
 // they were given under.
-async function written(tabId, host, repo, ok, navStart, ownOrigin) {
-  const key = keyOf(host, repo);
+async function written(tabId, host, repo, ok, navStart, ownOrigin, path = '') {
+  const key = keyOf(host, repo, path);
   if (!ok) {
     // The tab shows the stop page: it may call nothing.
     forget(tabId);
@@ -686,17 +752,23 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab && sender.tab.id;
   if (tabId === undefined) return false;
   // Which sites are site hosts is in storage, read once a worker starts.
-  SiteHosts.ready.then(() => {
+  const where = msg.type === 'visit' || msg.type === 'written' ? msg.url : sender.url;
+  settled(where).then(() => {
     // A visit names its site by URL, and so does the report that its page
     // was written (the page's code may since have changed the address); the
     // other messages name a repo, on the host of the page that sends them.
-    const at = siteOf(msg.type === 'visit' || msg.type === 'written' ? msg.url : sender.url);
+    const at = siteOf(where);
     const here = at && (msg.type === 'visit' || at.repo === msg.repo) ? at : null;
     const work = msg.type === 'visit' ? visit(tabId, msg.url, msg.navStart, msg.contentType, msg.controlled === true)
       : !here ? Promise.reject(new Error('this page is no site\'s entrypoint'))
-      : msg.type === 'written' ? written(tabId, here.host, here.repo, msg.ok === true, msg.navStart, own(here))
+      : msg.type === 'written' ? written(tabId, here.host, here.repo, msg.ok === true, msg.navStart, own(here), here.path)
       : msg.type === 'allow' ? (own(here) ? Promise.reject(new Error('no page at an origin of its own is opened unchecked')) : allow(tabId, here.host, here.repo).then(() => ({ ok: true })))
-      : msg.type === 'retry' ? verifySite(here.host, here.repo).then(site => ({ status: site.status, site: summary(site, own(here)) }))
+      // "Check again", at a pinned domain: where its site is served is asked
+      // again first, since that may be what changed.
+      : msg.type === 'retry' ? (here.domain ? resolveRepo(here.repo, true) : Promise.resolve()).then(() => {
+        const now = siteOf(where) || here;
+        return verifySite(now.host, now.repo, now.path).then(site => ({ status: site.status, site: summary(site, own(now)) }));
+      })
       : Promise.resolve({ error: 'unknown message' });
     const repo = msg.repo || (at && at.repo) || undefined;
     return work.then(reply, e => reply({ status: 'failed', site: { repo, checks: [{ id: 'X', ok: false, label: 'check the site', detail: e.message }] } }));
@@ -740,5 +812,9 @@ chrome.alarms.get('refresh').then(a => { if (!a) chrome.alarms.create('refresh',
 chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'refresh') return;
   await SiteHosts.reread().catch(() => {});
-  for (const site of Object.values(await load())) await verifySite(site.host, site.repo).catch(() => {});
+  // Which of the pinned domains' repos have a site host: asked again.
+  for (const repo of new Set(DOMAINS.map(d => d.repo))) await resolveRepo(repo, true);
+  // Each site's entrypoint. Its other pages are checked again when a tab
+  // next loads one (visit), which is when it matters.
+  for (const site of Object.values(await load())) if (!site.path) await verifySite(site.host, site.repo).catch(() => {});
 });
