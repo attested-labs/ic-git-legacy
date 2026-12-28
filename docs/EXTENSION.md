@@ -218,8 +218,11 @@ is:
   its slash, its `index.html`; and for an address with no file, the
   bundle's `200.html`, which the serving answers every miss with
   (docs/LARGE_SITES.md, section 4). With no `200.html`, an address with
-  no file is no page. `tools/e2e-local.sh` holds this to what a real
-  site host serves.
+  no file is no page. A file is read only once it is known to be the
+  page: one on the way to an address, or one that is no HTML page, is
+  told from a directory by its tree's mode and not fetched (it may be
+  larger than a query answers). `tools/e2e-local.sh` holds this to what
+  a real site host serves.
 - **Checked as the entrypoint is.** The file is read from the git
   canister's objects, each checked against its SHA-1 on the way from
   the recorded commit, and compared with what was served (check D);

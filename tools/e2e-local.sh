@@ -1160,10 +1160,10 @@ const rootKey = st.subarray(at + 2, at + 2 + 133).toString('hex');
 // bundleHash, updatedAt), as the contract's get() answers.
 // And for a key that ends in #site, the site's: the commit it serves and
 // the sha256 of its entrypoint.
-const SITE = Buffer.from('#site').toString('hex');
+const SITE = Buffer.from('#site').toString('hex'), HOST_KEY = Buffer.from('#site-host').toString('hex');
 const registry = hash => ({ providerOnly: true, providerName: 'the stand-in registry', provider: { request: async ({ method, params }) =>
   method === 'eth_chainId' ? '0x' + V.DEFAULTS.chainId.toString(16)
-    : params[0].data.includes(SITE) ? '0x' + tip.padEnd(64, '0') + entry + '1'.padStart(64, '0')
+    : params[0].data.includes(SITE) && !params[0].data.includes(HOST_KEY) ? '0x' + tip.padEnd(64, '0') + entry + '1'.padStart(64, '0')
     : '0x' + 'c'.repeat(40).padEnd(64, '0') + hash + '1'.padStart(64, '0') } });
 const say = r => r.siteHost ? 'site host ' + r.repo + ' ' + r.commit : 'not: ' + r.checks.filter(c => !c.ok).map(c => c.id + ' ' + c.detail).join('; ');
 console.log(say(await V.readSiteHost(sh, { icApi: api, rootKey, git, ...registry(module) })));
@@ -1176,8 +1176,22 @@ console.log('another module recorded: ' + say(foreign));
 // serves it -- the root, the 200.html for an address with no file and for
 // a directory with no index.html, the 200.html by its own name -- and
 // takes a script for no page.
+// node's fetch does not resolve a name under .localhost, so the host's
+// pages are asked of the gateway at its address, with the host's name in
+// the Host header, as curl asks above.
+const base = 'http://' + sh + '.localhost:' + port + '/';
+const { request } = await import('node:http');
+const viaGateway = (url, init) => !url.startsWith(base) ? fetch(url, init) : new Promise((resolve, reject) => {
+  const req = request({ host: '127.0.0.1', port, path: '/' + url.slice(base.length), headers: { host: sh + '.localhost:' + port } }, res => {
+    const parts = [];
+    res.on('data', c => parts.push(c));
+    res.on('end', () => { const b = Buffer.concat(parts); resolve({ ok: res.statusCode === 200, status: res.statusCode, redirected: false, url: '', arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) }); });
+  });
+  req.on('error', reject);
+  req.end();
+});
 const page = async path => {
-  const r = await V.verify({ siteHost: sh, siteHostUrl: 'http://' + sh + '.localhost:' + port + '/', path, icApi: api, rootKey, git, ...registry(module) });
+  const r = await V.verify({ siteHost: sh, siteHostUrl: base, fetch: viaGateway, path, icApi: api, rootKey, git, ...registry(module) });
   const bad = r.checks.find(c => !c.ok);
   return '/' + (path || '') + ' ' + (r.verified ? 'verified ' + r.path : 'refused ' + bad.id + ' ' + bad.detail) + ' [' + r.checks.map(c => c.id).join(' ') + ']';
 };
@@ -1190,7 +1204,9 @@ EOF
   expect "  ...its root verifies there, as the extensions check it" "$(flat "$OUT")" 'page / verified index.html \[H1 H0 H2 R B D E\]'
   expect "  ...a deep link verifies as the 200.html the host answers it with" "$(flat "$OUT")" 'page /deep/link verified 200.html \[H1 H0 H2 R B P D E\]'
   expect "  ...a directory with no index.html too" "$(flat "$OUT")" 'page /%5Bpool%5D/ verified 200.html \['
-  expect "  ...and the 200.html by its own name, and an address under a file" "$(flat "$OUT")" 'page /200.html verified 200.html \[.*page /main.js/x verified 200.html \['
+  PAGES=$(printf '%s\n' "$OUT" | grep '^page ' || true)
+  expect "  ...and the 200.html by its own name" "$PAGES" '^page /200.html verified 200.html \['
+  expect "  ...and an address under a file" "$(printf '%s\n' "$OUT" | grep -A3 '^page /main.js/x' || printf '%s\n' "$OUT" | tail -5)" '^page /main.js/x verified 200.html \['
   expect "  ...a script of the commit is no page" "$(flat "$OUT")" 'page /%5Bpool%5D/layout.js refused P it is \[pool\]/layout.js, which is no HTML page'
 fi
 expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'

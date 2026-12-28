@@ -100,7 +100,7 @@
   ended (audit 2026-12-21, medium; loader/index.html outside the core
   also checks the parsed result).
 
-1.6.0 3fc238fd201138681e193436d4bb91a4290113aca616bb8e9f04136efef8f78c 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+1.6.0 bc399752e3fe3d59bd029b9361f2da461a73d7073f7f365541f67e9859abb0df 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
   verify({ path }) checks a page of a site other than its root, at the
   site's host or its site host: `path` is the address under the root as
   a URL spells it. The page is the file the serving answers that
@@ -118,3 +118,6 @@
   the id only as readSiteHost or verify({ siteHost, repo }) confirms
   it. The Candid reader takes nat64 and principal.
   Check E accepts and refuses the same pages as 1.5.0.
+  A file is read only once it is known to be the page: a file on the
+  way to an address, or one that is no HTML page, is told from a
+  directory by its tree's mode and never fetched.

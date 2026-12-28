@@ -1203,11 +1203,14 @@ function unverifiableSubresource(servedPath, body) {
     if (o.objects) o.objects.set(oid, out);
     return out;
   }
-  function entry(tree, name) {
+  function entry(tree, name, mode) {
     for (let i = 0; i < tree.length;) {
       const sp = tree.indexOf(0x20, i), nul = sp < 0 ? -1 : tree.indexOf(0, sp);
       if (nul < 0) return null; // malformed: stop rather than loop
-      if (td.decode(tree.subarray(sp + 1, nul)) === name) return hex(tree.subarray(nul + 1, nul + 21));
+      if (td.decode(tree.subarray(sp + 1, nul)) === name) {
+        const oid = hex(tree.subarray(nul + 1, nul + 21));
+        return mode ? { oid, dir: /^0?40000$/.test(td.decode(tree.subarray(i, sp))) } : oid;
+      }
       i = nul + 21;
     }
     return null;
@@ -1267,15 +1270,25 @@ function unverifiableSubresource(servedPath, body) {
     };
     const parts = rel.replace(/\/$/, '').split('/');
     if (parts.some(x => x === '')) return rel === '' ? indexOf(o, top, base.join('/')) : miss();
+    // A file is read only once it is known to be the page: by a tree's
+    // word (its mode) an entry is a directory or not, so no file on the
+    // way is fetched, nor one that is no HTML page -- either may be larger
+    // than a query answers. The object read is still held to its type.
     let node = top;
-    for (const name of parts) {
-      const oid = node.type === 'tree' && entry(node.body, name);
-      if (!oid) return miss();
-      node = await object(o, oid);
-    }
     const path = [...base, ...parts].join('/');
-    if (node.type === 'blob') return rel.endsWith('/') ? miss() : { path, bytes: node.body, fallback: false };
-    return node.type === 'tree' ? await indexOf(o, node, path) || miss() : miss();
+    for (let i = 0; i < parts.length; i++) {
+      const e = entry(node.body, parts[i], true);
+      if (!e) return miss();
+      if (!e.dir) {
+        if (i < parts.length - 1 || rel.endsWith('/')) return miss();
+        if (!HTML_NAME.test(path)) return { path, bytes: null, fallback: false };
+        const file = await object(o, e.oid);
+        return file.type === 'blob' ? { path, bytes: file.body, fallback: false } : miss();
+      }
+      node = await object(o, e.oid);
+      if (node.type !== 'tree') return miss();
+    }
+    return await indexOf(o, node, path) || miss();
   }
 
   // --- the pinned policy (docs/EXTENSION.md) ---------------------------
@@ -1476,6 +1489,7 @@ function unverifiableSubresource(servedPath, body) {
         check('P', HTML_NAME.test(e.path), P, HTML_NAME.test(e.path) ? e.path + (e.fallback ? ', the page the site answers every address it has no file at with' : '') : 'it is ' + e.path + ', which is no HTML page');
       }
       path = e.path;
+      if (!e.bytes) throw new Error('the address is no page of the site');
       const same = equal(e.bytes, served);
       // A site host copies each commit the site serves after the git
       // canister has it, so for a moment it may serve the one before (or
