@@ -35,7 +35,7 @@
 // fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.

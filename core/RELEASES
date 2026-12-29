@@ -100,7 +100,7 @@
   ended (audit 2026-12-21, medium; loader/index.html outside the core
   also checks the parsed result).
 
-1.6.0 089fda5a442c271e4b3aa2d6ef0fc264859ceac20ca09802f729a4b5263a216c 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+1.6.0 c793709509a898f7570c7e89cd02ab8c2709a1fcb27890bcc67d5c207ed919be 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
   verify({ path }) checks a page of a site other than its root, at the
   site's host or its site host: `path` is the address under the root as
   a URL spells it. The page is the file the serving answers that
@@ -121,6 +121,8 @@
   A file is read only once it is known to be the page: a file on the
   way to an address, or one that is no HTML page, is told from a
   directory by its tree's mode and never fetched.
+
+1.7.0 6605877e6d5fa4f148822940b70b66193e45507642a0016cbc807446cc647b99 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
   DEFAULTS.zones (ic-git.com) is new: domains under which a name is a
   site's by its site host's certificate alone, none pinned.
   readSiteHost also reads the host's certified /.well-known/ic-domains
@@ -132,3 +134,5 @@
   Z2 get_site_host, both queries); the host's certificate is what is
   taken (H1 H0 H2 H3). `unread` when the git canister could not be
   asked.
+  Nothing 1.6.0 took is refused, and check E accepts and refuses the
+  same pages.
