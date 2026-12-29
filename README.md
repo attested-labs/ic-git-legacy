@@ -131,7 +131,14 @@ external resources, so the registry attestation of that single blob covers
 every byte that runs (VISION.md section 2). It talks to the git canister's
 own `/api/...` routes on the page's origin (the tenancy routes further
 down are the authority's; docs/TENANCY.md, "the console talks to both
-canisters"):
+canisters"). What a visitor did not come for is folded into a line that
+opens in place: in a folder, the names that start with a dot, its
+documents where there are many and, beside a README, its loose files; a
+commit's message after its first line; a clone command. A README is drawn
+under its folder's list and a Markdown file is drawn in its view, from the
+file's text alone: every character is escaped, a link goes to http(s) or
+to a view of the same repository, and nothing is loaded from elsewhere
+(`tools/console-escape-test.mjs`). The routes:
 
 ```
 GET /api/repos                          [{name, head, site}]

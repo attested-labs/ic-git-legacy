@@ -180,6 +180,47 @@ await check('objects: past the bounds the list is cut short and marked', async (
   const few = await Objects.change(read, c3, undefined, { changes: 5000, dirs: 50 });
   assert.equal(few.truncated, true);
   assert.ok(few.files.length < 50);
+  // And so are the trees asked for ahead of the walk: with a reader that
+  // has kept nothing, no more objects are asked for than the two commits,
+  // the trees the walk may open and as many again ahead of it.
+  let gets = 0;
+  const counted = Objects.reader(async oid => { gets++; return honest(oid); });
+  assert.equal((await Objects.change(counted, c3, undefined, { changes: 5000, dirs: 50 })).truncated, true);
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(gets <= 2 + 51 + 50, 'asked for ' + gets + ' objects under a bound of 50 directories');
+  // Nor do they read far past the walk in bytes: eighty folders of five
+  // thousand new files each, the first slow to arrive. The walk stops at
+  // a thousand changes, in the first; the reads ahead stop a megabyte or
+  // so past it, with the trees then on their way.
+  {
+    const { createHash } = await import('node:crypto');
+    const made = new Map();
+    const put = (type, body) => { const all = Buffer.concat([Buffer.from(type + ' ' + body.length + '\0'), body]); const oid = createHash('sha1').update(all).digest('hex'); made.set(oid, new Uint8Array(all)); return oid; };
+    const entry = (mode, name, oid) => Buffer.concat([Buffer.from(mode + ' ' + name + '\0'), Buffer.from(oid, 'hex')]);
+    const blob = put('blob', Buffer.from('x'));
+    const folders = [];
+    for (let d = 0; d < 80; d++) {
+      const files = [];
+      for (let f = 0; f < 5000; f++) files.push(entry('100644', 'f' + String(d).padStart(2, '0') + String(f).padStart(4, '0'), blob));
+      folders.push(put('tree', Buffer.concat(files)));
+    }
+    const root = put('tree', Buffer.concat(folders.map((oid, d) => entry('40000', 'd' + String(d).padStart(2, '0'), oid))));
+    let read = 0;
+    const slowFirst = Objects.reader(async oid => { if (oid === folders[0]) await new Promise(r => setTimeout(r, 60)); read += made.get(oid).length; return made.get(oid); });
+    const big = await Objects.diff(slowFirst, null, root, { changes: 1000, dirs: 4000 });
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(big.truncated, true);
+    assert.equal(big.changes.length, 1000);
+    const tree = made.get(folders[0]).length;
+    assert.ok(read <= made.get(root).length + tree + (1 << 20) + 8 * tree, 'read ' + read + ' bytes of trees for a list cut at its first folder');
+  }
+  // A read ahead of the walk that fails does not fail the walk: its own
+  // read of the same tree is another, and the answer is the same.
+  let failing = 0;
+  const flaky = Objects.reader(async oid => { if (typeOf.get(oid) === 'tree' && failing++ % 3 === 1) { await new Promise(r => setTimeout(r, 1)); throw new Error('throttled'); } return honest(oid); });
+  let flaked = null;
+  for (let i = 0; i < 40 && !flaked; i++) flaked = await Objects.change(flaky, c2).catch(() => null);
+  assert.deepEqual(flaked && flaked.files, (await Objects.change(Objects.reader(honest), c2)).files);
   const all = await Objects.change(read, c3, undefined, { changes: 5000, dirs: 5000 });
   assert.equal(all.truncated, false);
   assert.equal(all.files.length, Objects.LIMITS.changes + 1);

@@ -182,7 +182,7 @@ await check('pull requests, one request: its text, its oids and its counts are w
 
 // The console at home, signed in, against stand-in canisters. `api` answers
 // its /api reads; `replies` its queries, by method.
-async function consoleAt(view, args, api, replies = {}) {
+async function consoleAt(view, args, api, replies = {}, who = ME) {
   const page = dom();
   const asked = [];
   const IC = {
@@ -193,7 +193,7 @@ async function consoleAt(view, args, api, replies = {}) {
       return r === undefined ? [null] : r;
     },
   };
-  const localStorage = { getItem: () => ME, setItem() {}, removeItem() {} };
+  const localStorage = { getItem: () => who, setItem() {}, removeItem() {} };
   const location = { href: 'https://ic-git.com/', origin: 'https://ic-git.com', hash: '', reload() {} };
   const Console = new Function('document', 'window', 'location', 'localStorage', 'fetch', 'IC', 'Routes', 'console', CONSOLE + '\nreturn Console;')(
     page.document, win, location, localStorage, fetcher(api), IC, Routes, quiet);
@@ -267,6 +267,21 @@ await check('console, approvals: the counts are written as numbers or ?', async 
   assert.match(c.page.el('main').innerHTML, /<p>3 approve, 1 objects: net 2 of 2 required<\/p>/);
 });
 
+await check('console, a visitor: the prices are the canister\'s numbers or are left out, and the box is there either way', async () => {
+  let c = await consoleAt('repos', [], [[/\/api\/pricing$/, pricing]], {}, null);
+  let box = c.page.el('main').innerHTML;
+  assert.match(box, /Creating a repository costs 1\.000 T\. A push costs 1\.0 B cycles and 1000 cycles a byte\. Storage is 10 cycles a byte a year\./);
+  assert.ok(box.includes('what a wallet does here'));
+  c = await consoleAt('repos', [], [[/\/api\/pricing$/, { ...pricing, push_per_byte: BAD, rent_per_byte_year: BAD }]], {}, null);
+  assert.ok(!c.page.written().includes('<img'), 'the visitor\'s box wrote the answer\'s markup');
+  assert.match(c.page.el('main').innerHTML, /and \? cycles a byte\. Storage is \? cycles a byte a year/);
+  for (const bad of [{ ...pricing, create_repo: BAD }, { error: BAD }, BAD]) {
+    c = await consoleAt('repos', [], [[/\/api\/pricing$/, bad]], {}, null);
+    box = c.page.el('main').innerHTML;
+    assert.ok(!c.page.written().includes('<img') && !box.includes('what it costs') && box.includes('what a wallet does here'), 'prices that are none took the box with them, or were written');
+  }
+});
+
 // --- the console: the gas ledger --------------------------------------------
 
 const gas = ledger => ({
@@ -297,6 +312,122 @@ await check('console, gas: a pinned ledger is read in its pinned decimals and sy
   assert.match(box, /name="amount" placeholder="deposit, in ckSepoliaETH \(at least 0\.0000001 ckSepoliaETH\)"/);
   assert.ok(box.includes('f-gas-in') && box.includes('f-gas-out'));
   assert.ok(!c.asked.includes('icrc1_decimals') && !c.asked.includes('icrc1_symbol'), 'it asked for decimals or a symbol it pins');
+});
+
+// --- the repo browser: Markdown, drawn ------------------------------------------
+
+// A file of the repository is a tenant's, and a pushed README is drawn on
+// the repository's first view: whatever it holds reaches the page as text
+// inside the few tags the drawing writes, and a link goes to http(s) or to
+// a view of the same repository, nowhere else.
+const HOSTILE_MD = [
+  '# <img src=x onerror=alert(1)> **bold <i onmouseover=1>**',
+  '',
+  '<script>alert(1)</script> <svg onload=alert(1)> plain & "quoted" \'single\'',
+  '',
+  '[js](javascript:alert(1)) [data](data:text/html,<script>alert(1)</script>) [scheme](//evil.example/x)',
+  '[vb](VBScript:msgbox) [file](docs/A.md) [up](../../../../etc/passwd) [frag](#x) [abs](/SECURITY.md)',
+  '[quote"onclick="alert(1)](https://e.example/"onmouseover="alert(1)) ![pixel](https://e.example/p.png)',
+  '<https://e.example/"onfocus="alert(1)> `<img src=y onerror=alert(2)>`',
+  '',
+  '## <iframe src=//evil.example></iframe>',
+  '',
+  '| <img src=z> | `<b>` |',
+  '|---|---|',
+  '| <object data=x> | [t](javascript:alert(3)) |',
+  '',
+  '- <embed src=x>',
+  '  1. <form action=//evil.example><input>',
+  '',
+  '> <style>*{display:none}</style>',
+  '> # <base href=//evil.example/>',
+  '',
+  '```<script>',
+  '</code></pre><script>alert(4)</script>',
+  '```',
+  '',
+  '***',
+  '</div></details><script>alert(5)</script>',
+  '',
+  // Past where a file is looked at for being binary, the bytes the
+  // drawing keeps its own places with.
+  'pad '.repeat(2100),
+  '',
+  'held \x000\x00 and \x001\x00 and \x0099\x00 places',
+].join('\n');
+// Every tag the drawing may write, whole: a tag with anything else in it,
+// an attribute above all, is not one of these.
+const MD_TAG = /^<\/?(div|p|h[1-6]|b|i|code|pre|ul|ol|li|table|tr|th|td|blockquote|details|summary)>$|^<hr>$|^<div class="md">$|^<details class="sec">$|^<a href="(https?:\/\/[^"<>\s]*|#\/[^"<>\s]*)"( rel="noopener noreferrer")?>$|^<\/a>$/;
+function drawn(html, what) {
+  const i = html.indexOf('<div class="md">');
+  assert.ok(i >= 0, what + ': nothing was drawn');
+  const end = html.indexOf('<details class="fold">', i);
+  const md = html.slice(i, end < 0 ? undefined : end);
+  for (const tag of md.match(/<[^>]*>?/g) || []) assert.match(tag, MD_TAG, what + ': wrote ' + tag);
+  assert.ok(!/javascript:|vbscript:|data:text/i.test((md.match(/<a [^>]*>/g) || []).join(' ')), what + ': a link with a scheme that runs');
+  return md;
+}
+const mdTree = { commit: 'a'.repeat(40), path: '', entries: [{ name: 'README.md', mode: '100644', kind: 'blob', oid: 'b'.repeat(40) }] };
+await check('Markdown: a hostile file is drawn as text in the drawing\'s own tags, and its links go to http(s) or the repository\'s views', async () => {
+  const { page } = await browse('#/r/blob/main/docs/EVIL.md', [[/\/api\/r\/commit\/main$/, { oid: 'a'.repeat(40) }], [/\/api\/r\/blob\//, HOSTILE_MD]]);
+  const md = drawn(page.el('main').innerHTML, 'the file view');
+  assert.ok(md.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && md.includes('&lt;img src=x onerror=alert(1)&gt;'), 'the file\'s markup is not there as text');
+  assert.ok(md.includes('<code>&lt;img src=y onerror=alert(2)&gt;</code>'), 'a code span is not its text');
+  assert.ok(md.includes('<a href="#/r/blob/main/docs/docs/A.md">file</a>'), 'a path does not go to the file\'s view, from the file\'s folder');
+  assert.ok(md.includes('<a href="#/r/blob/main/SECURITY.md">abs</a>'), 'a path from the root does not go to the file\'s view');
+  assert.ok(md.includes('<a href="https://e.example/p.png" rel="noopener noreferrer">pixel</a>'), 'an image is not its text, linked');
+  for (const dead of ['js', 'data', 'scheme', 'vb', 'up', 'frag']) assert.ok(!new RegExp('<a [^>]*>' + dead + '</a>').test(md), 'the link "' + dead + '" goes somewhere');
+  assert.ok(!md.includes('\x00'), 'a NUL of the file reached the page');
+  assert.ok(md.includes('held 0 and 1 and 99 places'), 'the file\'s own placeholders were filled in');
+  // The source under it is the file, escaped, as before.
+  assert.ok(!page.written().includes('<script>') && !page.written().includes('<img'), 'the page holds the file\'s markup');
+});
+await check('Markdown: a hostile README under a repository\'s list is drawn the same way, its sections folded', async () => {
+  const { page } = await browse('#/r/tree/main', [
+    [/\/api\/r\/refs$/, [{ name: 'refs/heads/main', oid: 'a'.repeat(40) }]],
+    [/\/api\/r\/tree\//, mdTree], [/\/api\/r\/commits\//, [{ oid: 'a'.repeat(40), message: BAD + '\nmore', author: { name: BAD, time: BAD } }]],
+    [/\/api\/repos$/, [{ name: 'r', head: BAD }, { name: BAD, head: 'refs/heads/main' }]],
+    [/\/api\/r\/blob\//, HOSTILE_MD]]);
+  const md = drawn(page.el('readme').innerHTML, 'the README');
+  assert.ok(md.includes('<details class="sec"><summary>&lt;iframe src=//evil.example&gt;&lt;/iframe&gt;</summary>'), 'a section is not one line that opens');
+  assert.ok(!page.written().includes('<img') && !page.written().includes('<script>') && !page.written().includes('<iframe'), 'the page holds an answer\'s markup');
+  assert.ok(page.el('latest').innerHTML.includes('class="latest"') && !page.el('latest').innerHTML.includes('<img'), 'the newest commit is not over the list, as text');
+});
+await check('Markdown: a file written to cost time is drawn in little, or shown as its source; a quote nests so deep; a link to a folder goes to it', async () => {
+  const view = async (md, path = 'docs/a/README.md') => (await browse('#/r/blob/main/' + path, [[/\/api\/r\/commit\/main$/, { oid: 'a'.repeat(40) }], [/\/api\/r\/blob\//, md]])).page.el('main').innerHTML;
+  const slow = [
+    '# x' + ' '.repeat(60000) + 'x', '# ' + '#'.repeat(60000) + 'x', '|a|\n|' + ' -'.repeat(60000) + 'x', '|a|\n' + '-'.repeat(100000) + 'x',
+    '['.repeat(200000), '!['.repeat(100000), '[a]('.repeat(60000), '<http://a'.repeat(28000), '*'.repeat(200000), '`'.repeat(200000),
+    ('['.repeat(1900) + '\n\n').repeat(130), ('- ' + '['.repeat(1900) + '\n').repeat(130), '>'.repeat(60000), '> '.repeat(3000) + 'x', ('>'.repeat(40) + ' x\n').repeat(3000),
+  ];
+  for (const md of slow) {
+    const t = Date.now();
+    const html = await view(md);
+    assert.ok(Date.now() - t < 2000, 'a file of ' + md.length + ' characters starting ' + JSON.stringify(md.slice(0, 12)) + ' took ' + (Date.now() - t) + ' ms');
+    assert.ok(html.includes('<div class="md">') && !html.includes('class="err"'), 'it was not drawn: ' + JSON.stringify(md.slice(0, 12)));
+    drawn(html, 'a file written to cost time');
+  }
+  // Past the size that is drawn: the source, as any other file's.
+  const big = await view('# a\n\n' + 'word '.repeat(60000));
+  assert.ok(!big.includes('<div class="md">') && big.includes('<pre class="src">'));
+  const links = await view('[q](?q) [up](..) [here](.) [dir](sub/) [file](sub/x.md) [top](../..) [out](../../..)');
+  for (const [label, href] of [['up', '#/r/tree/main/docs'], ['here', '#/r/tree/main/docs/a'], ['dir', '#/r/tree/main/docs/a/sub'], ['file', '#/r/blob/main/docs/a/sub/x.md'], ['top', '#/r/tree/main']]) {
+    assert.ok(links.includes('<a href="' + href + '">' + label + '</a>'), 'the link "' + label + '" does not go to ' + href);
+  }
+  assert.ok(!/<a [^>]*>(q|out)<\/a>/.test(links), 'a link to nowhere goes somewhere');
+  assert.ok((await view('# C#\n\n# Title ##\n')).includes('<h1>C#</h1><h1>Title</h1>'));
+});
+await check('the ref menu: HEAD is its branch where the list of repositories names one, and itself where it names none', async () => {
+  const refs = [{ name: 'refs/heads/dev', oid: 'c'.repeat(40) }, { name: 'refs/heads/main', oid: 'a'.repeat(40) }, { name: 'refs/tags/v1', oid: 'a'.repeat(40) }];
+  const view = repos => browse('#/r/tree/HEAD', [[/\/api\/r\/refs$/, refs], [/\/api\/r\/tree\//, { ...mdTree, entries: [] }], [/\/api\/repos$/, repos]]);
+  let main = (await view([{ name: 'r', head: 'refs/heads/main' }])).page.el('main').innerHTML;
+  assert.ok(main.includes('<option value="main" selected>main</option>') && !main.includes('>HEAD</option>'), 'HEAD is listed beside its branch');
+  assert.ok(main.includes('<span class="pick"><span>branch</span><select id="ref" aria-label="branch">'), 'the menu does not say it chooses a branch');
+  assert.ok(main.includes('<option value="v1">tag v1</option>'), 'a tag is not named as one');
+  for (const repos of [[{ name: 'r', head: 'refs/heads/gone' }], [{ name: 'r', head: 7 }], { error: BAD }]) {
+    main = (await view(repos)).page.el('main').innerHTML;
+    assert.ok(main.includes('<option selected value="HEAD">HEAD</option>') && !main.includes('<img'), 'a HEAD that is no ref is not listed as itself');
+  }
 });
 
 await check('no read left a promise rejected with no handler', async () => {

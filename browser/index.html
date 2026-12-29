@@ -47,6 +47,14 @@
   .err { color:#b3261e; }
   .checked { color:#1a7f37; }
   select { font: inherit; padding:.15rem .3rem; }
+  /* A menu of refs: a pill that says what it chooses, with its own mark. */
+  .pick { position:relative; display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:6px; background:var(--code); }
+  .pick:hover, .pick:focus-within { border-color:var(--link); }
+  .pick > span { padding:0 0 0 .6rem; color:var(--muted); font-size:.8rem; pointer-events:none; }
+  .pick > select { appearance:none; -webkit-appearance:none; border:0; background:transparent; color:var(--fg); font-weight:600; padding:.22rem 1.6rem .22rem .4rem; max-width:16rem; text-overflow:ellipsis; cursor:pointer; outline:0; }
+  .pick::after { content:"\25BE"; position:absolute; right:.55rem; color:var(--muted); pointer-events:none; }
+  .cmp { display:inline-flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+  a.swap { border:1px solid var(--line); border-radius:6px; padding:.1rem .5rem; font-size:.85rem; }
   .commit .msg { white-space: pre-wrap; margin:.2rem 0 0; }
   .commit { padding:.5rem 0; border-bottom:1px solid var(--line); }
   .pstate { font-size:.8rem; padding:.05rem .5rem; border:1px solid var(--line); border-radius:999px; color:var(--muted); white-space:nowrap; }
@@ -86,6 +94,44 @@ button.danger:disabled { opacity:.45; cursor:not-allowed; }
   table.diff td.n { width:1%; text-align:right; color:var(--muted); user-select:none; }
   table.diff tr.add td { background:var(--added); } table.diff tr.del td { background:var(--removed); }
   table.diff tr.hunk td { background:var(--code); color:var(--muted); padding-top:.15rem; padding-bottom:.15rem; }
+  /* What folds: a summary line that opens in place. */
+  details.fold { margin:.6rem 0; }
+  details.fold > summary, details.sec > summary, details.clone > summary { cursor:pointer; color:var(--muted); }
+  details.fold > summary:hover, details.sec > summary:hover, details.clone > summary:hover { color:var(--fg); }
+  details.fold[open] > summary { margin-bottom:.4rem; }
+  details.clone[open] > summary { display:none; }
+  button.small { font:inherit; font-size:.8rem; padding:.05rem .5rem; border:1px solid var(--line); border-radius:4px; background:var(--bg); color:var(--fg); cursor:pointer; margin-left:.4rem; }
+  button.small:hover { border-color:var(--link); }
+  .lead { margin:.4rem 0 1.4rem; }
+  .lead p.pitch { font-size:1.15rem; line-height:1.45; max-width:46rem; margin:0 0 .8rem; }
+  .lead .points { display:grid; grid-template-columns:repeat(auto-fit, minmax(15rem, 1fr)); gap:.6rem; align-items:start; }
+  .lead details { border:1px solid var(--line); border-radius:8px; padding:.5rem .8rem; background:var(--code); }
+  .lead details > summary { cursor:pointer; font-weight:600; }
+  .lead details p { margin:.4rem 0 .2rem; color:var(--muted); }
+  .empty { border:1px dashed var(--line); border-radius:8px; padding:1.2rem 1rem; margin:1rem 0; text-align:center; }
+  .empty p { margin:.2rem auto; max-width:36rem; }
+  .latest { display:flex; gap:1rem; align-items:baseline; padding:.45rem .6rem; margin-bottom:.3rem; border:1px solid var(--line); border-radius:6px; background:var(--code); }
+  .latest > a { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .latest > span { white-space:nowrap; font-size:.85rem; }
+  h2.title { font-size:1.2rem; margin:.2rem 0 .3rem; overflow-wrap:anywhere; }
+  td.r { text-align:right; white-space:nowrap; }
+  .commit > a.one { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .readme { border:1px solid var(--line); border-radius:8px; margin:1.2rem 0; }
+  .readme > h3 { margin:0; padding:.45rem .9rem; font-size:.9rem; border-bottom:1px solid var(--line); background:var(--code); border-radius:8px 8px 0 0; }
+  .readme > .md { padding:.2rem .9rem .6rem; }
+  .md { overflow-wrap:anywhere; }
+  .md h1 { font-size:1.5rem; margin:.8rem 0 .5rem; } .md h2 { font-size:1.2rem; margin:1.2rem 0 .4rem; }
+  .md h3 { font-size:1.05rem; margin:1rem 0 .3rem; } .md h4, .md h5, .md h6 { font-size:1rem; margin:.8rem 0 .3rem; }
+  .md p, .md ul, .md ol, .md pre, .md table, .md blockquote { margin:.5rem 0; }
+  .md ul, .md ol { padding-left:1.5rem; }
+  .md code { background:var(--code); padding:.05rem .3rem; border-radius:4px; }
+  .md pre code { background:none; padding:0; }
+  .md table { width:auto; display:block; overflow-x:auto; }
+  .md blockquote { border-left:3px solid var(--line); padding-left:.8rem; color:var(--muted); margin-left:0; }
+  .md hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
+  .md details.sec { border-top:1px solid var(--line); padding:.35rem 0; }
+  .md details.sec > summary { color:var(--fg); font-weight:600; font-size:1.05rem; }
+  .md details.sec > summary.h3 { font-size:1rem; }
 </style>
 </head>
 <body>
@@ -477,6 +523,9 @@ const Objects = (() => {
   'use strict';
   const LIMITS = { changes: 1000, dirs: 4000 };
   const MAX_DEPTH = 128, MAX_PATH = 4096, TREE_BYTES = 8 << 20;
+  // Pairs of trees asked for at once, ahead of a walk (diff, below).
+  // And how many bytes of trees the reads ahead may be past the walk.
+  const AHEAD = 4, AHEAD_LEAD = 1 << 20;
   const isOid = o => typeof o === 'string' && /^[0-9a-f]{40}$/.test(o);
   const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   // Bytes as a string of one character each: two such strings compare as
@@ -612,7 +661,43 @@ const Objects = (() => {
         changes.push({ path: prefix + key, status: a && b ? 'modified' : a ? 'deleted' : 'added', old_path: null, old: side(a), new: side(b) });
       }
     }
-    if (oldTree !== newTree) await dir('', oldTree, newTree, 0);
+    // The trees the walk will open are asked for ahead of it, a level at
+    // a time and together, so the walk waits on one round trip a level
+    // and not on one a tree. It decides nothing: the walk below reads
+    // every tree again through `read`, which keeps the ones it has, and
+    // is what bounds, orders and refuses. No more trees are asked for
+    // here than the walk may open, a few pairs at a time, and none once
+    // the walk is over, once they have read as many bytes as the walk
+    // may, or once they are AHEAD_LEAD bytes past what the walk has
+    // read: a walk that waits on one tree, or stops at its bound of
+    // changes, has not paid for the rest.
+    let asked = 0, live = 0, over = false, led = 0;
+    const waiting = [];
+    const ahead = async (o, n, depth) => {
+      if (depth > MAX_DEPTH || asked + 2 > limits.dirs) return;
+      asked += 2;
+      if (live >= AHEAD) await new Promise(r => waiting.push(r));
+      live++;
+      let a, b;
+      try { if (!over) [a, b] = await Promise.all([o ? read(o, 'tree') : null, n ? read(n, 'tree') : null]); }
+      catch (_) { over = true; }
+      led += (a ? a.body.length : 0) + (b ? b.body.length : 0);
+      if (led > TREE_BYTES || led > bytes + AHEAD_LEAD) over = true;
+      live--;
+      const next = waiting.shift();
+      if (next) next();
+      if (over) return;
+      try {
+        const subs = x => new Map(x ? tree(x.body).filter(e => isTree(e.mode)).map(e => [e.name, e.oid]) : []);
+        const olds = subs(a), news = subs(b);
+        await Promise.all([...new Set([...olds.keys(), ...news.keys()])].filter(k => olds.get(k) !== news.get(k))
+          .map(k => ahead(olds.get(k) || null, news.get(k) || null, depth + 1)));
+      } catch (_) {}
+    };
+    if (oldTree !== newTree) {
+      ahead(oldTree, newTree, 0);
+      try { await dir('', oldTree, newTree, 0); } finally { over = true; }
+    }
     return {
       changes: (truncated ? changes : renames(changes)).map(c => ({ ...c, path: text(c.path), old_path: c.old_path === null ? null : text(c.old_path) })),
       truncated,
@@ -732,7 +817,9 @@ const Routes = (() => {
   // (feature%2Flogin) and route() can split on '/' before decoding.
   const R = r => encodeURIComponent(r);
   const H = (repo, kind, rev, path) => '#/' + enc(repo) + (kind ? '/' + kind + '/' + R(rev) : '') + (path ? '/' + enc(path) : '');
-  const when = t => t ? new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '';
+  // A time from /api, in seconds: one that is no time the calendar has is
+  // not written.
+  const when = t => { const d = typeof t === 'number' && t > 0 ? new Date(t * 1000) : null; return d && !isNaN(d) ? d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : ''; };
 
   // The git canister's origin, by the page's base URL (Routes): the raw
   // host of the canister that serves the page, or of the one the loader
@@ -817,15 +904,27 @@ const Routes = (() => {
   // A ref is named the short way, main for refs/heads/main, unless a
   // branch and a tag share the short name: then the branch has it, as
   // the canister reads it, and the tag is named in full.
-  function refPicker(refs, rev, go, id = 'ref') {
+  function refPicker(refs, rev, go, id = 'ref', head = null, label = '') {
     const names = refs.map(r => r.name).sort();
     const shortOf = n => n.replace(/^refs\/(heads|tags)\//, '');
     const value = n => n.startsWith('refs/tags/') && names.includes('refs/heads/' + shortOf(n)) ? n : shortOf(n);
-    const chosen = names.find(n => n === rev) || names.find(n => value(n) === rev);
-    const opts = names.map(n => '<option value="' + esc(value(n)) + '"' + (n === chosen ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+    // HEAD is the branch it points at, where that is known and is a ref:
+    // one choice for it, not two.
+    const chosen = names.find(n => n === rev) || names.find(n => value(n) === rev) || (rev === 'HEAD' && names.includes(head) ? head : undefined);
+    const opts = names.map(n => '<option value="' + esc(value(n)) + '"' + (n === chosen ? ' selected' : '') + '>' + esc(n.startsWith('refs/tags/') ? 'tag ' + shortOf(n) : value(n)) + '</option>').join('');
     picked.set(id, go);
-    return '<select id="' + esc(id) + '">' + opts + (chosen ? '' : '<option selected value="' + esc(rev) + '">' + esc(rev) + '</option>') + '</select>';
+    // A rev that is no ref is a commit, or HEAD where its branch is not known.
+    const what = label || (chosen ? (chosen.startsWith('refs/tags/') ? 'tag' : 'branch') : Objects.isOid(rev) ? 'commit' : 'at');
+    return '<span class="pick"><span>' + esc(what) + '</span><select id="' + esc(id) + '" aria-label="' + esc(what) + '">' + opts +
+      (chosen ? '' : '<option selected value="' + esc(rev) + '">' + esc(Objects.isOid(rev) ? short(rev) : rev) + '</option>') + '</select></span>';
   }
+  // The branch a repository's HEAD points at, from the list of
+  // repositories, asked for once; null where it is not learned.
+  let heads = null;
+  const headOf = repo => {
+    heads = heads || api('repos').then(r => new Map(Array.isArray(r.data) ? r.data.map(x => [x.name, x.head]) : []));
+    return heads.then(m => { const h = m.get(repo); return typeof h === 'string' ? h : null; }, () => { heads = null; return null; });
+  };
   // Where each picker on the page goes; one listener, so a picker works
   // whenever its markup reaches the page, and after it is rendered again.
   const picked = new Map();
@@ -834,18 +933,177 @@ const Routes = (() => {
     if (go) location.hash = go(e.target.value);
   });
 
+  // Markdown, drawn. Every character of the file reaches the page as
+  // text: the source is escaped, and the only markup is what this writes
+  // around it. A link goes where `link(href)` says, or nowhere (null): an
+  // http(s) address as it is, a path of the repository to that file's
+  // view. An image is its text, linked: the page loads nothing from
+  // elsewhere. With `fold`, each section under a second-level heading is
+  // one line that opens in place.
+  const Md = (() => {
+    // A file is a tenant's, and may be written to cost the reader's
+    // browser time. Past MAX it is not drawn at all (its source is
+    // shown); a line past LINE, or a run of text past TEXT, is written as
+    // its text with nothing looked for in it; a quote nests DEEP deep.
+    // The patterns below are each linear in what they are given or are
+    // given no more than TEXT.
+    const MAX = 262144, LINE = 2000, TEXT = 2000, DEEP = 8;
+    const emph = s => s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, '$1<i>$2</i>');
+    function inline(text, link) {
+      if (text.length > TEXT) return esc(text.replace(/\x00/g, ''));
+      const kept = [];
+      const hold = h => { kept.push(h); return '\x00' + (kept.length - 1) + '\x00'; };
+      const anchor = (href, label) => { const to = href.includes('\x00') ? null : link(href); return to ? '<a href="' + esc(to) + '"' + (/^https?:/i.test(to) ? ' rel="noopener noreferrer"' : '') + '>' + label + '</a>' : label; };
+      let s = text.replace(/\x00/g, '');
+      s = s.replace(/`([^`]+)`/g, (_, c) => hold('<code>' + esc(c) + '</code>'));
+      s = s.replace(/!?\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, href) => hold(anchor(href, emph(esc(label)).replace(/\x00(\d+)\x00/g, (_, i) => kept[+i] || ''))));
+      s = s.replace(/<(https?:\/\/[^>\s]+)>/g, (_, u) => hold(anchor(u, esc(u))));
+      return emph(esc(s)).replace(/\x00(\d+)\x00/g, (_, i) => kept[+i] || '');
+    }
+    const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+    const starts = l => l.length > LINE || /^(#{1,6})\s/.test(l) || /^```/.test(l) || /^\s*>/.test(l) || ITEM.test(l) || /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l);
+    const cells = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    function list(items, link) {
+      // Items by their indent: one deeper than the last opens a list in it.
+      let html = '';
+      const open = [];
+      for (const it of items) {
+        while (open.length && it.indent < open[open.length - 1].indent) html += '</li></' + open.pop().tag + '>';
+        if (!open.length || it.indent > open[open.length - 1].indent) { open.push({ indent: it.indent, tag: it.ordered ? 'ol' : 'ul' }); html += '<' + open[open.length - 1].tag + '>'; }
+        else html += '</li>';
+        html += '<li>' + inline(it.text, link);
+      }
+      while (open.length) html += '</li></' + open.pop().tag + '>';
+      return html;
+    }
+    // The file as blocks: { level } is a heading's, 0 anything else.
+    function blocks(text, link, depth = 0) {
+      const lines = text.replace(/\r\n?/g, '\n').split('\n'), out = [];
+      const rule = l => /^[\s:|-]+$/.test(l) && l.includes('-');
+      let i = 0;
+      while (i < lines.length) {
+        const l = lines[i];
+        let m;
+        if (!l.trim()) { i++; continue; }
+        if (l.length > LINE) { out.push({ level: 0, html: '<p>' + esc(l.replace(/\x00/g, '')) + '</p>' }); i++; continue; }
+        if (/^```/.test(l)) {
+          const code = [];
+          for (i++; i < lines.length && !/^```\s*$/.test(lines[i]); i++) code.push(lines[i]);
+          i++;
+          out.push({ level: 0, html: '<pre><code>' + esc(code.join('\n')) + '</code></pre>' });
+        } else if ((m = /^(#{1,6})\s/.exec(l))) {
+          // The heading's text, less a closing run of #s set off by a space.
+          let h = l.slice(m[0].length).trim(), e = h.length;
+          while (e > 0 && h[e - 1] === '#') e--;
+          if (e < h.length && (e === 0 || h[e - 1] === ' ')) h = h.slice(0, e).trim();
+          out.push({ level: m[1].length, inner: inline(h, link) }); i++;
+        } else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l)) {
+          out.push({ level: 0, html: '<hr>' }); i++;
+        } else if (/^\s*\|/.test(l) && i + 1 < lines.length && lines[i + 1].length <= LINE && rule(lines[i + 1])) {
+          const head = cells(l), rows = [];
+          for (i += 2; i < lines.length && lines[i].length <= LINE && /^\s*\|/.test(lines[i]); i++) rows.push(cells(lines[i]));
+          out.push({ level: 0, html: '<table><tr>' + head.map(c => '<th>' + inline(c, link) + '</th>').join('') + '</tr>' +
+            rows.map(r => '<tr>' + r.map(c => '<td>' + inline(c, link) + '</td>').join('') + '</tr>').join('') + '</table>' });
+        } else if (/^\s*>/.test(l)) {
+          const quote = [];
+          for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ''));
+          out.push({ level: 0, html: '<blockquote>' + (depth < DEEP ? blocks(quote.join('\n'), link, depth + 1).map(b => b.html || '<p><b>' + b.inner + '</b></p>').join('')
+            : '<p>' + esc(quote.join(' ').replace(/\x00/g, '')) + '</p>') + '</blockquote>' });
+        } else if (ITEM.test(l)) {
+          const items = [];
+          for (; i < lines.length && lines[i].length <= LINE; i++) {
+            const it = ITEM.exec(lines[i]);
+            if (it) items.push({ indent: it[1].length, ordered: /\d/.test(it[2]), text: it[3] });
+            else if (lines[i].trim() && /^\s+/.test(lines[i])) items[items.length - 1].text += ' ' + lines[i].trim();
+            else if (!lines[i].trim() && i + 1 < lines.length && (ITEM.test(lines[i + 1]) || /^\s+\S/.test(lines[i + 1]))) continue;
+            else break;
+          }
+          out.push({ level: 0, html: list(items, link) });
+        } else {
+          const para = [];
+          for (; i < lines.length && lines[i].trim() && !(para.length && starts(lines[i])); i++) para.push(lines[i].trim());
+          out.push({ level: 0, html: '<p>' + inline(para.join(' '), link) + '</p>' });
+        }
+      }
+      return out;
+    }
+    function draw(text, link, { fold = false } = {}) {
+      const bs = blocks(text, link || (() => null));
+      let html = '', open = false;
+      for (const b of bs) {
+        if (!b.level) { html += b.html; continue; }
+        if (fold && b.level <= 2) {
+          if (open) { html += '</details>'; open = false; }
+          if (b.level === 2) { html += '<details class="sec"><summary>' + b.inner + '</summary>'; open = true; continue; }
+        }
+        html += '<h' + b.level + '>' + b.inner + '</h' + b.level + '>';
+      }
+      return '<div class="md">' + html + (open ? '</details>' : '') + '</div>';
+    }
+    return { draw, MAX };
+  })();
+  const isMarkdown = name => /\.(md|markdown)$/i.test(name);
+  // Where a link in a file of the repository goes: an http(s) address as
+  // it is; a path, from the file's folder, to that file at the same rev;
+  // a place in the same file, a mail address or anything else, nowhere.
+  const linkFrom = (repo, rev, file) => href => {
+    if (/^https?:\/\//i.test(href)) return href;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#') || href.startsWith('//')) return null;
+    const parts = href.startsWith('/') ? [] : file.split('/').slice(0, -1);
+    let path;
+    try { path = decodeURIComponent(href.split('#')[0].split('?')[0]); } catch (_) { return null; }
+    // A path that is empty names this file again: a place in it, nowhere.
+    if (!path) return null;
+    const segs = path.split('/');
+    for (const seg of segs) {
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') { if (!parts.length) return null; parts.pop(); } else parts.push(seg);
+    }
+    if (!parts.length) return H(repo, 'tree', rev);
+    // A folder: a path that ends at a slash, at "." or at "..".
+    const last = segs[segs.length - 1];
+    return H(repo, last === '' || last === '.' || last === '..' ? 'tree' : 'blob', rev, parts.join('/'));
+  };
+  // A line that opens in place onto `body`; nothing when there is none.
+  const fold = (summary, body, open) => body ? '<details class="fold"' + (open ? ' open' : '') + '><summary>' + summary + '</summary>' + body + '</details>' : '';
+  const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
+  // A press on a copy button puts its text on the clipboard, and says so.
+  main.addEventListener('click', e => {
+    const b = e.target.closest && e.target.closest('button[data-copy]');
+    if (!b) return;
+    const done = () => { b.textContent = 'copied'; setTimeout(() => { b.textContent = 'copy'; }, 1500); };
+    try { navigator.clipboard.writeText(b.dataset.copy).then(done, () => { b.textContent = 'select the text to copy'; }); }
+    catch (_) { b.textContent = 'select the text to copy'; }
+  });
+
   async function showRepos() {
     const { data } = await api('repos');
     if (!data.length) return render('<p class="muted">no repositories yet</p>');
-    render('<h2>repositories</h2><table><tr><th>name</th><th>default branch</th><th>site</th><th>clone</th></tr>' +
-      data.map(r => '<tr><td><a href="' + esc(H(r.name)) + '">' + esc(r.name) + '</a></td><td class="muted">' + esc(r.head.replace(/^refs\/heads\//, '')) + '</td><td>' +
-        (r.site ? '<a href="' + esc(GIT) + '/site/' + esc(enc(r.name)) + '/">/site/' + esc(r.name) + '/</a>' : '<span class="muted">&ndash;</span>') +
-        '</td><td><code>git clone ' + esc(GIT) + '/' + esc(enc(r.name)) + '.git</code></td></tr>').join('') + '</table>');
+    const own = data.some(r => r.name === 'ic-git');
+    const doc = (path, label) => own ? ' <a href="' + esc(H('ic-git', 'blob', 'HEAD', path)) + '">' + label + '</a>' : '';
+    const lead = '<div class="lead"><p class="pitch">Git hosting on the Internet Computer. A repository here can serve a site, and anyone can check that the site is the code in its repository.</p>' +
+      '<div class="points">' +
+      '<details><summary>How a site is checked</summary><p>A push to a repository\'s main branch can deploy its site. The commit that was deployed is recorded on chain. The ic-git browser extension reads that record, hashes what the site serves, and stops a page that does not match.' + doc('docs/EXTENSION.md', 'How the extension works') + '</p></details>' +
+      '<details><summary>ic-git is built with ic-git</summary><p>The ic-git repository below holds the canisters, the extensions and this page. This page is served from that repository at the commit named at the top, and it is recorded and checked like any other site here.' + (own ? ' <a href="' + esc(H('ic-git')) + '">Open the repository</a>' : '') + '</p></details>' +
+      '<details><summary>Use it with stock git</summary><p>Clone, fetch and push with the git you have. Reading needs no account. A wallet creates repositories, mints push tokens and pays for storage in cycles.' + doc('README.md', 'Getting started') + '</p></details>' +
+      '</div></div>';
+    render(lead + '<h2>repositories</h2><table><tr><th>name</th><th>site</th><th>clone</th></tr>' +
+      data.map(r => {
+        const url = GIT + '/' + enc(r.name) + '.git';
+        const branch = r.head.replace(/^refs\/heads\//, '');
+        return '<tr><td><a href="' + esc(H(r.name)) + '">' + esc(r.name) + '</a>' + (branch === 'main' ? '' : ' <span class="muted">' + esc(branch) + '</span>') + '</td><td>' +
+          (r.site ? '<a href="' + esc(GIT) + '/site/' + esc(enc(r.name)) + '/">/site/' + esc(r.name) + '/</a>' : '<span class="muted">&ndash;</span>') +
+          '</td><td><details class="clone"><summary>show the command</summary><code class="tok">git clone ' + esc(url) + '</code><button class="small" data-copy="git clone ' + esc(url) + '">copy</button></details></td></tr>';
+      }).join('') + '</table>');
     Console.mount('repos');
   }
 
   async function showTree(repo, rev, path) {
     let refs, t, commit;
+    // The newest commit of the rev, for the line over the list: an extra,
+    // as the HEAD's branch is, so neither can fail the view.
+    const newest = api(enc(repo) + '/commits/' + encodeURIComponent(rev) + '?n=1').then(r => Array.isArray(r.data) ? r.data[0] : null, () => null);
+    const head = headOf(repo);
     try {
       [{ data: refs }, { data: t }] = await Promise.all([api(enc(repo) + '/refs'), api(enc(repo) + '/tree/' + encodeURIComponent(rev) + (path ? '/' + enc(path) : ''))]);
       commit = t.commit;
@@ -864,18 +1122,61 @@ const Routes = (() => {
       Console.mount('repo', repo);
       return;
     }
-    const rows = t.entries.map(e => {
+    // An entry is a name, a kind and an id, each text: one that is not is no entry.
+    t.entries = (Array.isArray(t.entries) ? t.entries : []).filter(e => e && typeof e.name === 'string' && typeof e.kind === 'string' && typeof e.oid === 'string');
+    const row = e => {
       const p = (path ? path + '/' : '') + e.name;
       const href = e.kind === 'tree' ? H(repo, 'tree', rev, p) : e.kind === 'blob' ? H(repo, 'blob', rev, p) : null;
       const name = href ? '<a href="' + esc(href) + '">' + esc(e.name) + (e.kind === 'tree' ? '/' : '') + '</a>' : esc(e.name);
-      return '<tr><td>' + name + '</td><td class="muted">' + esc(e.kind === 'blob' ? 'file' : e.kind) + '</td><td class="oid muted">' + esc(short(e.oid)) + '</td></tr>';
-    }).join('');
-    const up = path ? '<tr><td><a href="' + esc(H(repo, 'tree', rev, path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')) + '">..</a></td><td></td><td></td></tr>' : '';
+      return '<tr><td>' + name + '</td><td class="oid muted r" title="' + esc(e.kind === 'blob' ? 'file' : e.kind) + ' ' + esc(e.oid) + '">' + esc(short(e.oid)) + '</td></tr>';
+    };
+    // What a visitor came for stays in view: folders and code. Names that
+    // start with a dot, and a folder's documents where it has many, are
+    // each one line that opens in place. The README is drawn below.
+    const isReadme = e => e.kind === 'blob' && /^readme(\.(md|markdown|txt))?$/i.test(e.name);
+    const isDoc = e => e.kind === 'blob' && !e.name.startsWith('.') && !isReadme(e) && /\.(md|markdown|txt)$/i.test(e.name);
+    const dots = t.entries.filter(e => e.name.startsWith('.'));
+    let docs = t.entries.filter(isDoc);
+    if (docs.length < 4) docs = [];
+    const rest = t.entries.filter(e => !dots.includes(e) && !docs.includes(e));
+    const readme = t.entries.find(isReadme);
+    // A long folder with a README shows its folders and the README; its
+    // other files are one more line that opens.
+    let files = readme && rest.length > 14 ? rest.filter(e => e.kind !== 'tree' && e !== readme) : [];
+    if (files.length < 4) files = [];
+    const shown = rest.filter(e => !files.includes(e));
+    const table = list => list.length ? '<table>' + list.map(row).join('') + '</table>' : '';
+    const up = path ? '<tr><td><a href="' + esc(H(repo, 'tree', rev, path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')) + '">..</a></td><td></td></tr>' : '';
+    const here = location.hash;
     render(crumbs(repo, rev, 'tree', path) +
-      '<div class="row">' + refPicker(refs, rev, v => H(repo, 'tree', v, path)) + tabs(repo, rev, 'tree') +
+      '<div class="row">' + refPicker(refs, rev, v => H(repo, 'tree', v, path), 'ref', await head) + tabs(repo, rev, 'tree') +
       '<span class="muted">at <a class="oid" href=\"' + esc(H(repo, 'commit', commit)) + '\">' + esc(short(commit)) + '</a></span></div>' +
-      '<table>' + up + rows + '</table>');
+      '<div id="latest"></div>' +
+      '<table>' + up + shown.map(row).join('') + '</table>' +
+      fold(plural(files.length, 'more file'), table(files)) +
+      fold(plural(docs.length, 'document'), table(docs)) +
+      fold(plural(dots.length, 'hidden entry', 'hidden entries') + ' <span class="muted">(names that start with a dot)</span>', table(dots)) +
+      (readme ? '<div id="readme"></div>' : ''));
     Console.mount('repo', repo);
+    // The newest commit, in its line over the list when it answers.
+    newest.then(last => {
+      const box = document.getElementById('latest');
+      if (location.hash !== here || !box || !last || last.oid !== commit) return;
+      const title = typeof last.message === 'string' ? last.message.split('\n')[0] : '';
+      box.innerHTML = '<div class="latest"><a href=\"' + esc(H(repo, 'commit', commit)) + '\" title=\"' + esc(title) + '\">' + esc(title || '(no message)') + '</a>' +
+        '<span class="muted">' + esc(last.author ? last.author.name : '?') + ' &middot; ' + esc(when(last.author && last.author.time)) + '</span></div>';
+    });
+    if (!readme) return;
+    // The README, read at the commit the list is of. It is an extra: a
+    // read that fails leaves the list as it is.
+    try {
+      const file = (path ? path + '/' : '') + readme.name;
+      const { data } = await api(enc(repo) + '/blob/' + encodeURIComponent(commit) + '/' + enc(file));
+      const box = document.getElementById('readme');
+      if (location.hash !== here || !box || typeof data !== 'string' || isBinary(data) || data.length > MAX_DIFF_CHARS) return;
+      box.innerHTML = '<div class="readme"><h3><a href="' + esc(H(repo, 'blob', rev, file)) + '">' + esc(readme.name) + '</a></h3>' +
+        (isMarkdown(readme.name) && data.length <= Md.MAX ? Md.draw(data, linkFrom(repo, rev, file), { fold: true }) : '<div class="md"><pre>' + esc(data) + '</pre></div>') + '</div>';
+    } catch (_) {}
   }
 
   async function showBlob(repo, rev, path) {
@@ -887,10 +1188,14 @@ const Routes = (() => {
     const read = await api(enc(repo) + '/blob/' + encodeURIComponent(at) + '/' + enc(path));
     const data = read.data, commit = read.commit || at;
     const binary = isBinary(data);
+    const source = () => '<pre class="src">' + data.split('\n').map(l => '<span class="l">' + esc(l) + '</span>').join('') + '</pre>';
     const body = binary
       ? '<p class="muted">binary file, ' + data.length + ' bytes</p>'
-      : '<pre class="src">' + data.split('\n').map(l => '<span class="l">' + esc(l) + '</span>').join('') + '</pre>';
+      : isMarkdown(path) && data.length <= Md.MAX
+        ? Md.draw(data, linkFrom(repo, rev, path)) + fold('source, ' + plural(data.split('\n').length, 'line'), source())
+        : source();
     render(crumbs(repo, rev, 'blob', path) +
+      '<div class="row">' + tabs(repo, rev, '') + '</div>' +
       '<div class="row"><span class="muted">' + data.length + ' bytes at <a class="oid" href=\"' + esc(H(repo, 'commit', commit)) + '\">' + esc(short(commit)) + '</a></span>' +
       '<a href="' + esc(GIT) + '/api/' + esc(enc(repo)) + '/blob/' + esc(encodeURIComponent(commit)) + '/' + esc(enc(path)) + '">raw</a>' +
       '<span class="muted"><code>git show ' + esc(short(commit)) + ':' + esc(path) + '</code> reproduces this</span></div>' + body);
@@ -899,14 +1204,15 @@ const Routes = (() => {
   // A commit in a list: its first line, who, when, its tree.
   function commitRow(repo, c) {
     const title = (c.message || '').split('\n')[0];
-    return '<div class="commit"><a href=\"' + esc(H(repo, 'commit', c.oid)) + '\"><b>' + esc(title || '(no message)') + '</b></a>' +
+    return '<div class="commit"><a class="one" href=\"' + esc(H(repo, 'commit', c.oid)) + '\" title=\"' + esc(title) + '\"><b>' + esc(title || '(no message)') + '</b></a>' +
       '<div class="muted">' + esc(c.author ? c.author.name : '?') + ' &middot; ' + esc(when(c.author && c.author.time)) + ' &middot; <a class="oid" href=\"' + esc(H(repo, 'tree', c.oid)) + '\">' + esc(short(c.oid)) + '</a></div></div>';
   }
 
   async function showCommits(repo, rev) {
+    const head = headOf(repo);
     const [{ data: refs }, { data: list }] = await Promise.all([api(enc(repo) + '/refs'), api(enc(repo) + '/commits/' + encodeURIComponent(rev) + '?n=50')]);
     const items = list.map(c => commitRow(repo, c)).join('');
-    render(crumbs(repo, rev, 'commits', '') + '<div class="row">' + refPicker(refs, rev, v => H(repo, 'commits', v)) + tabs(repo, rev, 'commits') + '</div>' + items);
+    render(crumbs(repo, rev, 'commits', '') + '<div class="row">' + refPicker(refs, rev, v => H(repo, 'commits', v), 'ref', await head) + tabs(repo, rev, 'commits') + '</div>' + items);
   }
 
   // A branch against another (#/<repo>/compare/<head>/<base>, the base
@@ -921,14 +1227,15 @@ const Routes = (() => {
     const here = location.hash;
     const comparing = api(enc(repo) + '/compare/' + encodeURIComponent(head) + '?base=' + encodeURIComponent(base));
     comparing.catch(() => {});
-    const { data: refs } = await api(enc(repo) + '/refs');
+    const [{ data: refs }, headRef] = await Promise.all([api(enc(repo) + '/refs'), headOf(repo)]);
     const at = (h, b) => H(repo, 'compare', h, b === 'HEAD' ? '' : b);
     // Built when it is rendered: a picker's markup and where it goes
     // reach the page together.
     const top = () => crumbs(repo, head, 'compare', '') +
-      '<div class="row"><span>' + refPicker(refs, head, v => at(v, base)) +
-      ' <span class="muted">against</span> ' + refPicker(refs, base, v => at(head, v), 'base') + '</span>' +
-      tabs(repo, head, 'compare') + '<a href="' + esc(at(base, head)) + '">the other way round</a></div>';
+      '<div class="row">' + tabs(repo, head, 'compare') + '</div>' +
+      '<div class="row"><span class="cmp">' + refPicker(refs, head, v => at(v, base), 'ref', headRef, 'changes in') +
+      refPicker(refs, base, v => at(head, v), 'base', headRef, 'against') +
+      '<a class="swap" href="' + esc(at(base, head)) + '" title="the other way round">&#8644; swap</a></span></div>';
     let d;
     try {
       ({ data: d } = await comparing);
@@ -943,7 +1250,7 @@ const Routes = (() => {
     const n = (k, what) => num(k) + ' ' + what + (k === 1 ? '' : 's');
     const where = !d.merge_base
       ? 'The two share no history: there is no commit both descend from.'
-      : d.head === d.base ? 'The two are the same commit, ' + oid(d.head) + '.'
+      : d.head === d.base ? 'The two are the same commit, ' + oid(d.head) + ', so there is nothing to compare. Choose another branch or tag in either menu.'
       : n(d.ahead, 'commit') + ' ahead of ' + esc(base) + ', ' + n(d.behind, 'commit') + ' behind it; they part at ' + oid(d.merge_base) + '.';
     // The names are the reader's; the commits they were read as are the
     // canister's, and what the numbers are of.
@@ -987,7 +1294,9 @@ const Routes = (() => {
     const rows = list.map(p => '<div class="commit"><a href="' + esc(PR(repo, p.id)) + '"><b>' + esc(p.title) + '</b></a> ' + badge(p) +
       '<div class="muted">#' + num(p.id) + ' &middot; ' + esc(p.head) + ' into ' + esc(p.base) + ' &middot; opened ' + esc(nsWhen(p.opened_ns)) +
       ' by <span class="oid" title="' + esc(p.author) + '">' + esc(short(String(p.author))) + '</span></div></div>').join('');
-    render(top + (rows || '<p class="muted">' + (done ? 'None merged or closed.' : 'None open.') + '</p>') +
+    const none = '<div class="empty"><p><b>' + (done ? 'No pull request has been merged or closed.' : 'No pull request is open.') + '</b></p>' +
+      '<p class="muted">A pull request asks to bring one branch into another, and shows what it would change. Push a branch, then <a href="' + esc(H(repo, 'compare', 'HEAD')) + '">compare</a> it; a wallet that may write to the repository opens the request.</p></div>';
+    render(top + (rows || none) +
       (typeof d.next === 'number' ? '<p><a href="' + esc(PL(repo, (done ? 'done' : 'open') + '/' + num(d.next))) + '">older</a></p>' : ''));
     if (!done) Console.mount('pulls', repo);
   }
@@ -1069,13 +1378,19 @@ const Routes = (() => {
     try { c = { oid: said.oid, ...Objects.commit((await read(said.oid, 'commit')).body) }; }
     catch (e) { unchecked = e.message || String(e); }
     const who = (label, id) => id ? '<tr><th>' + label + '</th><td>' + esc(id.name) + ' &lt;' + esc(id.email) + '&gt; <span class="muted">' + esc(when(id.time)) + ' ' + esc(id.tz) + '</span></td></tr>' : '';
+    const lines = String(c.message || '').trimEnd().split('\n');
+    const rest = lines.slice(1).join('\n').replace(/^\n+/, '');
     render(crumbs(repo, c.oid, 'commits', '') +
-      '<table>' +
-      '<tr><th>commit</th><td class="oid">' + esc(c.oid) + ' &middot; <a href=\"' + esc(H(repo, 'tree', c.oid)) + '\">browse files</a></td></tr>' +
+      '<div class="row">' + tabs(repo, 'HEAD', '') + '</div>' +
+      '<h2 class="title">' + esc(lines[0] || '(no message)') + '</h2>' +
+      '<p class="muted">' + esc(c.author ? c.author.name : '?') + ' &middot; ' + esc(when(c.author && c.author.time)) + ' &middot; commit <span class="oid">' + esc(c.oid) + '</span> &middot; <a href=\"' + esc(H(repo, 'tree', c.oid)) + '\">browse files</a></p>' +
+      fold('the rest of the message, ' + plural(rest ? rest.split('\n').length : 0, 'line'), rest ? '<pre>' + esc(rest) + '</pre>' : '') +
+      fold('tree, parents, author and committer', '<table>' +
+      '<tr><th>commit</th><td class="oid">' + esc(c.oid) + '</td></tr>' +
       '<tr><th>tree</th><td class="oid">' + esc(c.tree) + '</td></tr>' +
       (c.parents.length ? '<tr><th>parents</th><td class="oid">' + c.parents.map(p => '<a href=\"' + esc(H(repo, 'commit', p)) + '\">' + esc(p) + '</a>').join('<br>') + '</td></tr>' : '') +
       who('author', c.author) + who('committer', c.committer) +
-      '</table><pre>' + esc(c.message) + '</pre>' +
+      '</table>') +
       (unchecked === null ? '<p class="checked">Read from the commit object itself, which hashes to this id.</p>'
         : '<p class="err">Not checked against the commit\'s id (' + esc(unchecked) + '): this is the canister\'s unchecked account of it.</p>') +
       '<div id="diff"><p class="muted">reading what changed&hellip;</p></div>');
@@ -1459,7 +1774,21 @@ const Console = (() => {
 
   async function reposPanel() {
     let html = '<div class="panel"><h3>console</h3>';
-    if (!me) { html += '<p class="muted">' + (SIGNS ? 'Connect a wallet' : 'Sign in') + ' to create repositories, mint push tokens, manage members and votes, deposit cycles, and hold gas for EVM transactions. Reads need no sign-in.' + (SIGNS ? '' : ' Here, ' + elsewhere() + '.') + '</p></div>'; return html; }
+    if (!me) {
+      // A visitor: what a wallet is for here, and what it costs, each a
+      // line that opens. The prices are the canister's own, read as the
+      // signed-in panel reads them; without them the line is left out.
+      const pricing = await get('pricing').catch(() => null);
+      const does = '<ul><li>Create repositories, and set who may write to them.</li><li>Mint and revoke the tokens a <code>git push</code> carries.</li>' +
+        '<li>Vote on a commit, where a repository asks for approvals before it deploys.</li><li>Deposit cycles, which pay for pushes and storage, and hold gas for a repository\'s EVM transactions.</li></ul>';
+      let costs = '';
+      try { costs = pricing ? '<p>Creating a repository costs ' + fmtT(pricing.create_repo) + '. A push costs ' + fmtT(pricing.push_base) + ' and ' + num(pricing.push_per_byte) + ' cycles a byte. Storage is ' + num(pricing.rent_per_byte_year) + ' cycles a byte a year.</p>' +
+        '<p class="muted">The Internet Computer prices a trillion cycles (1 T) at one XDR, so a billion cycles is a thousandth of one. Reading, cloning and fetching cost a visitor nothing.</p>' : ''; } catch (_) {}
+      html += '<p class="muted">' + (SIGNS ? 'Connect a wallet' : 'Sign in') + ' to create repositories, mint push tokens, manage members and votes, deposit cycles, and hold gas for EVM transactions. Reads need no sign-in.' + (SIGNS ? '' : ' Here, ' + elsewhere() + '.') + '</p>' +
+        '<details class="fold"><summary>what a wallet does here</summary>' + does + '</details>' +
+        (costs ? '<details class="fold"><summary>what it costs</summary>' + costs + '</details>' : '') + '</div>';
+      return html;
+    }
     // What the wallet holds on the ledgers, read anonymously; null when a ledger did not answer.
     // They start now and land in the panel when they answer; the controls
     // below wait only for the canister's reads.
