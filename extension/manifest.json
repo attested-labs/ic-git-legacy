@@ -16,6 +16,7 @@
     "https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/*",
     "https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/*",
     "https://ic-git.com/*",
+    "https://*.ic-git.com/*",
     "https://*.icp0.io/*",
     "https://icp-api.io/*",
     "https://ethereum-sepolia-rpc.publicnode.com/*",
@@ -29,7 +30,8 @@
       "matches": [
         "https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/site/*",
         "https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/site/*",
-        "https://ic-git.com/*"
+        "https://ic-git.com/*",
+        "https://*.ic-git.com/*"
       ],
       "js": [
         "main.js"
@@ -41,7 +43,8 @@
       "matches": [
         "https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/site/*",
         "https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/site/*",
-        "https://ic-git.com/*"
+        "https://ic-git.com/*",
+        "https://*.ic-git.com/*"
       ],
       "js": [
         "content.js"

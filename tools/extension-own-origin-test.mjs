@@ -74,7 +74,7 @@ function answer(req, res) {
   const html = (body, headers = {}) => { res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store', ...headers }); res.end('<!doctype html><title>t</title>' + body); };
   // What a page kept before the extension covered its origin.
   const PLANT = '<script>localStorage.setItem("planted", "1"); document.cookie = "planted=1; Secure; Path=/; Max-Age=3600"; indexedDB.open("planted");</script><p>planted</p>';
-  if (host === ID + '.icp0.io' || host === ID2 + '.icp0.io' || host === 'ic-git.com') {
+  if (host === ID + '.icp0.io' || host === ID2 + '.icp0.io' || host === 'ic-git.com' || host.endsWith('.ic-git.com')) {
     // The plant page says nothing of ic-git: an answer whose header was
     // stripped on the way, at a host the extension does not know yet.
     if (path === '/plant') return html(PLANT);
@@ -310,6 +310,37 @@ async function chromeCases(bin) {
     await b.go(HOME + '/', 9_000);
     pg = await shownPage(); bd = await badgeOf();
     report('  ...and its root too', pg.page === 'ic-git:' && pg.origin === HOME && bd && bd.text === 'OK', { pg, bd });
+
+    // 8. Names under the zone. Whose a name is is the core's to say
+    // (siteAtDomain, stood in for): app.ic-git.com is the site host's
+    // site, nobody.ic-git.com is no site's. What the name answers is the
+    // domain's own page, with a script of its own, which never runs.
+    await b.evaluate(`(() => {
+      __asked.length = 0;
+      Verifier.siteAtDomain = async d => d === 'app.ic-git.com'
+        ? { ok: true, unread: false, domain: d, repo: 'demo', siteHost: ${JSON.stringify(ID)}, checks: [] }
+        : { ok: false, unread: false, domain: d, repo: null, siteHost: null, checks: [{ id: 'Z1', ok: false, label: 'the git canister names the site that holds ' + d, detail: 'no site holds it' }] };
+      return 'stood in';
+    })()`, b.sw);
+    const NAME = 'https://app.ic-git.com', NOBODY = 'https://nobody.ic-git.com';
+    await b.go(NAME + '/earn/', 9_000);
+    pg = await shownPage(); bd = await badgeOf();
+    const askedAt = await b.json('JSON.stringify(__asked)', b.sw);
+    report('Chrome, a name under the zone that a site host lists: its page is checked at the host, by its path, and written at the name',
+      pg.page === 'demo:earn/' && pg.origin === NAME && askedAt.length > 0 && askedAt.every(a => a.siteHost === ID && a.repo === 'demo' && a.path === 'earn/'), { pg, askedAt });
+    report('  ...with OK on the badge', bd && bd.text === 'OK', bd);
+    await b.evaluate("history.pushState({}, '', '/pools/7'); 'moved'");
+    await sleep(1_500);
+    bd = await badgeOf();
+    report('  ...kept while the page moves its own address', bd && bd.text === 'OK' && /\/pools\/7$/.test(bd.url), bd);
+    await b.go(NAME + '/', 9_000);
+    pg = await shownPage(); bd = await badgeOf();
+    report('  ...and its root too', pg.page === 'demo:' && pg.origin === NAME && bd && bd.text === 'OK', { pg, bd });
+    await b.go(NOBODY + '/', 7_000);
+    pg = await shownPage(); bd = await badgeOf();
+    const stopped = await b.json("JSON.stringify({ html: document.documentElement.outerHTML.length, shadow: [...document.querySelectorAll('*')].map(e => e.shadowRoot ? e.shadowRoot.textContent : '').join(' ') + ' ' + (document.body ? document.body.textContent : '') })");
+    report('Chrome, a name under the zone that no site holds: stopped, nothing of what it answers runs', pg.page === null && pg.origin === NOBODY && bd && bd.text !== 'OK', { pg, bd });
+    report('  ...and the stop page says why', /No recorded site is served at this name/.test(stopped.shadow) && /no site holds it/.test(stopped.shadow), stopped);
     await b.close();
   } finally {
     server.close();

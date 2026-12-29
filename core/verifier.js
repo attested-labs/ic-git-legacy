@@ -1608,7 +1608,9 @@ function unverifiableSubresource(servedPath, body) {
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
     const checks = [];
     const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
-    const out = { ok: false, domain, zone: zoneOf(o, domain), repo: null, siteHost: null, commit: null, checks };
+    // `unread`: the git canister could not be asked, so this says nothing
+    // of the name either way; a caller keeps what it knew.
+    const out = { ok: false, unread: false, domain, zone: zoneOf(o, domain), repo: null, siteHost: null, commit: null, checks };
     const Z1 = 'the git canister names the site that holds ' + domain, Z2 = 'that site has a site host';
     if (!out.zone) { check('Z1', false, Z1, 'it is under no zone this verifier learns names in'); return out; }
     let named;
@@ -1616,10 +1618,10 @@ function unverifiableSubresource(servedPath, body) {
       const [at] = await query(o, 'get_domain_site', domain, o.git);
       const repo = at && field(at, 'repo');
       named = typeof repo === 'string' && repo ? repo : null;
-    } catch (e) { check('Z1', false, Z1, 'get_domain_site: ' + (e.message || e)); return out; }
+    } catch (e) { out.unread = true; check('Z1', false, Z1, 'get_domain_site: ' + (e.message || e)); return out; }
     if (!check('Z1', !!named, Z1, named || 'no site holds it')) return out;
     let id;
-    try { id = await siteHostOf(named, o); } catch (e) { check('Z2', false, Z2, e.message || String(e)); return out; }
+    try { id = await siteHostOf(named, o); } catch (e) { out.unread = true; check('Z2', false, Z2, e.message || String(e)); return out; }
     if (!check('Z2', !!id, Z2, id || named + ' is served by the git canister itself, which certifies no list of a site\'s names')) return out;
     const host = await readSiteHost(id, { ...options, domain });
     checks.push(...host.checks);

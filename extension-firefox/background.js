@@ -84,19 +84,36 @@ const originOf = host => 'https://' + host + '.raw.icp0.io';
 // checked: at the repo's site host, when the git canister names one and
 // it is known for that repo's (SiteHosts.resolve); else on the git
 // canister's own host.
-const DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
-const hostOfDomain = d => SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
+const PINNED_DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
+// And the names learned under a zone (Verifier.DEFAULTS.zones; site-
+// hosts.js `name`), each the site its site host certifies it for: `id` is
+// that host. Read after SiteHosts.ready.
+const DOMAINS = () => [...PINNED_DOMAINS, ...SiteHosts.names()];
+const ZONES = Verifier.DEFAULTS.zones;
+const hostOfDomain = d => d.id || SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
 const domainOrigin = d => 'https://' + d.domain;
-// Before a URL at a pinned domain is read as a site's (siteOf): which
-// host its repo has, asked if it is not known or the answer is old.
+// Before a URL at a domain is read as a site's (siteOf): at a name under
+// a zone, whose it is; at a pinned domain, which host its repo has. Each
+// asked if it is not known or the answer is old.
 const settled = async href => {
   await SiteHosts.ready;
+  const z = SiteHosts.zoneName(href);
+  if (z) return nameAt(z);
   let d;
-  try { const o = new URL(href).origin; d = DOMAINS.find(d => domainOrigin(d) === o); } catch (_) { /* not a URL */ }
+  try { const o = new URL(href).origin; d = PINNED_DOMAINS.find(d => domainOrigin(d) === o); } catch (_) { /* not a URL */ }
   if (d) await SiteHosts.resolve(d.repo).catch(() => {});
 };
-// Every origin a site's page can be at.
-const SITE_ORIGINS = [...HOSTS.map(originOf), ...DOMAINS.map(domainOrigin)];
+// Learn whose a name under a zone is (again, with `force`). The first
+// time it is a site's, what its origin kept from before goes (clearOnce),
+// and its service workers.
+async function nameAt(name, force) {
+  const was = SiteHosts.named(name);
+  const now = await SiteHosts.name(name, force).catch(() => was);
+  if (now && !(was && was.id === now.id && was.repo === now.repo)) { await clearWorkers([name]).catch(() => {}); await clearOnce().catch(() => {}); }
+}
+// Every origin a site's page can be at, a zone's names as one pattern:
+// what checkHosts asks the browser whether this package may reach.
+const SITE_ORIGINS = [...HOSTS.map(originOf), ...PINNED_DOMAINS.map(domainOrigin), ...ZONES.map(z => 'https://*.' + z)];
 // The registry is read through both; they must return the same answer.
 const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];
 const REFRESH_MINUTES = 10;
@@ -132,11 +149,11 @@ const REFRESH = '<!doctype html><html><head><meta charset="utf-8"><meta http-equ
 // A page held (`held`): under /site/ on a host, any page at a pinned domain
 // or a known site host. FILTER hears every icp0.io host too, since which
 // are site hosts is learned.
-const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...DOMAINS.map(d => domainOrigin(d) + '/*'), 'https://*.icp0.io/*'], types: ['main_frame'] };
+const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...PINNED_DOMAINS.map(d => domainOrigin(d) + '/*'), ...ZONES.map(z => 'https://*.' + z + '/*'), 'https://*.icp0.io/*'], types: ['main_frame'] };
 // Every response from a pinned domain or a known site host: the page's own
 // requests there are answered by it too, and lose the same headers
 // (STRIP).
-const DOMAIN_FILTER = { urls: [...DOMAINS.map(d => domainOrigin(d) + '/*'), 'https://*.icp0.io/*'] };
+const DOMAIN_FILTER = { urls: [...PINNED_DOMAINS.map(d => domainOrigin(d) + '/*'), ...ZONES.map(z => 'https://*.' + z + '/*'), 'https://*.icp0.io/*'] };
 
 // Every document of the two hosts but a page under /site/ (FILTER's): no
 // script either. Script at any address of a host is on the checked page's
@@ -227,7 +244,7 @@ function siteOf(href) {
   if (SiteHosts.covers(href)) return SiteHosts.at(href);
   try {
     const u = new URL(href);
-    const d = DOMAINS.find(d => u.origin === domainOrigin(d));
+    const d = DOMAINS().find(d => u.origin === domainOrigin(d));
     if (d) {
       const path = SiteHosts.pagePath(u.pathname), host = hostOfDomain(d);
       return path === null ? null : { host, repo: d.repo, domain: d.domain, path, ...(isSiteHost(host) ? { siteHost: true } : {}) };
@@ -242,14 +259,14 @@ function siteOf(href) {
 // host's <id>.icp0.io -- as a host name, or undefined.
 const domainAt = href => {
   if (SiteHosts.covers(href)) return SiteHosts.domain(SiteHosts.idOf(href));
-  try { const o = new URL(href).origin; return (DOMAINS.find(d => domainOrigin(d) === o) || {}).domain; } catch (_) { return undefined; }
+  try { const o = new URL(href).origin; return (DOMAINS().find(d => domainOrigin(d) === o) || {}).domain || SiteHosts.zoneName(href) || undefined; } catch (_) { return undefined; }
 };
 // Whether a URL is a page under /site/ on one of the hosts, or any page at
 // a pinned domain or a known site host: a page this extension holds.
 const held = href => {
   try {
     const u = new URL(href);
-    return HOSTS.some(h => u.origin === originOf(h)) && u.pathname.startsWith('/site/') || DOMAINS.some(d => u.origin === domainOrigin(d)) || SiteHosts.covers(href);
+    return HOSTS.some(h => u.origin === originOf(h)) && u.pathname.startsWith('/site/') || PINNED_DOMAINS.some(d => u.origin === domainOrigin(d)) || Boolean(SiteHosts.zoneName(href)) || SiteHosts.covers(href);
   } catch (_) { return false; }
 };
 // A response at an icp0.io host, but the two hosts' and a known site
@@ -383,17 +400,19 @@ const clearedFor = new Map(), unheld = new Map();
 // workers only, so a domain it covered is cleared once by this one.
 async function clearOnce() {
   const { clearedDomains = [] } = await browser.storage.local.get('clearedDomains');
-  for (const d of DOMAINS.filter(d => !clearedDomains.includes(d.domain))) {
+  await SiteHosts.ready;
+  for (const d of DOMAINS().filter(d => !clearedDomains.includes(d.domain))) {
     if (await clearOrigin(domainOrigin(d)).then(() => true, () => false)) clearedDomains.push(d.domain);
   }
   await browser.storage.local.set({ clearedDomains });
 }
 async function clearAll() {
-  await clearWorkers(DOMAINS.map(d => d.domain)).catch(() => {});
+  await SiteHosts.ready;
+  await clearWorkers(DOMAINS().map(d => d.domain)).catch(() => {});
   await clearOnce().catch(() => {});
   // A tab already at a pinned domain was loaded before this package ran
   // there (at install, or by a worker since removed): it loads again.
-  for (const d of DOMAINS) for (const t of await browser.tabs.query({ url: domainOrigin(d) + '/*' }).catch(() => [])) browser.tabs.reload(t.id).catch(() => {});
+  for (const d of DOMAINS()) for (const t of await browser.tabs.query({ url: domainOrigin(d) + '/*' }).catch(() => [])) browser.tabs.reload(t.id).catch(() => {});
 }
 browser.runtime.onInstalled.addListener(clearAll);
 browser.runtime.onStartup.addListener(clearAll);
@@ -451,6 +470,7 @@ const summary = (site, domain) => ({
   via: site.via || null, policyError: site.policyError || null,
   backends: site.backends || [], warning: site.warning || '',
   openAnyway: !domain && site.openAnyway !== false,
+  ...(typeof site.why === 'string' ? { why: site.why } : {}),
 });
 // Where a tab's OK was reached, while the badge says it: kept in
 // storage.session as well, because Firefox ends an idle background page
@@ -624,7 +644,7 @@ async function decide(d, bytes) {
   await settled(d.url);
   if (!held(d.url)) { if (latest.get(d.tabId) === d.requestId) latest.delete(d.tabId); return bytes; }
   const at = siteOf(d.url);
-  if (at === null) { settle(d, 'uncovered'); return BARE; }
+  if (at === null) { const z = SiteHosts.zoneName(d.url); settle(d, 'uncovered', z ? { why: SiteHosts.whyNot(z) } : undefined); return BARE; }
   const { host, repo, path } = at;
   if (!own(at) && await allowed(d.tabId, keyOf(host, repo))) { settle(d, 'allowed', { repo }); return bytes; }
   const site = (await load())[keyOf(host, repo, path)];
@@ -718,7 +738,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     // No held response for this page (one restored from history, say):
     // say what the site's state is, and let a reload settle the rest.
     const at = siteOf(msg.url);
-    if (at === null) return { status: 'uncovered' };
+    if (at === null) { const z = SiteHosts.zoneName(msg.url); return { status: 'uncovered', ...(z ? { site: { why: SiteHosts.whyNot(z) } } : {}) }; }
     // At a pinned domain or a site host what arrives unheld is the
     // origin's, unchecked: never "verified". Loaded again, it is held;
     // unheld once more, it is stopped.
@@ -746,7 +766,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
   if (msg.type === 'retry') {
     // At a pinned domain, where its site is served is asked again first,
     // since that may be what changed.
-    if (at.domain) await SiteHosts.resolve(at.repo, true).catch(() => {});
+    if (at.domain) await (SiteHosts.zoneName('https://' + at.domain + '/') ? nameAt(at.domain, true) : SiteHosts.resolve(at.repo, true).catch(() => {}));
     const now = siteOf(sender.url) || at;
     const site = await verifySite(now.host, now.repo, now.path).catch(e => failedSite(now.host, now.repo, e, now.path));
     return { status: site.status, site: summary(site, own(now)) };
@@ -810,7 +830,9 @@ browser.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'refresh') return;
   await SiteHosts.reread().catch(() => {});
   // Which of the pinned domains' repos have a site host: asked again.
-  for (const repo of new Set(DOMAINS.map(d => d.repo))) await SiteHosts.resolve(repo, true).catch(() => {});
+  for (const repo of new Set(PINNED_DOMAINS.map(d => d.repo))) await SiteHosts.resolve(repo, true).catch(() => {});
+  // And whose each learned name is.
+  for (const n of SiteHosts.names()) await nameAt(n.domain, true);
   // Each site's entrypoint. Its other pages are checked again when a tab
   // next loads one, which is when it matters.
   for (const site of Object.values(await load())) if (site.host && !site.path) await verifySite(site.host, site.repo).catch(() => {});
