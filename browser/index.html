@@ -524,7 +524,8 @@ const Objects = (() => {
   const LIMITS = { changes: 1000, dirs: 4000 };
   const MAX_DEPTH = 128, MAX_PATH = 4096, TREE_BYTES = 8 << 20;
   // Pairs of trees asked for at once, ahead of a walk (diff, below).
-  const AHEAD = 4;
+  // And how many bytes of trees the reads ahead may be past the walk.
+  const AHEAD = 4, AHEAD_LEAD = 1 << 20;
   const isOid = o => typeof o === 'string' && /^[0-9a-f]{40}$/.test(o);
   const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   // Bytes as a string of one character each: two such strings compare as
@@ -666,8 +667,11 @@ const Objects = (() => {
     // every tree again through `read`, which keeps the ones it has, and
     // is what bounds, orders and refuses. No more trees are asked for
     // here than the walk may open, a few pairs at a time, and none once
-    // the walk is over.
-    let asked = 0, live = 0, over = false;
+    // the walk is over, once they have read as many bytes as the walk
+    // may, or once they are AHEAD_LEAD bytes past what the walk has
+    // read: a walk that waits on one tree, or stops at its bound of
+    // changes, has not paid for the rest.
+    let asked = 0, live = 0, over = false, led = 0;
     const waiting = [];
     const ahead = async (o, n, depth) => {
       if (depth > MAX_DEPTH || asked + 2 > limits.dirs) return;
@@ -677,6 +681,8 @@ const Objects = (() => {
       let a, b;
       try { if (!over) [a, b] = await Promise.all([o ? read(o, 'tree') : null, n ? read(n, 'tree') : null]); }
       catch (_) { over = true; }
+      led += (a ? a.body.length : 0) + (b ? b.body.length : 0);
+      if (led > TREE_BYTES || led > bytes + AHEAD_LEAD) over = true;
       live--;
       const next = waiting.shift();
       if (next) next();
