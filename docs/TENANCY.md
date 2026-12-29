@@ -1605,6 +1605,17 @@ that a site holds), and refuses the list unless (tenancy.rs `may_name`):
   one. The verifying extensions lean on this where they learn a name's
   site from its host (docs/EXTENSION.md, "Zones").
 
+What is judged must still hold when the domains change, since the proofs
+are looked up in between and other calls land meanwhile. The authority
+judges the names again, as the accounts are then, in the message that
+sends the list; and it sends whose each name was when it asked, which
+the git side holds to what is so in the message that changes the domains
+(git site.rs `set_domains_as_seen`), refusing the list if a name, or the
+nearest held domain above it, changed hands. So of two accounts that
+name one free domain at the same time, the first to land keeps it. A
+list refused so is refunded its fee, not its lookups, and may be sent
+again.
+
 An operator's call may do either, proven as any call is, as an operator
 may take a domain off any site: it is how a domain whose holder is gone
 is handed on, and how a name under ic-git's own domain is given to a

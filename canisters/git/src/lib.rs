@@ -214,7 +214,7 @@ async fn set_site(m: wire::SetSite) -> Result<(), String> {
 /// decided who may.
 #[ic_cdk::update(guard = "from_authority")]
 async fn set_site_domains(m: wire::SetSiteDomains) -> Result<(), String> {
-    answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default()).await)
+    answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default(), m.seen).await)
 }
 
 /// `GitSide::set_site_host`: turn the site's host on, with the cycles
