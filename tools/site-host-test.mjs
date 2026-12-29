@@ -463,7 +463,7 @@ const judged = async opts => (await V.checkBackends(REPO, { ...world(opts), cani
   const pool = tree([['100644', 'index.html', POOL]]);
   const earn = tree([['40000', '[pool]', pool], ['100644', 'index.html', EARN]]);
   const empty = tree([['100644', 'readme.txt', blob('no page here')]]);
-  const site = (fallback = true) => tree([...(fallback ? [['100644', '200.html', SHELL]] : []), ['100644', 'about.html', ABOUT], ['100644', 'app.js', JS], ['40000', 'earn', earn], ['40000', 'empty', empty], ['100644', 'index.html', HOME]]);
+  const site = (fallback = true) => tree([...(fallback ? [['100644', '200.html', SHELL]] : []), ['100644', 'OLD.HTM', ABOUT], ['100644', 'about.HTML', ABOUT], ['100644', 'about.html', ABOUT], ['100644', 'app.js', JS], ['40000', 'earn', earn], ['40000', 'empty', empty], ['100644', 'index.html', HOME]]);
   const fixtures = tree([['40000', 'earn', tree([['100644', 'index.html', EVIL]])], ['100644', 'index.html', EVIL]]);
   const made = fallback => {
     const dist = site(fallback), top = tree([['40000', 'dist', dist], ['40000', 'fixtures', fixtures]]);
@@ -481,7 +481,7 @@ const judged = async opts => (await V.checkBackends(REPO, { ...world(opts), cani
     return V.verify({ ...(git ? { host: GIT, repo: REPO } : { siteHost: HOST }), path, ...w }).then(r => ({ r, url }));
   };
   const ids = r => r.checks.map(c => c.id).join(' ');
-  for (const [path, file, served] of [['earn/', 'dist/earn/index.html', EARN], ['earn', 'dist/earn/index.html', EARN], ['earn/%5Bpool%5D/', 'dist/earn/[pool]/index.html', POOL], ['about.html', 'dist/about.html', ABOUT]]) {
+  for (const [path, file, served] of [['earn/', 'dist/earn/index.html', EARN], ['earn', 'dist/earn/index.html', EARN], ['earn/%5Bpool%5D/', 'dist/earn/[pool]/index.html', POOL], ['about.html', 'dist/about.html', ABOUT], ['about.HTML', 'dist/about.HTML', ABOUT], ['OLD.HTM', 'dist/OLD.HTM', ABOUT]]) {
     const { r, url } = await at(path, bytes(served));
     assert.equal(failed(r), null, path);
     assert.equal(r.verified, true);

@@ -5673,7 +5673,8 @@ function unverifiableSubresource(servedPath, body) {
   // commit (pageAt), read from the objects and compared with what was
   // served. Two checks stand in for B, which is of the root's page alone:
   //   P  the address is an HTML page of the site: the file it is answered
-  //      with is named .html or .htm, the names the serving types as HTML.
+  //      with is named .html or .htm, in any case, the names the serving
+  //      types as HTML.
   //      Any other file of the commit (a script, a data file) is no page:
   //      read as one, markup in it would run as the site's own.
   //   B  the site root holds the recorded entrypoint: the root the canister
@@ -5684,7 +5685,7 @@ function unverifiableSubresource(servedPath, body) {
   // A site host's own two answers under /.well-known are never a site's
   // page (ic_git_serve::host::reserved).
   const RESERVED = ['.well-known/ic-git-site', '.well-known/ic-domains'];
-  const HTML_NAME = /\.html?$/;
+  const HTML_NAME = /\.html?$/i;
   async function verify(options) {
     const o = { ...DEFAULTS, ...options };
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);

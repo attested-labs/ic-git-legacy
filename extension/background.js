@@ -152,9 +152,7 @@ async function nameAt(name, force) {
 }
 // Ask which host a pinned domain's repo has (again, with `force`). When
 // the answer changes, the domain is another site's in state from then on
-// (the site on the other host), and the rules the site it was pinned for
-// left at the domain go: two pinned policies there would each refuse the
-// other's scripts.
+// (the site on the other host), and what was kept for the repo goes.
 async function resolveRepo(repo, force) {
   const was = SiteHosts.hostFor(repo);
   const now = await SiteHosts.resolve(repo, force).catch(() => was);
