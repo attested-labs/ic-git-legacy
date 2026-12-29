@@ -1910,6 +1910,13 @@ fn get_site(repo: String) -> Option<site::SiteConfig> {
     site::get_config(&repo)
 }
 
+/// Whose a domain is: the repo whose site holds it, and the nearest held
+/// domain above it (site.rs `domain_site`).
+#[ic_cdk::query]
+fn get_domain_site(domain: String) -> ic_git_types::git_side::DomainSite {
+    site::domain_site(&domain)
+}
+
 // --- Track A: EVM deployment (phases E0/E1; see ROADMAP.md) ------------------
 
 /// Configure EVM signing and broadcast: the EVM RPC canister principal, the

@@ -2552,6 +2552,46 @@ impl Drop for DomainsTurn {
     }
 }
 
+/// May this repo's site name `d`, given whose it is now (`at`, the git
+/// side's `domain_site`)? The DNS proof says who holds the domain's DNS
+/// today, and that is all it says: whoever takes a domain's DNS over (at
+/// its registrar, as the Curve frontend's was in 2022) can write the
+/// record. So the proof alone names only a domain that is nobody's yet:
+///
+/// - A domain a site holds moves only to a site of the same account, in
+///   the one call as before. Another account's site names it once its
+///   holder has given it up (a list without it), or an operator has taken
+///   it off. Until 2026-12 it moved to any site with its proof.
+/// - A name under a domain a site holds (`app.example.com` under
+///   `example.com`) is named only by a site of that holder's account. So
+///   the holder of a domain holds every name under it, and a verifier
+///   that learns such names from their hosts (docs/EXTENSION.md, zones)
+///   is shown none its holder did not name. Until 2026-12 any site named
+///   one with its proof.
+///
+/// An operator's call may do either, as an operator may take a domain off
+/// any site: the proof is still asked. A repo with no owner (an exempt
+/// one) is of no account, so only an operator names a held name for it.
+fn may_name(repo: &str, m: &RepoMeta, operator: bool, d: &str, at: &ic_git_types::git_side::DomainSite) -> Result<(), String> {
+    if operator {
+        return Ok(());
+    }
+    let same_account = |other: &str| other == repo || (m.owner.is_some() && meta(other).and_then(|o| o.owner) == m.owner);
+    if let Some(holder) = at.repo.as_deref().filter(|h| !same_account(h)) {
+        return Err(format!(
+            "{d:?} is held by {holder}, a site of another account: a held domain does not move by its DNS proof alone. \
+             Its holder gives it up first (a list without it), or an operator takes it off"
+        ));
+    }
+    if let Some(above) = at.under.as_ref().filter(|u| !same_account(&u.repo)) {
+        return Err(format!(
+            "{d:?} is under {:?}, which {} holds, a site of another account: a name under a held domain is named only by its holder's account, or by an operator",
+            above.domain, above.repo
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, repo: &str, who: &Principal, operator: bool, domains: Vec<String>) -> Result<(), String> {
     use ic_git_types::git_side::MAX_SITE_DOMAINS;
     use ic_git_types::side::Failure;
@@ -2575,6 +2615,13 @@ pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, rep
         Err(f) => return Err(format!("the site's domains could not be read ({f}); nothing was charged, try again")),
     };
     let added: Vec<&String> = names.iter().filter(|d| !held.contains(d)).collect();
+    // Whose each new name is now, before anything is charged or looked up.
+    for d in &added {
+        match crate::to_git::domain_site(d).await {
+            Ok(at) => may_name(repo, &m, operator, d, &at)?,
+            Err(f) => return Err(format!("whose {d} is could not be read ({f}); nothing was charged, try again")),
+        }
+    }
     let lookups = added.len() * dns.resolvers().len();
     let per_lookup = if lookups == 0 { 0 } else { dns.cost() };
     let fee = pricing().push_base;
@@ -4584,59 +4631,103 @@ mod tests {
         crate::to_git::set_test_side(None);
     }
 
-    /// A domain another site holds moves to this one with its proof, in
-    /// the one call: the names the authority proved go to the git side
-    /// with the list, and only those are taken. A name the site held when
-    /// its list was read is not looked up again, so one another site
-    /// takes before the list lands is not taken back: the list is
-    /// refused, and its fee refunded.
+    /// A domain a site holds does not move by its DNS proof alone, and a
+    /// name under it is not another account's to name (`may_name`): the
+    /// proof says who holds the DNS today, which a hijacker does. Within
+    /// one account it moves with its proof, in the one call: the names
+    /// the authority proved go to the git side with the list, and only
+    /// those are taken. An operator's call moves it too, proven as any.
+    /// Once its holder has given it up it is anyone's to prove. A name
+    /// the site held when its list was read is not looked up again, so
+    /// one another site takes before the list lands is not taken back:
+    /// the list is refused, and its fee refunded.
     #[test]
     fn a_held_domain_moves_with_its_proof_and_only_with_it() {
         let git = Rc::new(Flaky::new());
         crate::to_git::set_test_side(Some(git.clone()));
         let (ann, ben) = (p(76), p(77));
-        for (who, repo) in [(&ann, "t-mv-a"), (&ben, "t-mv-b")] {
+        for (who, repo) in [(&ann, "t-mv-a"), (&ben, "t-mv-b"), (&ann, "t-mv-c")] {
             credit(who, 10_000_000_000);
             create_repo(repo, who, false).unwrap();
             run(crate::to_git::set_site(repo, String::new())).unwrap().unwrap();
         }
         let fee = pricing().push_base;
         let held = |repo: &str| run(crate::to_git::site_domains(repo)).unwrap().unwrap();
-        let name = |dns: &Proofs, repo: &str, who: &Principal, domains: &[&str]| {
-            run(super::set_site_domains_with(dns, repo, who, false, domains.iter().map(|d| d.to_string()).collect()))
+        let name_as = |dns: &Proofs, repo: &str, who: &Principal, operator: bool, domains: &[&str]| {
+            run(super::set_site_domains_with(dns, repo, who, operator, domains.iter().map(|d| d.to_string()).collect()))
         };
-        let ann_dns = Proofs(vec![("app.example", "t-mv-a"), ("www.app.example", "t-mv-a"), ("new.example", "t-mv-a")], Default::default());
+        let name = |dns: &Proofs, repo: &str, who: &Principal, domains: &[&str]| name_as(dns, repo, who, false, domains);
+        let ann_dns = Proofs(vec![("app.example", "t-mv-a"), ("www.app.example", "t-mv-a"), ("y.app.example", "t-mv-a"), ("new.example", "t-mv-a")], Default::default());
         name(&ann_dns, "t-mv-a", &ann, &["app.example", "www.app.example"]).unwrap();
 
-        // A record that reads the holder's name proves nothing for another.
-        let before = balance(&ben);
-        let e = name(&ann_dns, "t-mv-b", &ben, &["app.example"]).unwrap_err();
+        // Another account's site, with the domain's proof: refused before
+        // anything is looked up or charged, the domain and a name under it.
+        let ben_dns = Proofs(vec![("app.example", "t-mv-b"), ("x.app.example", "t-mv-b")], Default::default());
+        let (before, calls) = (balance(&ben), git.count("set_site_domains"));
+        let e = name(&ben_dns, "t-mv-b", &ben, &["app.example"]).unwrap_err();
+        assert!(e.contains("\"app.example\" is held by t-mv-a, a site of another account"), "{e}");
+        let e = name(&ben_dns, "t-mv-b", &ben, &["x.app.example"]).unwrap_err();
+        assert!(e.contains("\"x.app.example\" is under \"app.example\", which t-mv-a holds"), "{e}");
+        assert_eq!(held("t-mv-a"), ["app.example", "www.app.example"]);
+        assert!(held("t-mv-b").is_empty());
+        assert_eq!((balance(&ben), git.count("set_site_domains")), (before, calls), "nothing charged, nothing sent");
+
+        // Whose the domain is could not be read: refused, nothing charged.
+        git.inject("domain_site", Inject::NotDelivered);
+        let e = name(&ben_dns, "t-mv-b", &ben, &["other.example"]).unwrap_err();
+        assert!(e.contains("whose other.example is could not be read"), "{e}");
+        assert_eq!(balance(&ben), before);
+
+        // A site of the holder's account: a record that reads the
+        // holder's name proves nothing for it.
+        let ann_before = balance(&ann);
+        let e = name(&ann_dns, "t-mv-c", &ann, &["app.example"]).unwrap_err();
         assert!(e.contains("app.example is not shown to be this site's"), "{e}");
         assert_eq!(held("t-mv-a"), ["app.example", "www.app.example"]);
-        assert_eq!(balance(&ben), before - 2_000);
+        assert_eq!(balance(&ann), ann_before - 2_000);
 
-        // One that reads the taker's: the domain moves, in the one call,
-        // paid for as any change of the taker's domains is.
-        let ben_dns = Proofs(vec![("app.example", "t-mv-b"), ("www.app.example", "t-mv-b")], Default::default());
-        let (ann_before, ben_before) = (balance(&ann), balance(&ben));
+        // One that reads its own: the domain moves, in the one call, paid
+        // for as any change of the taker's domains is.
+        let c_dns = Proofs(vec![("app.example", "t-mv-c")], Default::default());
+        let ann_before = balance(&ann);
         let calls = git.count("set_site_domains");
-        name(&ben_dns, "t-mv-b", &ben, &["app.example"]).unwrap();
+        name(&c_dns, "t-mv-c", &ann, &["app.example"]).unwrap();
         assert_eq!(git.count("set_site_domains"), calls + 1);
-        assert_eq!(held("t-mv-b"), ["app.example"]);
+        assert_eq!(held("t-mv-c"), ["app.example"]);
         assert_eq!(held("t-mv-a"), ["www.app.example"], "the holder keeps the rest");
-        assert_eq!((balance(&ann), balance(&ben)), (ann_before, ben_before - fee - 2_000));
+        assert_eq!(balance(&ann), ann_before - fee - 2_000);
+        // ...and a name under it is the account's other site's to name.
+        name(&ann_dns, "t-mv-a", &ann, &["www.app.example", "y.app.example"]).unwrap();
+        assert_eq!(held("t-mv-a"), ["www.app.example", "y.app.example"]);
+
+        // An operator's call moves it to another account's site, with
+        // the proof and not without it, and charges nobody.
+        let nothing = Proofs(vec![], Default::default());
+        let e = name_as(&nothing, "t-mv-b", &ann, true, &["app.example"]).unwrap_err();
+        assert!(e.contains("app.example is not shown to be this site's"), "{e}");
+        let (ann_before, ben_before) = (balance(&ann), balance(&ben));
+        name_as(&ben_dns, "t-mv-b", &ann, true, &["app.example"]).unwrap();
+        assert_eq!(held("t-mv-b"), ["app.example"]);
+        assert!(held("t-mv-c").is_empty());
+        assert_eq!((balance(&ann), balance(&ben)), (ann_before, ben_before));
+
+        // Given up by its holder, it is the first site's to prove it.
+        name(&nothing, "t-mv-b", &ben, &[]).unwrap();
+        name(&c_dns, "t-mv-c", &ann, &["app.example"]).unwrap();
+        assert_eq!(held("t-mv-c"), ["app.example"]);
 
         // ann's list keeps www.app.example, held when it is read, and adds
-        // new.example; ben takes www.app.example while the list is on its
-        // way. It lands refused: www.app.example was not proven for it.
+        // new.example; another site takes www.app.example while the list
+        // is on its way. It lands refused: www.app.example was not proven
+        // for it.
         git.meanwhile("set_site_domains", || {
-            ic_git_git::site::set_domains("t-mv-b", vec!["app.example".into(), "www.app.example".into()], vec!["www.app.example".into()]).unwrap();
+            ic_git_git::site::set_domains("t-mv-b", vec!["www.app.example".into()], vec!["www.app.example".into()]).unwrap();
         });
         let ann_before = balance(&ann);
         let e = name(&ann_dns, "t-mv-a", &ann, &["www.app.example", "new.example"]).unwrap_err();
         assert!(e.contains("\"www.app.example\" is held by t-mv-b"), "{e}");
-        assert_eq!(held("t-mv-b"), ["app.example", "www.app.example"]);
-        assert!(held("t-mv-a").is_empty());
+        assert_eq!(held("t-mv-b"), ["www.app.example"]);
+        assert_eq!(held("t-mv-a"), ["y.app.example"]);
         assert_eq!(balance(&ann), ann_before - 2_000, "the lookups of new.example made, the fee refunded");
         crate::to_git::set_test_side(None);
     }
@@ -4731,6 +4822,9 @@ mod tests {
         }
         fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
             self.real.site_domains(repo)
+        }
+        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
+            self.real.domain_site(domain)
         }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
             self.real.check_new_repo(name)
@@ -4832,6 +4926,9 @@ mod tests {
         }
         fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
             self.real.site_domains(repo)
+        }
+        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
+            self.real.domain_site(domain)
         }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
             let label = self.label.borrow().clone().unwrap_or_else(|| ic_git_types::labels::repo_label(name).unwrap());

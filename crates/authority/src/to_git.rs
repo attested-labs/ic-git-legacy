@@ -127,6 +127,12 @@ pub async fn site_domains(repo: &str) -> Reply<Option<Vec<String>>> {
     via!(site_domains(repo))
 }
 
+/// Whose a domain is: its holder, and the nearest held domain above it.
+/// Read for each name a list adds, before anything is charged.
+pub async fn domain_site(domain: &str) -> Reply<ic_git_types::git_side::DomainSite> {
+    via!(domain_site(domain))
+}
+
 /// Would a repo of this name be created? The authority asks before it
 /// charges the creation fee.
 pub async fn check_new_repo(name: &str) -> Reply<Result<String, String>> {
@@ -270,6 +276,10 @@ pub(crate) mod flaky {
 
         fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
             self.go("site_domains", move || self.real.site_domains(repo), None)
+        }
+
+        fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+            self.go("domain_site", move || self.real.domain_site(domain), None)
         }
 
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {

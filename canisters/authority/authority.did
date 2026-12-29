@@ -662,6 +662,9 @@ service : {
   // F0: verifiable frontend serving (GET /site/<repo>/<path> on the git
   // canister, which keeps the config this sends it)
   set_site : (text, text) -> (Result);
+  // a name the list adds needs its DNS proof; one a site of another
+  // account holds, or under a domain one holds, is refused whatever the
+  // proof (docs/TENANCY.md, "Whose a held domain is")
   set_site_domains : (text, vec text) -> (Result);
   // a site host (docs/LARGE_SITES.md, section 1): on, the owner pays its
   // creation and first cycles, and the answer names it; off, its cycles

@@ -1302,6 +1302,9 @@ P1=$(dfx identity get-principal --identity "$V1")
 # A transfer is an offer: nothing moves until the one named takes it. On
 # a repo of its own, since a transfer revokes the old owner's push tokens.
 expect "a repo to hand over" "$(ic "$TEN" create_repo '("e2e-offer")')" 'Ok'
+# Served, so that its next owner, another account, can be shown what a
+# held domain is to it (below).
+ic "$TEN" set_site '("e2e-offer", "")' >/dev/null
 # With an app canister, if the tenant's balance still holds one: its
 # controllers follow the repo to the new owner (docs/TENANCY.md, Roles).
 OFFER_OUT=$(ic "$TEN" create_app_canister '("e2e-offer", 1_000_000_000_000 : nat64)')
@@ -1326,6 +1329,24 @@ if [ -n "$OFFER_APP" ]; then
   expect "  ...nothing is left to finish" "$(ic "$V1" accept_transfer '("e2e-offer")')" 'is not offered to'
 fi
 expect "  ...and the old one administers nothing" "$(ic "$TEN" set_required_votes '("e2e-offer", 0 : nat32)')" 'has no part in a repo named e2e-offer'
+# A held domain is not another account's to take by its DNS proof, nor is
+# a name under it: the proof says who holds the DNS today, which whoever
+# took it over does (docs/TENANCY.md, "Custom domains"). e2e-app, the
+# tenant's, holds app.example; e2e-offer is now another account's. The
+# refusal comes before any lookup, and before the fee: this account
+# holds nothing.
+cp "$DNS_RECORDS" "$WORK/dns-before-rule"
+dns '{"a": {"_ic-git.app.example": ["e2e-offer"], "_ic-git.x.app.example": ["e2e-offer"]}, "b": {"_ic-git.app.example": ["e2e-offer"], "_ic-git.x.app.example": ["e2e-offer"]}}'
+: >"$DNS_ASKED"
+expect "whose a domain is: its holder" "$(flat "$(call "$OP" git get_domain_site '("app.example")' --query)")" 'repo = opt "e2e-app"'
+expect "  ...and of a name under it, the held domain above" "$(flat "$(call "$OP" git get_domain_site '("x.app.example")' --query)")" 'repo = null.*domain = "app.example"|domain = "app.example".*repo = null'
+expect "another account's site is refused a held domain, its proof or not" "$(ic "$V1" set_site_domains '("e2e-offer", vec { "app.example" })')" 'app.example.{1,2} is held by e2e-app, a site of another account'
+expect "  ...and a name under it" "$(ic "$V1" set_site_domains '("e2e-offer", vec { "x.app.example" })')" 'x.app.example.{1,2} is under .{1,2}app.example.{1,2}, which e2e-app holds'
+expect "  ...with nothing looked up" "$(wc -c <"$DNS_ASKED" | tr -d ' ')" '^0$'
+expect "  ...and the holder keeps it" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example" \}'
+expect "an operator names the name under it for that site, with its proof" "$(ic "$OP" set_site_domains '("e2e-offer", vec { "x.app.example" })')" 'Ok'
+expect "  ...and takes it off again" "$(ic "$OP" set_site_domains '("e2e-offer", vec {})')" 'Ok'
+cp "$WORK/dns-before-rule" "$DNS_RECORDS"
 P2=$(dfx identity get-principal --identity "$V2")
 ic "$TEN" add_member "(\"e2e-app\", principal \"$P1\", \"voter\")" >/dev/null
 ic "$TEN" add_member "(\"e2e-app\", principal \"$P2\", \"voter\")" >/dev/null

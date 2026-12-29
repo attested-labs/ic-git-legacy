@@ -151,6 +151,10 @@ impl GitSide for Git {
         ready(Ok(crate::site::get_config(repo).map(|c| c.domains)))
     }
 
+    fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+        ready(Ok(crate::site::domain_site(domain)))
+    }
+
     /// In one canister no cycles come with the call: a host that was
     /// created kept them all, as its owner is charged, and anything else
     /// kept none.

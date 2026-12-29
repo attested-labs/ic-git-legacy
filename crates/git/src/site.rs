@@ -237,6 +237,35 @@ pub fn repo_for_domain(domain: &str) -> Option<String> {
         .map(|(repo, _)| repo)
 }
 
+/// Whose a domain is: the repo that holds it, and the nearest domain
+/// above it that a site holds, with that site's repo
+/// (`get_domain_site`). One walk of the site configs. The authority
+/// reads it before a list names the domain; a verifier reads it to find
+/// the site a name is served as, and takes that only as the site's host
+/// certifies it (docs/EXTENSION.md).
+pub fn domain_site(domain: &str) -> ic_git_types::git_side::DomainSite {
+    use ic_git_types::git_side::{DomainSite, DomainUnder};
+    let domain = ic_git_types::domains::normalize(domain);
+    if domain.len() > 253 {
+        return DomainSite::default();
+    }
+    let configs = all_configs();
+    let holder = |name: &str| configs.iter().find(|(_, c)| c.domains.iter().any(|d| d == name)).map(|(repo, _)| repo.clone());
+    let mut under = None;
+    let mut rest = domain.as_str();
+    while let Some((_, above)) = rest.split_once('.') {
+        if !above.contains('.') {
+            break;
+        }
+        if let Some(repo) = holder(above) {
+            under = Some(DomainUnder { domain: above.to_string(), repo });
+            break;
+        }
+        rest = above;
+    }
+    DomainSite { repo: holder(&domain), under }
+}
+
 /// A Host header as a domain: lowercase, without a port or a trailing dot.
 /// An IPv6 literal is kept whole, brackets and all, and is no domain.
 pub(crate) fn host_name(host: &str) -> String {
@@ -2317,6 +2346,32 @@ mod tests {
     /// and a list takes from one other site at a time. Until 2026-12 a
     /// move was two changes, the holder's giving the domain up and the
     /// other's naming it, and the domain was no site's between them.
+    /// `domain_site`: the holder of a name, and the nearest held domain
+    /// above it. The top label alone is never one.
+    #[test]
+    fn whose_a_domain_is() {
+        for repo in ["ds-a", "ds-b"] {
+            crate::store::create_repo(repo).unwrap();
+            set_config(repo, String::new()).unwrap();
+        }
+        set_domains("ds-a", vec!["zone.example".into()], vec!["zone.example".into()]).unwrap();
+        set_domains("ds-b", vec!["app.zone.example".into()], vec!["app.zone.example".into()]).unwrap();
+        let at = |d: &str| {
+            let s = domain_site(d);
+            (s.repo, s.under.map(|u| (u.domain, u.repo)))
+        };
+        let zone = || Some(("zone.example".to_string(), "ds-a".to_string()));
+        assert_eq!(at("zone.example"), (Some("ds-a".into()), None));
+        assert_eq!(at("ZONE.example."), (Some("ds-a".into()), None), "as a name is kept");
+        assert_eq!(at("app.zone.example"), (Some("ds-b".into()), zone()));
+        assert_eq!(at("new.zone.example"), (None, zone()));
+        assert_eq!(at("a.b.zone.example"), (None, zone()), "any depth, the nearest held");
+        assert_eq!(at("x.app.zone.example"), (None, Some(("app.zone.example".to_string(), "ds-b".to_string()))));
+        assert_eq!(at("other.example"), (None, None));
+        assert_eq!(at("example"), (None, None));
+        assert_eq!(at(&"a.".repeat(200)), (None, None));
+    }
+
     #[test]
     fn a_proven_domain_moves_in_one_change() {
         for repo in ["mv-a", "mv-b", "mv-c"] {

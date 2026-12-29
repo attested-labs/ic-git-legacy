@@ -71,6 +71,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("list_refs", READ),
     ("list_repos", READ),
     ("get_site", READ),
+    ("get_domain_site", READ),
     ("get_site_host", READ),
     ("site_host_module", READ),
     ("icrc10_supported_standards", READ),
