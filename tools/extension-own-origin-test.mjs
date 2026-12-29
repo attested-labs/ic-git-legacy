@@ -338,9 +338,12 @@ async function chromeCases(bin) {
     report('  ...and its root too', pg.page === 'demo:' && pg.origin === NAME && bd && bd.text === 'OK', { pg, bd });
     await b.go(NOBODY + '/', 7_000);
     pg = await shownPage(); bd = await badgeOf();
-    const stopped = await b.json("JSON.stringify({ html: document.documentElement.outerHTML.length, shadow: [...document.querySelectorAll('*')].map(e => e.shadowRoot ? e.shadowRoot.textContent : '').join(' ') + ' ' + (document.body ? document.body.textContent : '') })");
-    report('Chrome, a name under the zone that no site holds: stopped, nothing of what it answers runs', pg.page === null && pg.origin === NOBODY && bd && bd.text !== 'OK', { pg, bd });
-    report('  ...and the stop page says why', /No recorded site is served at this name/.test(stopped.shadow) && /no site holds it/.test(stopped.shadow), stopped);
+    // The stop page is in a closed shadow root, which no page reads: that
+    // it is up, and what the worker gave it to say.
+    const overlay = await b.json("JSON.stringify(!!document.querySelector('ic-git-verifier'))");
+    const why = await b.json("JSON.stringify(SiteHosts.whyNot('nobody.ic-git.com'))", b.sw);
+    report('Chrome, a name under the zone that no site holds: stopped, nothing of what it answers runs', pg.page === null && pg.origin === NOBODY && overlay === true && bd && bd.text !== 'OK', { pg, bd, overlay });
+    report('  ...and the stop page is given why', /no site holds it/.test(why), why);
     await b.close();
   } finally {
     server.close();
