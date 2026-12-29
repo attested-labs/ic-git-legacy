@@ -85,6 +85,7 @@ type PullView = record {
 type PullPage = record { pulls : vec PullView; next : opt nat64; total : nat64 };
 type ResultPull = variant { Ok : nat64; Err : text };
 type SiteConfig = record { root : text; domains : vec text };
+type DomainSite = record { repo : opt text; under : opt record { domain : text; repo : text } };
 // A site host (docs/LARGE_SITES.md, section 1): a canister of one site,
 // which this canister created and alone controls.
 type SiteHost = record {
@@ -302,4 +303,7 @@ service : (InitArg) -> {
   list_refs : (text) -> (vec record { text; text }) query;
   list_repos : () -> (vec text) query;
   get_site : (text) -> (opt SiteConfig) query;
+  // whose a domain is: the repo whose site holds it, and the nearest
+  // domain above it that a site holds (docs/TENANCY.md, "Custom domains")
+  get_domain_site : (text) -> (DomainSite) query;
 }

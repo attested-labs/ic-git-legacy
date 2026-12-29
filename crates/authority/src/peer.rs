@@ -210,6 +210,18 @@ impl<T: Transport> GitSide for Git<T> {
         })
     }
 
+    /// The git canister's public `get_domain_site` query, called as a
+    /// message. A git canister from before it has no such method: the call
+    /// is rejected, and the caller refuses the list.
+    fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+        Box::pin(async move {
+            let arg = candid::encode_one(domain).map_err(|e| ic_git_types::side::Failure::NotDelivered(format!("get_domain_site not encodable: {e}")))?;
+            let reply = self.transport.call("get_domain_site", arg).await?;
+            candid::decode_one::<ic_git_types::git_side::DomainSite>(&reply)
+                .map_err(|e| ic_git_types::side::Failure::Lost(format!("get_domain_site's reply undecodable: {e}")))
+        })
+    }
+
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
         Box::pin(send(&self.transport, wire::CheckNewRepo { name: name.into() }))
     }

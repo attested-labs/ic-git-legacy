@@ -1194,6 +1194,13 @@ fn get_site(repo: String) -> Option<site::SiteConfig> {
     site::get_config(&repo)
 }
 
+/// Whose a domain is: the repo whose site holds it, and the nearest held
+/// domain above it (site.rs `domain_site`).
+#[ic_cdk::query]
+fn get_domain_site(domain: String) -> ic_git_types::git_side::DomainSite {
+    site::domain_site(&domain)
+}
+
 // --- wallet standards: ICRC-10 and ICRC-21 -----------------------------------
 //
 // A wallet signing for a user asks the target canister for a readable

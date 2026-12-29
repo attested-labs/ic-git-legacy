@@ -1554,9 +1554,10 @@ or after a `--`, which a gateway takes as a prefix and drops), since the
 gateways add domains and a site holding `<this canister>.<one of
 them>` would be served there in the canister's place, index, git and
 API. One
-repo holds a domain at a time: another repo names it only with the
-domain's proof (below), which moves it there in the one call, and an
-operator may take it off any repo. A site has at most eight. Naming a
+repo holds a domain at a time: another repo of the same account names
+it with the domain's proof (below), which moves it there in the one
+call; another account's does not ("Whose a held domain is", below); and
+an operator may take it off any repo. A site has at most eight. Naming a
 domain does not turn serving on: `set_site` first.
 
 A domain is a site's only with its proof: a TXT record at
@@ -1573,8 +1574,8 @@ is. A name the site holds already is not looked up again, and taking
 names off needs no proof; the record may stay while the repo keeps the
 domain, and nothing reads it again unless another list names the domain.
 Once the domain is another repo's, the record that reads the old repo's
-name should go: while it stays, that repo can take the domain back as
-below. One change of a site's domains runs at a time. Until 2026-12 a
+name should go: while it stays, that repo, of the same account, can
+take the domain back as below. One change of a site's domains runs at a time. Until 2026-12 a
 domain was the first
 repo's to name it (an audit medium): a repo could take a domain its
 owner had not named yet, keeping it from them, and where the domain's
@@ -1585,7 +1586,37 @@ there under a certificate the IC had issued for the domain. The two
 domains held then, `ic-git.com` and `evm-test.jesse.glass`, are held
 still.
 
-A domain moves from one site to another in one call. Its owner makes the
+Whose a held domain is. The proof says who holds the domain's DNS
+today, and nothing more: whoever takes a domain's DNS over -- at its
+registrar, as the Curve frontend's was in 2022 -- can write the record.
+So the proof alone names only a domain that is nobody's yet. Before the
+authority charges or looks anything up, it asks the git side whose each
+name a list adds is (`get_domain_site`, a public query of the git
+canister: the repo that holds the name, and the nearest domain above it
+that a site holds), and refuses the list unless (tenancy.rs `may_name`):
+
+- a name a site holds is held by a site of the same account as the repo
+  naming it. Another account's site names it once its holder has given
+  it up (a list without it) or an operator has taken it off;
+- a name under a domain a site holds (`app.example.com` under
+  `example.com`, at any depth, the nearest held) is named by a site of
+  that holder's account. The holder of a domain so holds every name
+  under it: a hijacker of its DNS can move none of them and make no new
+  one. The verifying extensions lean on this where they learn a name's
+  site from its host (docs/EXTENSION.md, "Zones").
+
+An operator's call may do either, proven as any call is, as an operator
+may take a domain off any site: it is how a domain whose holder is gone
+is handed on, and how a name under ic-git's own domain is given to a
+tenant's site. A repo with no owner is of no account: only an operator
+names a held name, or a name under one, for it. If whose a name is
+cannot be read (a git canister from before `get_domain_site`), the list
+is refused and nothing charged. Until 2026-12 a held domain moved to
+any site with its proof, and anyone named a name under one: a domain's
+DNS, once taken over, gave its site away, here as anywhere.
+
+A domain moves from one site to another of the same account in one
+call. Its owner makes the
 TXT record at `_ic-git.<domain>` read the new repo's name (and drops the
 one that reads the old repo's), and the new repo's owner names the
 domain in its list: the authority proves it as it proves any name a list

@@ -428,6 +428,7 @@ type PendingRecord = record {
   given_up : bool;
 };
 type SiteConfig = record { root : text; domains : vec text };
+type DomainSite = record { repo : opt text; under : opt record { domain : text; repo : text } };
 // What this canister has on record of a repo's site host
 // (docs/TENANCY.md, "Site hosts"): the canister it tops up; what the
 // owner has paid in for it (its creation, its top-ups) and not had back,
@@ -712,6 +713,9 @@ service : {
   // repo may hold a domain (docs/TENANCY.md, "Custom domains")
   dns_transform : (DnsTransformArgs) -> (DnsAnswer) query;
   get_site : (text) -> (opt SiteConfig) query;
+  // whose a domain is: the repo whose site holds it, and the nearest
+  // domain above it that a site holds (docs/TENANCY.md, "Custom domains")
+  get_domain_site : (text) -> (DomainSite) query;
 
   // Track A: EVM deployment (E0 signing spine, E1 CREATE)
   evm_set_config : (text, text, nat64, vec text) -> (Result);

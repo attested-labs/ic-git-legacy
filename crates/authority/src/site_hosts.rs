@@ -508,6 +508,9 @@ mod tests {
         fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
             ready(Ok(None))
         }
+        fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+            ready(Ok(Default::default()))
+        }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
             ready(Ok(Ok(name.to_string())))
         }
@@ -848,6 +851,9 @@ mod tests {
             }
             fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
                 ready(Ok(None))
+            }
+            fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+                ready(Ok(Default::default()))
             }
             fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
                 ready(Ok(Ok(name.to_string())))
