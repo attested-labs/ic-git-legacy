@@ -180,6 +180,21 @@ await check('objects: past the bounds the list is cut short and marked', async (
   const few = await Objects.change(read, c3, undefined, { changes: 5000, dirs: 50 });
   assert.equal(few.truncated, true);
   assert.ok(few.files.length < 50);
+  // And so are the trees asked for ahead of the walk: with a reader that
+  // has kept nothing, no more objects are asked for than the two commits,
+  // the trees the walk may open and as many again ahead of it.
+  let gets = 0;
+  const counted = Objects.reader(async oid => { gets++; return honest(oid); });
+  assert.equal((await Objects.change(counted, c3, undefined, { changes: 5000, dirs: 50 })).truncated, true);
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(gets <= 2 + 51 + 50, 'asked for ' + gets + ' objects under a bound of 50 directories');
+  // A read ahead of the walk that fails does not fail the walk: its own
+  // read of the same tree is another, and the answer is the same.
+  let failing = 0;
+  const flaky = Objects.reader(async oid => { if (typeOf.get(oid) === 'tree' && failing++ % 3 === 1) { await new Promise(r => setTimeout(r, 1)); throw new Error('throttled'); } return honest(oid); });
+  let flaked = null;
+  for (let i = 0; i < 40 && !flaked; i++) flaked = await Objects.change(flaky, c2).catch(() => null);
+  assert.deepEqual(flaked && flaked.files, (await Objects.change(Objects.reader(honest), c2)).files);
   const all = await Objects.change(read, c3, undefined, { changes: 5000, dirs: 5000 });
   assert.equal(all.truncated, false);
   assert.equal(all.files.length, Objects.LIMITS.changes + 1);
