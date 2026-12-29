@@ -1132,6 +1132,14 @@ const Routes = (() => {
       '<li><b>Record.</b> The commit and the hash of the page are written to a registry contract on Ethereum (Sepolia today), <a href="https://sepolia.etherscan.io/address/0xa1362DAda583c56a395D305a8C7A458E0B62A209" rel="noopener noreferrer">which a block explorer shows</a>.</li>' +
       '<li><b>Check.</b> The ic-git extension reads the record and checks the page before any of its scripts run.</li></ol>' +
 
+      '<h3>Three kinds of app</h3>' +
+      '<p>What can be vouched for depends on where an app\'s backend is.</p>' +
+      '<div class="two">' +
+      '<div class="card"><p><b>A frontend alone</b></p><p>The page is recorded and checked. What it calls is the app\'s own choice and is not in the record: ic-git vouches for the code that runs in the browser, not for a server behind it.</p></div>' +
+      '<div class="card"><p><b>A frontend and its canisters</b></p><p>The page, and each canister it may call: the code a canister runs, as the Internet Computer certifies it, must be the build the repository\'s approvers voted for, under a controller that cannot change it alone.</p></div>' +
+      '<div class="card"><p><b>A frontend, and contracts on another chain</b></p><p>A contract on Ethereum is public where it is: anyone can read its code at its address. The page in front of it is the part that can be swapped, and that is checked here. A repository can also deploy its contracts from a push, signed by a key the canister holds, so a deploy has the same history as the code.</p></div>' +
+      '</div>' +
+
       '<h3>What the extension checks</h3>' + match +
       '<table><tr><th>check</th><th>what it holds</th><th>what a failure means</th></tr>' +
       '<tr><td>The record</td><td>The site\'s record is read from the registry through two independent RPC providers, which must agree.</td><td>No record, or a provider that lies about one.</td></tr>' +
