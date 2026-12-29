@@ -432,7 +432,7 @@ await stepAsync('Chrome: a page other than the entrypoint is pinned by a rule of
   }
 });
 
-await stepAsync('Chrome: when a pinned domain\'s repo is found at a site host, the rules its site on the git canister left at the domain go', async () => {
+await stepAsync('Chrome: when a pinned domain\'s repo is found at a site host, every page kept for the repo is forgotten with its rules: one kept from the host has none at the domain', async () => {
   const store = { sites: {} };
   const local = { clearedDomains: Object.keys(Verifier.DEFAULTS.domains) };
   const { w, log } = load('extension/background.js', ['resolveRepo', 'keyOf', 'SiteHosts', 'domainsOf'], store, {
@@ -445,6 +445,9 @@ await stepAsync('Chrome: when a pinned domain\'s repo is found at a site host, t
   store.sites[w.keyOf(g, PINNED_REPO)] = { host: g, repo: PINNED_REPO, path: '', ruleId: 100 };
   store.sites[w.keyOf(g, PINNED_REPO, 'earn/')] = { host: g, repo: PINNED_REPO, path: 'earn/', ruleId: 101 };
   store.sites[w.keyOf(g, 'other')] = { host: g, repo: 'other', path: '', ruleId: 102 };
+  // Verified at the site host's own address before the domain was its: the
+  // rule is for that address alone.
+  store.sites[w.keyOf(SITE_HOST, PINNED_REPO)] = { host: SITE_HOST, repo: PINNED_REPO, path: '', ruleId: 103, status: 'verified' };
   assert.deepEqual(w.domainsOf(g, PINNED_REPO), [PINNED_DOMAIN]);
   Verifier.siteHostOf = async () => SITE_HOST;
   Verifier.readSiteHost = async () => ({ siteHost: true, repo: PINNED_REPO, commit: 'c'.repeat(40), controllers: [g], checks: [] });
@@ -455,7 +458,9 @@ await stepAsync('Chrome: when a pinned domain\'s repo is found at a site host, t
     assert.deepEqual(w.domainsOf(g, PINNED_REPO), []);
     assert.deepEqual(w.domainsOf(SITE_HOST, PINNED_REPO), [PINNED_DOMAIN]);
     const removed = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => a[0].removeRuleIds || []);
-    assert.deepEqual(removed.filter(id => id >= 1_000_000).sort(), [1_000_100, 1_000_101]);
+    assert.deepEqual(removed.filter(id => id >= 1_000_000).sort(), [1_000_100, 1_000_101, 1_000_103]);
+    assert.ok(removed.includes(103) && !removed.includes(102));
+    assert.deepEqual(Object.keys(store.sites), [w.keyOf(g, 'other')], 'a page with no rule at the domain is kept, and shown there as verified');
     // The same answer again changes nothing.
     log.length = 0;
     await w.resolveRepo(PINNED_REPO, true);

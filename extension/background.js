@@ -115,19 +115,27 @@ const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS.
 // Before a URL at a pinned domain is read as a site's (siteOf): which
 // host its repo has, asked if it is not known or the answer is old.
 const settled = async href => { await SiteHosts.ready; const d = domainAt(href); if (d) await resolveRepo(d.repo); };
+// A domain is another site's than it was, or a site's for the first time:
+// every page kept for the sites it was and is goes, with its rules (two
+// pinned policies at one address would each refuse the other's scripts,
+// and a page kept from before the domain was the site's has no rule
+// there), to be checked again at the next visit.
+const forgetSites = repos => exclusive(async () => {
+  const sites = await load();
+  for (const [key, s] of Object.entries(sites)) {
+    if (!repos.includes(s.repo)) continue;
+    if (s.ruleId) await unpin(s.ruleId);
+    delete sites[key];
+  }
+  await save(sites);
+});
 // Ask which host a pinned domain's repo has (again, with `force`). When
 // the answer changes, the domain is another site's in state from then on
-// (the site on the other host), and the rules the site it was pinned for
-// left at the domain go: two pinned policies there would each refuse the
-// other's scripts.
+// (the site on the other host), and what was kept for the repo goes.
 async function resolveRepo(repo, force) {
   const was = SiteHosts.hostFor(repo);
   const now = await SiteHosts.resolve(repo, force).catch(() => was);
-  if (now === was) return;
-  await exclusive(async () => {
-    const stale = Object.values(await load()).filter(s => s.repo === repo && s.ruleId && !domainsOf(s.host, s.repo).length).map(s => DOMAIN_RULE_BASE + s.ruleId);
-    if (stale.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: stale });
-  });
+  if (now !== was) await forgetSites([repo]);
 }
 // The registry is read through both; they must return the same answer.
 const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];

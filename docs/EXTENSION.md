@@ -229,7 +229,7 @@ is:
   check E and the pinned policy are of that page. Two checks stand
   where B stood, which is of the entrypoint alone:
   - **P**, the address is an HTML page of the site: the file is named
-    `.html` or `.htm`, the names the serving types as HTML. A script or
+    `.html` or `.htm`, in any case, the names the serving types as HTML. A script or
     a data file of the commit is no page. Opened as one, markup inside
     it would run as the site's own, at the site's origin.
   - **B**, the site root holds the recorded entrypoint: the root the
@@ -285,8 +285,11 @@ nothing there. So the page at the domain is checked where it is served:
   checked as ever.
 - The answer is kept across restarts and asked again every ten minutes,
   at "Check again", and whenever it is older than that at a visit. When
-  it changes, Chrome removes the rules the site left at the domain
-  under the host it was at before.
+  it changes, Chrome forgets every page kept for the repo, and its
+  rules: one left at the domain by the host it was at before, and a
+  page checked at the site host's own address before the domain was its,
+  which has no rule at the domain. Each is checked again at its next
+  visit.
 - The domain's pages are then the site host's site: the same checked
   state at `https://<id>.icp0.io` and at the domain, a rule at each.
   What the tab shows at the domain is the bytes checked at the host's
