@@ -20,7 +20,9 @@
 // - A site host found so is covered from then on, across restarts
 //   (storage.local), as a pinned domain is: its root is that repo's
 //   entrypoint, checked as any is (Verifier.verify with siteHost), and
-//   every other page there runs no script. Its other spellings (the raw
+//   every other address there is a page of the site only as the recorded
+//   commit holds an HTML page for it (verify with `path`); anything else
+//   runs no script. Its other spellings (the raw
 //   host, other gateway domains, a prefix, a trailing dot, a port), frames
 //   of it and plain http are stopped by dynamic rules (rules); Chrome's
 //   policy, type and stripped headers are dynamic rules too, Firefox's are
@@ -34,6 +36,12 @@
 //   checked page keeps is its user's.
 // - A page that says it is an ic-git site at a canister that is not one
 //   runs nothing, as any page no record covers.
+//
+// - A pinned domain's site may have a site host too, and then the domain
+//   is served by it (docs/TENANCY.md, "A domain at a site host"). Which
+//   repos have one is asked of the git canister (hostFor, resolve), and
+//   the canister it names is learned as any site host is, so the answer
+//   is taken only for a canister certified to serve that repo.
 //
 // What this cannot catch: a page whose header is stripped on the way, at a
 // site host this browser has never seen. Nothing marks it until then. Once
@@ -74,15 +82,20 @@ const SiteHosts = (() => {
   const save = () => api.storage.local.set({ siteHosts: Object.fromEntries(known) });
   // Whether a URL is at a known site host's origin.
   const covers = href => { const id = idOf(href); return Boolean(id && known.has(id)); };
-  // Which site a URL is the entrypoint of -- { host, repo, siteHost } -- at
-  // a known site host's root (`/` or `/index.html`, any query); null for
-  // every other URL, its other pages among them.
+  // The page of a site an address at an origin of its own names: '' for
+  // the root (`/` or `/index.html`), else the path under it as the URL
+  // spells it, which the core resolves in the recorded commit (verify with
+  // `path`). null for a path too long to pin a rule to: no page.
+  const PATH_MAX = 200;
+  const pagePath = pathname => /^\/(index\.html)?$/.test(pathname) ? '' : pathname.length - 1 <= PATH_MAX ? pathname.slice(1) : null;
+  // Which page of which site a URL is -- { host, repo, siteHost, path } --
+  // at a known site host, any query; null for every other URL.
   function at(href) {
     const id = idOf(href);
     if (!id || !known.has(id)) return null;
     let path;
-    try { path = new URL(href).pathname; } catch (_) { return null; }
-    return /^\/(index\.html)?$/.test(path) ? { host: id, repo: known.get(id).repo, siteHost: true } : null;
+    try { path = pagePath(new URL(href).pathname); } catch (_) { return null; }
+    return path === null ? null : { host: id, repo: known.get(id).repo, siteHost: true, path };
   }
   // Whether a response says it is a page of an ic-git site.
   const claims = headers => (headers || []).some(h => h.name.toLowerCase() === 'x-ic-git-repo');
@@ -233,5 +246,44 @@ const SiteHosts = (() => {
     if (gone) { await save(); await cover(); }
   }
 
-  return { ready, loaded, known, idOf, origin, domain, covers, at, claims, setup, cover, learn, reread, rules };
+  // --- the site hosts of the pinned domains' repos ---
+  // repo -> { id, at }: the site host the git canister names for the repo
+  // (null: none), and when it was asked. Kept across restarts, so a worker
+  // started again knows where a pinned domain's page is checked before it
+  // has asked.
+  const repoHosts = new Map();
+  const hostsReady = api.storage.local.get('repoHosts').then(r => {
+    for (const [repo, h] of Object.entries((r && r.repoHosts) || {})) repoHosts.set(repo, h);
+  }).catch(() => {});
+  // The known site host of `repo`, or null: read after `ready`.
+  const hostFor = repo => { const h = repoHosts.get(repo); return h && h.id && known.has(h.id) && known.get(h.id).repo === repo ? h.id : null; };
+  // Ask again past this age, or when told to (`force`).
+  const RESOLVE_MS = 10 * 60_000;
+  const resolving = new Map();
+  // Ask the git canister which site host `repo` has, and learn it. The
+  // answer is a query's, so a node's word: the canister it names counts
+  // only once learn() has certified it a site host that serves this repo;
+  // any other answer leaves the repo with none, and its domain is checked
+  // as the git canister serves the site. An answer that could not be had
+  // leaves what was known.
+  function resolve(repo, force) {
+    if (resolving.has(repo)) return resolving.get(repo);
+    const run = (async () => {
+      await ready;
+      await hostsReady;
+      const was = repoHosts.get(repo);
+      if (was && !force && Date.now() - was.at < RESOLVE_MS) return hostFor(repo);
+      let id;
+      try { id = await Verifier.siteHostOf(repo, config.options()); } catch (_) { return hostFor(repo); }
+      if (id && !(HOST.test(domain(id)) && !PINNED.includes(id) && await learn(id) && known.get(id) && known.get(id).repo === repo)) id = null;
+      repoHosts.set(repo, { id, at: Date.now() });
+      await api.storage.local.set({ repoHosts: Object.fromEntries(repoHosts) }).catch(() => {});
+      return hostFor(repo);
+    })();
+    resolving.set(repo, run);
+    run.finally(() => resolving.delete(repo)).catch(() => {});
+    return run;
+  }
+
+  return { ready: Promise.all([ready, hostsReady]).then(() => {}), loaded, known, idOf, origin, domain, covers, at, pagePath, claims, setup, cover, learn, reread, rules, hostFor, resolve };
 })();

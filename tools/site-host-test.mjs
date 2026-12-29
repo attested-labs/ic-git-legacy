@@ -219,6 +219,15 @@ const SITE_COMMIT = COMMIT_OBJ.oid;
 const optBlob = b => Uint8Array.from([...te.encode('DIDL'), 2, ...sleb(-18), 1, ...sleb(-19), ...sleb(-5), 1, 0, ...(b ? [1, ...uleb(b.length), ...b] : [0])]);
 const optRoot = root => Uint8Array.from([...te.encode('DIDL'), 2, ...sleb(-18), 1, ...sleb(-20), 1, ...uleb(idlHash('root')), ...sleb(-15), 1, 0, 1, ...ctext(root)]);
 
+// get_site_host's reply: opt record { canister : principal; module : text;
+// sent_bytes : nat64 }, enough of SiteHost to hold the reader to its types.
+const optSiteHost = id => {
+  const fields = [['canister', sleb(-24), id ? [1, ...uleb(principalBytes(id).length), ...principalBytes(id)] : []], ['module', sleb(-15), ctext('ab')], ['sent_bytes', sleb(-8), [7, 0, 0, 0, 0, 0, 0, 0]]]
+    .map(([name, type, value]) => ({ id: idlHash(name), type, value })).sort((a, b) => a.id - b.id);
+  return Uint8Array.from([...te.encode('DIDL'), 2, ...sleb(-18), 1, ...sleb(-20), fields.length, ...fields.flatMap(f => [...uleb(f.id), ...f.type]), 1, 0,
+    ...(id ? [1, ...fields.flatMap(f => f.value)] : [0])]);
+};
+
 // --- the registry: records by key, through an EIP-1193 provider.
 const word = h => h.padEnd(64, '0');
 const record = (commit, hash) => '0x' + word(commit) + hash + (1).toString(16).padStart(64, '0');
@@ -238,24 +247,30 @@ const PAGE_URL = 'https://' + HOST + '.icp0.io/';
 const MODULE = 'ab'.repeat(32), FOREIGN = 'ee'.repeat(32), RELEASE = 'd'.repeat(40);
 // `hostRecord`: the module ic-git#site-host records (null: no record).
 // `registry`: 'down' for a registry that cannot be read.
-function world({ controllers = [GIT_B], module = MODULE, answer = wellKnown(), page = PAGE, redirect = null, records = {}, hostRecord = MODULE, registry = 'up' } = {}) {
+// `pages`: what is served at other URLs (by URL). `objects`, `root`,
+// `entry`, `commit`: another site than the one page above. `siteHost`: what
+// the git canister's get_site_host names.
+function world({ controllers = [GIT_B], module = MODULE, answer = wellKnown(), page = PAGE, redirect = null, records = {}, hostRecord = MODULE, registry = 'up',
+  pages = {}, objects = OBJECTS, root = '', entry = PAGE, commit = SITE_COMMIT, siteHost = null } = {}) {
   const state = certificate([['controllers', leaf(enc(controllers))], ['module_hash', leaf(unhex(module))]]);
   const reply = (b, status = 200) => ({ ok: status === 200, status, redirected: false, url: '', arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) });
   const replied = arg => reply(enc({ status: 'replied', reply: { arg } }));
   const fetch = async (url, init = {}) => {
     if (url === PAGE_URL) return redirect ? { ...reply(page), redirected: true, url: redirect } : reply(page);
+    if (url in pages) return pages[url] === null ? reply(te.encode('not found in site bundle\n'), 404) : reply(pages[url]);
     const m = /\/api\/v2\/canister\/([a-z0-9-]+)\/(query|read_state)$/.exec(url);
     if (!m) throw new Error('unexpected fetch ' + url);
     const [, id, kind] = m;
     if (kind === 'read_state') return id === HOST ? reply(enc({ certificate: state })) : reply(new Uint8Array(0), 404);
     const { content } = dec(new Uint8Array(init.body));
     if (id === HOST && content.method_name === 'http_request') return replied(answer);
-    if (id === GIT && content.method_name === 'get_site') return replied(optRoot(''));
-    if (id === GIT && content.method_name === 'get_object') { const oid = td.decode(content.arg.subarray(8)); return replied(optBlob(OBJECTS[oid] || null)); }
+    if (id === GIT && content.method_name === 'get_site') return replied(optRoot(root));
+    if (id === GIT && content.method_name === 'get_site_host') return replied(optSiteHost(siteHost));
+    if (id === GIT && content.method_name === 'get_object') { const oid = td.decode(content.arg.subarray(8)); return replied(optBlob(objects[oid] || null)); }
     throw new Error('unexpected query ' + id + ' ' + content.method_name);
   };
-  const sitePage = hex(sha256(PAGE));
-  const held = { [REPO + '#site']: record(SITE_COMMIT, sitePage), ...(hostRecord ? { 'ic-git#site-host': record(RELEASE, hostRecord) } : {}), ...records };
+  const sitePage = hex(sha256(entry));
+  const held = { [REPO + '#site']: record(commit, sitePage), ...(hostRecord ? { 'ic-git#site-host': record(RELEASE, hostRecord) } : {}), ...records };
   const reads = registry === 'down' ? { request: async () => { throw new Error('the endpoint is down'); } } : provider(held);
   // providerOnly: no test here reads the registry over the network.
   return { fetch, rootKey: ROOT_KEY, now: NOW, provider: reads, providerOnly: true, providerName: 'test' };
@@ -411,6 +426,128 @@ const judged = async opts => (await V.checkBackends(REPO, { ...world(opts), cani
   assert.ok(!(r instanceof Error), String(r));
   assert.deepEqual(r.backends.filter(b => b.canister === HOST).map(b => b.kind), ['approved'], 'the site host is among the judged');
   pass('checkBackends judges the site host the page is at (siteHost)');
+}
+
+// --- pages other than the root (verify with `path`): a site under dist/,
+// with a page in a directory, one in a directory a URL must escape, a page
+// of its own name, a script, and the fallback; and a directory beside the
+// site's root that is no part of it.
+{
+  const blob = text => object('blob', te.encode(text));
+  const tree = entries => object('tree', concat(...entries.flatMap(([mode, name, o]) => [te.encode(mode + ' ' + name + '\0'), unhex(o.oid)])));
+  const HOME = blob('<!doctype html><title>home</title><script>window.home = 1;</script>');
+  const EARN = blob('<!doctype html><title>earn</title><script>window.earn = 1;</script>');
+  const POOL = blob('<!doctype html><title>pool</title><script>window.pool = 1;</script>');
+  const ABOUT = blob('<!doctype html><title>about</title>');
+  const SHELL = blob('<!doctype html><title>app</title><script>window.shell = 1;</script>');
+  const JS = blob('document.write("<script>window.fromData = 1;<\/script>");');
+  const EVIL = blob('<!doctype html><title>fixture</title><script>window.fixture = 1;</script>');
+  const pool = tree([['100644', 'index.html', POOL]]);
+  const earn = tree([['40000', '[pool]', pool], ['100644', 'index.html', EARN]]);
+  const empty = tree([['100644', 'readme.txt', blob('no page here')]]);
+  const site = (fallback = true) => tree([...(fallback ? [['100644', '200.html', SHELL]] : []), ['100644', 'OLD.HTM', ABOUT], ['100644', 'about.HTML', ABOUT], ['100644', 'about.html', ABOUT], ['100644', 'app.js', JS], ['40000', 'earn', earn], ['40000', 'empty', empty], ['100644', 'index.html', HOME]]);
+  const fixtures = tree([['40000', 'earn', tree([['100644', 'index.html', EVIL]])], ['100644', 'index.html', EVIL]]);
+  const made = fallback => {
+    const dist = site(fallback), top = tree([['40000', 'dist', dist], ['40000', 'fixtures', fixtures]]);
+    const c = object('commit', te.encode('tree ' + top.oid + '\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nsite\n'));
+    const all = [HOME, EARN, POOL, ABOUT, SHELL, JS, EVIL, pool, earn, empty, dist, fixtures, top, c, blob('no page here')];
+    // fixtures' inner tree, by its id.
+    const inner = tree([['100644', 'index.html', EVIL]]);
+    return { commit: c.oid, objects: Object.fromEntries([...all, inner].map(o => [o.oid, o.raw])) };
+  };
+  const bytes = o => o.raw.subarray(o.raw.indexOf(0) + 1);
+  const at = (path, served, { fallback = true, root = 'dist', git = false } = {}) => {
+    const m = made(fallback);
+    const url = (git ? 'https://' + GIT + '.raw.icp0.io/site/' + REPO + '/' : PAGE_URL) + path;
+    const w = world({ answer: wellKnown({ info: { repo: REPO, commit: m.commit, git_canister: GIT } }), objects: m.objects, commit: m.commit, root, entry: bytes(HOME), pages: { [url]: served } });
+    return V.verify({ ...(git ? { host: GIT, repo: REPO } : { siteHost: HOST }), path, ...w }).then(r => ({ r, url }));
+  };
+  const ids = r => r.checks.map(c => c.id).join(' ');
+  for (const [path, file, served] of [['earn/', 'dist/earn/index.html', EARN], ['earn', 'dist/earn/index.html', EARN], ['earn/%5Bpool%5D/', 'dist/earn/[pool]/index.html', POOL], ['about.html', 'dist/about.html', ABOUT], ['about.HTML', 'dist/about.HTML', ABOUT], ['OLD.HTM', 'dist/OLD.HTM', ABOUT]]) {
+    const { r, url } = await at(path, bytes(served));
+    assert.equal(failed(r), null, path);
+    assert.equal(r.verified, true);
+    assert.equal(ids(r), 'H1 H0 H2 R B P D E');
+    assert.deepEqual([r.url, r.path, r.hash], [url, file, hex(sha256(bytes(served)))]);
+    assert.ok(r.policy.startsWith('script-src '), r.policy);
+    pass('a page at /' + path + ' verifies as ' + file + ' at the recorded commit: ' + ids(r));
+  }
+  {
+    const { r } = await at('earn/', bytes(EARN));
+    assert.match(r.checks.find(c => c.id === 'B').label, /the site root holds the recorded entrypoint/);
+    assert.notEqual(r.hash, r.record.bundleHash, 'the page is not the entrypoint');
+    pass('...its B is of the root\'s page, read from the objects, since the record\'s hash is the entrypoint\'s alone');
+  }
+  for (const path of ['nowhere/deep', 'empty/', 'earn//', 'about.html/', 'app.js/x', '/']) {
+    const { r } = await at(path, bytes(SHELL));
+    assert.equal(failed(r), null, path);
+    assert.equal(r.path, 'dist/200.html');
+    assert.match(r.checks.find(c => c.id === 'P').detail, /answers every address it has no file at/);
+    pass('an address with no file (/' + path + ') verifies as the bundle\'s 200.html, which answers it');
+  }
+  {
+    const { r } = await at('nowhere', bytes(EARN));
+    assert.match(failed(r), /^D: the attested file differs/);
+    pass('...and not as another page of the commit served in its place -- ' + failed(r));
+  }
+  {
+    const { r } = await at('earn/', bytes(SHELL));
+    assert.match(failed(r), /^D: the attested file differs/);
+    pass('a page\'s address answered with the fallback is refused -- ' + failed(r));
+  }
+  {
+    const { r } = await at('earn/', te.encode('<!doctype html><title>earn</title><script>window.earn = 2;</script>'));
+    assert.match(failed(r), /^D: the attested file differs/);
+    assert.equal(r.verified, false);
+    pass('a page changed on the way is refused -- ' + failed(r));
+  }
+  {
+    const { r } = await at('app.js', bytes(JS));
+    assert.match(failed(r), /^P: it is dist\/app\.js, which is no HTML page/);
+    assert.equal(r.verified, false);
+    assert.equal(r.policy, undefined);
+    pass('a file of the commit that is no HTML page is no page of the site -- ' + failed(r));
+  }
+  {
+    const { r } = await at('nowhere', bytes(SHELL), { fallback: false });
+    assert.match(failed(r), /^D: the site has no page at this address/);
+    const gone = await at('nowhere', null, { fallback: false });
+    assert.match(failed(gone.r), /^S: HTTP 404/);
+    pass('with no 200.html an address with no file is no page -- ' + failed(r) + '; ' + failed(gone.r));
+  }
+  {
+    // A node names a directory beside the site's root as its root.
+    const { r } = await at('earn/', bytes(EVIL), { root: 'fixtures' });
+    assert.match(failed(r), /^B: fixtures\/index\.html under the root the canister names hashes to/);
+    assert.equal(r.verified, false);
+    pass('a root the canister names that does not hold the recorded entrypoint is refused -- ' + failed(r).slice(0, 80) + '...');
+  }
+  for (const [path, why] of [['.well-known/ic-git-site', /an answer of the site host's own/], ['.well-known/ic-domains/x', /an answer of the site host's own/], ['%FF', /not UTF-8/], ['a?b', /a query or a fragment/]]) {
+    const { r } = await at(path, bytes(SHELL));
+    assert.match(failed(r), why, path);
+    assert.match(failed(r), /^P: /);
+    pass('/' + path + ' is no page -- ' + failed(r));
+  }
+  for (const path of ['', 'index.html', undefined]) {
+    const m = made(true);
+    const r = await V.verify({ siteHost: HOST, path, ...world({ answer: wellKnown({ info: { repo: REPO, commit: m.commit, git_canister: GIT } }), objects: m.objects, commit: m.commit, root: 'dist', entry: bytes(HOME), page: bytes(HOME) }) });
+    assert.equal(failed(r), null);
+    assert.deepEqual([ids(r), r.url, r.path], ['H1 H0 H2 R B D E', PAGE_URL, 'dist/index.html']);
+  }
+  pass('the root, by any of its names, is checked as before: H1 H0 H2 R B D E');
+  {
+    const { r, url } = await at('earn/', bytes(EARN), { git: true });
+    assert.equal(failed(r), null);
+    assert.deepEqual([ids(r), r.url, r.host, r.path], ['R B P D E', url, GIT, 'dist/earn/index.html']);
+    pass('a page under the git canister\'s own serving of a site verifies the same way: ' + ids(r));
+  }
+}
+
+// --- which site host the git canister names for a repo.
+{
+  assert.equal(await V.siteHostOf(REPO, world({ siteHost: HOST })), HOST);
+  assert.equal(await V.siteHostOf(REPO, world()), null);
+  pass('siteHostOf reads the canister get_site_host names, and none where it names none');
 }
 
 // --- the real module, as a local replica answered it.

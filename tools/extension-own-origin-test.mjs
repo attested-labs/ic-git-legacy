@@ -12,7 +12,13 @@
 //     (Chrome), as before;
 //   - what an origin kept from before the extension covered it is removed
 //     once -- localStorage, IndexedDB, cookies -- and what is kept there
-//     after stays, across a restart too.
+//     after stays, across a restart too;
+//   - a page of the site other than its root (Chrome, with the core's
+//     verify stood in for): checked by its path, written, run under a
+//     policy of its own at its own address, with OK on the badge, which
+//     stays while the page moves its own address within the origin; an
+//     address that is no page of the site is stopped; and a pinned domain
+//     whose repo has a site host is checked at that host.
 //
 // Every host resolves to a server of this test (Chrome's resolver rules,
 // Firefox's proxy), which answers for the site host, the domain, the git
@@ -50,6 +56,8 @@ const Verifier = new Function(readFileSync(dirOf('../core/verifier.js'), 'utf8')
 const GIT = Verifier.DEFAULTS.git + '.raw.icp0.io';
 // A canister id that is no pinned host, taken here for a site host's.
 const ID = 'ryjl3-tyaaa-aaaaa-aaaba-cai';
+// Another, taken for the site host of the pinned domain's repo.
+const ID2 = 'rrkah-fqaaa-aaaaa-aaaaq-cai';
 const HOSTED = 'https://' + ID + '.icp0.io', HOME = 'https://ic-git.com', SHARED = 'https://' + GIT + '/site/ic-git/', ELSEWHERE = 'https://elsewhere.example/x';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -66,7 +74,7 @@ function answer(req, res) {
   const html = (body, headers = {}) => { res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store', ...headers }); res.end('<!doctype html><title>t</title>' + body); };
   // What a page kept before the extension covered its origin.
   const PLANT = '<script>localStorage.setItem("planted", "1"); document.cookie = "planted=1; Secure; Path=/; Max-Age=3600"; indexedDB.open("planted");</script><p>planted</p>';
-  if (host === ID + '.icp0.io' || host === 'ic-git.com') {
+  if (host === ID + '.icp0.io' || host === ID2 + '.icp0.io' || host === 'ic-git.com') {
     // The plant page says nothing of ic-git: an answer whose header was
     // stripped on the way, at a host the extension does not know yet.
     if (path === '/plant') return html(PLANT);
@@ -235,6 +243,73 @@ async function chromeCases(bin) {
     const s = await b.json(PROBE);
     report('Chrome, the shared host, pinned: the response\'s policy is replaced by the pinned one with the sandbox (the pinned script runs, at an origin of its own, and a liar\'s connect-src is gone)',
       s.pinned === 1 && s.other === 0 && s.origin === 'null' && s.reached === 'reached' && !s.seen.some(x => /connect-src/.test(x)), s);
+
+    // 6. Pages other than the root. The core's verify is stood in for (no
+    // record can be read here): it answers as the core does for a page of
+    // the commit -- its own bytes, the policy the core derives for them --
+    // and refuses app.js as no HTML page. Everything after is the worker's
+    // own: the page's key and rule, the reload under its policy, the
+    // written bytes, the badge.
+    await b.evaluate(`(() => {
+      globalThis.__asked = [];
+      const te = new TextEncoder();
+      const hex = async b => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b)), x => x.toString(16).padStart(2, '0')).join('');
+      Verifier.readSiteHost = async id => ({ siteHost: true, repo: id === ${JSON.stringify(ID2)} ? 'ic-git' : 'demo', commit: 'c'.repeat(40), controllers: [Verifier.DEFAULTS.git], checks: [] });
+      Verifier.siteHostOf = async repo => (repo === 'ic-git' ? ${JSON.stringify(ID2)} : null);
+      Verifier.checkBackends = async () => ({ ok: true, warning: '', backends: [], allowed: [], check: { id: 'G', ok: true, label: 'backends', detail: '' } });
+      Verifier.verify = async o => {
+        __asked.push({ repo: o.repo, siteHost: o.siteHost || null, host: o.host || null, path: o.path || '' });
+        const path = o.path || '';
+        const record = { commit: 'c'.repeat(40), bundleHash: 'b'.repeat(64) };
+        if (/\\.js$/.test(path)) return { repo: o.repo, verified: false, record, checks: [{ id: 'P', ok: false, label: 'the address is an HTML page of the site', detail: 'it is ' + path + ', which is no HTML page' }] };
+        const bytes = te.encode('<!doctype html><title>page</title><script>window.__page = ' + JSON.stringify(o.repo + ':' + path) + ';<' + '/script><p>a checked page</p>');
+        return { repo: o.repo, verified: true, record, hash: await hex(bytes), bytes, policy: await Verifier.derivePolicy(bytes, 'https://x/'), checks: [{ id: 'D', ok: true, label: 'the served page is the recorded one', detail: '' }], host: Verifier.DEFAULTS.git };
+      };
+      return 'stood in';
+    })()`, b.sw);
+    const badgeOf = () => b.json("chrome.tabs.query({}).then(async ts => { const t = ts.find(t => /^https:/.test(t.url || '')); return JSON.stringify(t ? { url: t.url, text: await chrome.action.getBadgeText({ tabId: t.id }), title: await chrome.action.getTitle({ tabId: t.id }) } : null); })", b.sw);
+    const shownPage = () => b.json("JSON.stringify({ page: window.__page || null, origin: self.origin, path: location.pathname + location.search, text: document.body ? document.body.textContent : '' })");
+    await b.go(HOSTED + '/earn/%5Bpool%5D/?x=1', 9_000);
+    let pg = await shownPage(), bd = await badgeOf();
+    report('Chrome, a site host: a page other than the root is checked by its path, written and run under its own policy, at its own address',
+      pg.page === 'demo:earn/%5Bpool%5D/' && pg.origin === HOSTED && pg.path === '/earn/%5Bpool%5D/?x=1', pg);
+    report('  ...with OK on the badge', bd && bd.text === 'OK', bd);
+    const probe = await b.json(PROBE);
+    report('  ...and no script but the checked page\'s', probe.pinned === 0 && probe.other === 0, probe);
+    await b.evaluate("history.pushState({}, '', '/borrow/now?y=2'); history.pushState({}, '', '/'); history.pushState({}, '', '/stake'); 'moved'");
+    await sleep(1_500);
+    pg = await shownPage(); bd = await badgeOf();
+    report('  ...the page moving its own address within the origin keeps OK (the checked page is still the one running)', bd && bd.text === 'OK' && /\/stake$/.test(bd.url) && pg.page === 'demo:earn/%5Bpool%5D/', { pg, bd });
+    await b.go(HOSTED + '/loan/', 9_000);
+    pg = await shownPage(); bd = await badgeOf();
+    report('  ...another page loaded there is checked as itself, under a rule of its own', pg.page === 'demo:loan/' && bd && bd.text === 'OK', { pg, bd });
+    await b.go(HOSTED + '/earn/%5Bpool%5D/', 6_000);
+    pg = await shownPage(); bd = await badgeOf();
+    report('  ...and the first again, from what was kept of it', pg.page === 'demo:earn/%5Bpool%5D/' && bd && bd.text === 'OK', { pg, bd });
+    await b.go(HOSTED + '/app.js', 7_000);
+    pg = await shownPage(); bd = await badgeOf();
+    report('Chrome, a site host: an address that is no HTML page of the site is stopped, and runs nothing', pg.page === null && bd && bd.text === '!' && !/a page of the site/.test(pg.text), { pg, bd });
+    const rulesNow = await b.json("chrome.declarativeNetRequest.getSessionRules().then(rs => JSON.stringify(rs.filter(r => r.id >= 100 && r.id < 900).map(r => r.condition.regexFilter)))", b.sw);
+    report('  ...and each checked page has one rule, for its address alone', rulesNow.length === 2 && rulesNow.some(r => /loan/.test(r)) && rulesNow.some(r => /pool/.test(r)), rulesNow);
+
+    // 7. The pinned domain, its repo at a site host: checked there.
+    // (The rule step 5 pinned by hand at the domain is no site's in the
+    // worker's state, so nothing takes it back but this.)
+    await b.evaluate("(async () => { __asked.length = 0; await unpin(901); await resolveRepo('ic-git', true); return 'resolved'; })()", b.sw);
+    await sleep(2_000);
+    await b.go(HOME + '/earn/', 9_000);
+    pg = await shownPage(); bd = await badgeOf();
+    const asked = await b.json('JSON.stringify(__asked)', b.sw);
+    report('Chrome, a pinned domain whose repo has a site host: its page is checked at the host, and written at the domain',
+      pg.page === 'ic-git:earn/' && pg.origin === HOME && asked.length > 0 && asked.every(a => a.siteHost === ID2 && a.repo === 'ic-git' && a.path === 'earn/'), { pg, asked });
+    report('  ...with OK on the badge, kept while the page moves its own address', bd && bd.text === 'OK', bd);
+    await b.evaluate("history.pushState({}, '', '/pools/7'); 'moved'");
+    await sleep(1_500);
+    bd = await badgeOf();
+    report('  ...and after', bd && bd.text === 'OK' && /\/pools\/7$/.test(bd.url), bd);
+    await b.go(HOME + '/', 9_000);
+    pg = await shownPage(); bd = await badgeOf();
+    report('  ...and its root too', pg.page === 'ic-git:' && pg.origin === HOME && bd && bd.text === 'OK', { pg, bd });
     await b.close();
   } finally {
     server.close();

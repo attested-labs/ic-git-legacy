@@ -120,16 +120,77 @@ await step('a site host\'s URL is https://<id>.icp0.io, at the default port, and
     'https://x--' + ID + '.icp0.io/', 'https://icp0.io/', 'https://example.icp0.io/', 'https://' + ID + '.icp0.io.evil.com/', 'not a url', ...PINNED.map(h => 'https://' + h + '.icp0.io/')]) assert.equal(S.idOf(url), null, url);
 });
 
-await step('a known site host\'s root is its site\'s entrypoint, with any query; no other page of it is, and nothing at a host not known', async () => {
+await step('a known site host\'s root is its site\'s entrypoint, with any query; every other address there is a page of the site by its path; nothing at a host not known', async () => {
   const { S } = siteHosts(browserApi({ siteHosts: { [ID]: { repo: 'web', since: 1 } } }));
   await S.ready;
   assert.equal(S.loaded(), true);
   for (const url of ['https://' + ID + '.icp0.io/', 'https://' + ID + '.icp0.io/index.html', 'https://' + ID + '.icp0.io/?q=1#/r', 'https://u@' + ID + '.icp0.io/']) {
-    assert.deepEqual(S.at(url), { host: ID, repo: 'web', siteHost: true }, url);
+    assert.deepEqual(S.at(url), { host: ID, repo: 'web', siteHost: true, path: '' }, url);
     assert.ok(S.covers(url), url);
   }
-  for (const url of ['https://' + ID + '.icp0.io/x', 'https://' + ID + '.icp0.io/index.htm', 'https://' + ID + '.icp0.io//']) { assert.equal(S.at(url), null, url); assert.ok(S.covers(url), url); }
+  // The path as the URL spells it: the core decodes it and looks for its
+  // page in the recorded commit.
+  for (const [url, path] of [['/x', 'x'], ['/index.htm', 'index.htm'], ['//', '/'], ['/earn/?q#f', 'earn/'], ['/earn/%5Bpool%5D/index.html', 'earn/%5Bpool%5D/index.html'], ['/a/index.html', 'a/index.html']]) {
+    assert.deepEqual(S.at('https://' + ID + '.icp0.io' + url), { host: ID, repo: 'web', siteHost: true, path }, url);
+    assert.ok(S.covers('https://' + ID + '.icp0.io' + url), url);
+  }
+  assert.equal(S.pagePath('/'), ''); assert.equal(S.pagePath('/index.html'), '');
+  // A path no rule could be pinned to is no page.
+  assert.equal(S.at('https://' + ID + '.icp0.io/' + 'a'.repeat(200)).path.length, 200);
+  assert.equal(S.at('https://' + ID + '.icp0.io/' + 'a'.repeat(201)), null);
   for (const url of ['https://' + OTHER + '.icp0.io/', 'https://' + ID + '.raw.icp0.io/']) { assert.equal(S.at(url), null, url); assert.ok(!S.covers(url), url); }
+});
+
+await step('the site host of a pinned domain\'s repo: asked of the git canister, and taken only for a canister learned as that repo\'s site host', async () => {
+  const OPTIONS = { provider: {}, providerOnly: true, providerName: 'two RPCs' };
+  const make = (named, repoOfHost = 'web', store = {}) => {
+    const api = browserApi(store);
+    const asked = [];
+    const h = siteHosts(api, hostAnswer(repoOfHost));
+    const S = new Function('Verifier', 'chrome', 'browser', read('extension/site-hosts.js') + '\nreturn SiteHosts;')({ ...Verifier,
+      readSiteHost: async id => hostAnswer(repoOfHost)(id),
+      siteHostOf: async (repo, options) => { asked.push([repo, options]); const v = named(); if (v instanceof Error) throw v; return v; } }, api, undefined);
+    S.setup({ options: () => OPTIONS });
+    return { S, asked, store, api, h };
+  };
+  // None known before it is asked.
+  let w = make(() => ID);
+  await w.S.ready;
+  assert.equal(w.S.hostFor('web'), null);
+  assert.equal(await w.S.resolve('web'), ID);
+  assert.deepEqual(w.asked, [['web', OPTIONS]], 'asked with the worker\'s options');
+  assert.equal(w.S.hostFor('web'), ID);
+  assert.ok(w.S.covers('https://' + ID + '.icp0.io/'), 'the host it names is covered as any site host learned');
+  assert.equal(w.store.repoHosts.web.id, ID);
+  // Not asked again while the answer is fresh; asked when told to.
+  await w.S.resolve('web');
+  assert.equal(w.asked.length, 1);
+  await w.S.resolve('web', true);
+  assert.equal(w.asked.length, 2);
+  // Two at once ask once.
+  await Promise.all([w.S.resolve('web', true), w.S.resolve('web', true)]);
+  assert.equal(w.asked.length, 3);
+  // Kept across a restart, with the host.
+  const again = make(() => { throw new Error('asked again'); }, 'web', w.store);
+  await again.S.ready;
+  assert.equal(again.S.hostFor('web'), ID);
+  // A canister that is a site host of another repo is not this one's.
+  w = make(() => ID, 'other');
+  assert.equal(await w.S.resolve('web'), null);
+  assert.equal(w.S.hostFor('web'), null);
+  // None named; one of the two hosts named; a name that is no canister's.
+  for (const named of [null, Verifier.DEFAULTS.git, 'not-an-id']) {
+    w = make(() => named);
+    assert.equal(await w.S.resolve('web'), null, String(named));
+    assert.equal(w.store.repoHosts.web.id, null);
+  }
+  // An answer that could not be had leaves what was known.
+  let fail = false;
+  w = make(() => (fail ? new Error('down') : ID));
+  assert.equal(await w.S.resolve('web'), ID);
+  fail = true;
+  assert.equal(await w.S.resolve('web', true), ID);
+  assert.equal(w.store.repoHosts.web.id, ID);
 });
 
 await step('a response says it is an ic-git site by X-Ic-Git-Repo, in any case', async () => {
@@ -361,11 +422,20 @@ const worker = (file, end, names) => {
   return new Function('Verifier', 'chrome', 'browser', read('extension/site-hosts.js') + '\n' + src.slice(a, b) + '\nreturn { SiteHosts, ' + names.join(', ') + ' };')(Verifier, stub, stub);
 };
 await step('Chrome: a known site host\'s root is its site\'s entrypoint, an origin of its own, checked where it is', async () => {
-  const w = worker('extension/background.js', '// Session rule ids: one per site', ['siteOf', 'siteUrl', 'entryRegex', 'isSiteHost', 'own']);
+  const w = worker('extension/background.js', '// Session rule ids: one per page', ['siteOf', 'siteUrl', 'entryRegex', 'isSiteHost', 'own', 'keyOf', 'siteKey']);
   await w.SiteHosts.ready;
-  assert.deepEqual(w.siteOf('https://' + ID + '.icp0.io/?q'), { host: ID, repo: 'web', siteHost: true });
+  assert.deepEqual(w.siteOf('https://' + ID + '.icp0.io/?q'), { host: ID, repo: 'web', siteHost: true, path: '' });
   assert.ok(w.own(w.siteOf('https://' + ID + '.icp0.io/')));
-  assert.equal(w.siteOf('https://' + ID + '.icp0.io/x'), null);
+  // Another address there is a page of the same site, by its path.
+  assert.deepEqual(w.siteOf('https://' + ID + '.icp0.io/x'), { host: ID, repo: 'web', siteHost: true, path: 'x' });
+  assert.deepEqual(w.siteOf('https://' + ID + '.icp0.io/earn/%5Bpool%5D/?a#b'), { host: ID, repo: 'web', siteHost: true, path: 'earn/%5Bpool%5D/' });
+  assert.equal(w.siteOf('https://' + ID + '.icp0.io/' + 'a'.repeat(201)), null);
+  assert.equal(w.siteUrl(ID, 'web', 'earn/'), 'https://' + ID + '.icp0.io/earn/');
+  assert.equal(w.siteKey(w.keyOf(ID, 'web', 'earn/')), w.keyOf(ID, 'web'));
+  assert.notEqual(w.keyOf(ID, 'web', 'earn/'), w.keyOf(ID, 'web', 'earn'));
+  const page = new RegExp(w.entryRegex(ID, 'web', false, 'earn/%5Bpool%5D/'));
+  for (const url of ['https://' + ID + '.icp0.io/earn/%5Bpool%5D/', 'https://u@' + ID + '.icp0.io/earn/%5Bpool%5D/?q#f']) assert.ok(page.test(new URL(url).href), url);
+  for (const url of ['https://' + ID + '.icp0.io/', 'https://' + ID + '.icp0.io/earn/%5Bpool%5D', 'https://' + ID + '.icp0.io/earn/%5Bpool%5D/x', 'https://' + ID + '.icp0.io/earn/%5bpool%5d/', 'https://' + OTHER + '.icp0.io/earn/%5Bpool%5D/']) assert.ok(!page.test(new URL(url).href), url);
   assert.equal(w.siteOf('https://' + OTHER + '.icp0.io/'), null);
   assert.ok(w.isSiteHost(ID) && !PINNED.some(w.isSiteHost));
   assert.equal(w.siteUrl(ID, 'web'), 'https://' + ID + '.icp0.io/');
@@ -388,9 +458,11 @@ await step('Firefox: a known site host\'s pages are held, an origin of its own; 
   const w = worker('extension-firefox/background.js', '// --- state', ['siteOf', 'held', 'claims', 'domainAt', 'own', 'entryUrl', 'FILTER', 'DOMAIN_FILTER']);
   await w.SiteHosts.ready;
   const at = 'https://' + ID + '.icp0.io/';
-  assert.deepEqual(w.siteOf(at), { host: ID, repo: 'web', siteHost: true });
+  assert.deepEqual(w.siteOf(at), { host: ID, repo: 'web', siteHost: true, path: '' });
+  assert.deepEqual(w.siteOf(at + 'earn/?q'), { host: ID, repo: 'web', siteHost: true, path: 'earn/' });
   for (const url of [at, at + 'x', at + 'index.html']) { assert.ok(w.held(url), url); assert.equal(w.domainAt(url), ID + '.icp0.io', url); }
   assert.equal(w.entryUrl(ID, 'web'), at);
+  assert.equal(w.entryUrl(ID, 'web', 'earn/'), at + 'earn/');
   for (const url of ['https://' + OTHER + '.icp0.io/', 'https://' + ID + '.raw.icp0.io/', 'https://' + Verifier.DEFAULTS.git + '.raw.icp0.io/x']) assert.ok(!w.held(url), url);
   const claim = [{ name: 'X-Ic-Git-Repo', value: 'web' }];
   assert.ok(w.claims({ url: 'https://' + OTHER + '.icp0.io/', responseHeaders: claim }));

@@ -1147,7 +1147,7 @@ if command -v node >/dev/null; then
   # canister says it carries, as the authority would have recorded it.
   cat >"$WORK/site-host.mjs" <<'EOF'
 import { readFileSync } from 'node:fs';
-const [root, port, sh, git, module] = process.argv.slice(2);
+const [root, port, sh, git, module, tip, entry] = process.argv.slice(2);
 const V = new Function(readFileSync(root + '/core/bls12-381.js', 'utf8') + readFileSync(root + '/core/verifier.js', 'utf8') + '\nreturn Verifier;')();
 const api = 'http://127.0.0.1:' + port;
 // The replica's root key, from its status: a CBOR map whose root_key is
@@ -1158,19 +1158,56 @@ if (st[at] !== 0x58 || st[at + 1] !== 133) throw new Error('no root key in the s
 const rootKey = st.subarray(at + 2, at + 2 + 133).toString('hex');
 // A registry that holds one record, whatever key is asked: (commit,
 // bundleHash, updatedAt), as the contract's get() answers.
-const registry = hash => ({ providerOnly: true, providerName: 'the stand-in registry', provider: { request: async ({ method }) =>
-  method === 'eth_chainId' ? '0x' + V.DEFAULTS.chainId.toString(16) : '0x' + 'c'.repeat(40).padEnd(64, '0') + hash + '1'.padStart(64, '0') } });
+// And for a key that ends in #site, the site's: the commit it serves and
+// the sha256 of its entrypoint.
+const SITE = Buffer.from('#site').toString('hex'), HOST_KEY = Buffer.from('#site-host').toString('hex');
+const registry = hash => ({ providerOnly: true, providerName: 'the stand-in registry', provider: { request: async ({ method, params }) =>
+  method === 'eth_chainId' ? '0x' + V.DEFAULTS.chainId.toString(16)
+    : params[0].data.includes(SITE) && !params[0].data.includes(HOST_KEY) ? '0x' + tip.padEnd(64, '0') + entry + '1'.padStart(64, '0')
+    : '0x' + 'c'.repeat(40).padEnd(64, '0') + hash + '1'.padStart(64, '0') } });
 const say = r => r.siteHost ? 'site host ' + r.repo + ' ' + r.commit : 'not: ' + r.checks.filter(c => !c.ok).map(c => c.id + ' ' + c.detail).join('; ');
 console.log(say(await V.readSiteHost(sh, { icApi: api, rootKey, git, ...registry(module) })));
 const other = await V.readSiteHost(sh, { icApi: api, rootKey, git: 'aaaaa-aa', ...registry(module) });
 console.log(other.siteHost ? 'another git canister: taken' : 'another git canister: refused');
 const foreign = await V.readSiteHost(sh, { icApi: api, rootKey, git, ...registry('ee'.repeat(32)) });
 console.log('another module recorded: ' + say(foreign));
+// Its pages, as the extensions check them (verify with siteHost and
+// path): the core finds each address's file in the commit as the host
+// serves it -- the root, the 200.html for an address with no file and for
+// a directory with no index.html, the 200.html by its own name -- and
+// takes a script for no page.
+// node's fetch does not resolve a name under .localhost, so the host's
+// pages are asked of the gateway at its address, with the host's name in
+// the Host header, as curl asks above.
+const base = 'http://' + sh + '.localhost:' + port + '/';
+const { request } = await import('node:http');
+const viaGateway = (url, init) => !url.startsWith(base) ? fetch(url, init) : new Promise((resolve, reject) => {
+  const req = request({ host: '127.0.0.1', port, path: '/' + url.slice(base.length), headers: { host: sh + '.localhost:' + port } }, res => {
+    const parts = [];
+    res.on('data', c => parts.push(c));
+    res.on('end', () => { const b = Buffer.concat(parts); resolve({ ok: res.statusCode === 200, status: res.statusCode, redirected: false, url: '', arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) }); });
+  });
+  req.on('error', reject);
+  req.end();
+});
+const page = async path => {
+  const r = await V.verify({ siteHost: sh, siteHostUrl: base, fetch: viaGateway, path, icApi: api, rootKey, git, ...registry(module) });
+  const bad = r.checks.find(c => !c.ok);
+  return '/' + (path || '') + ' ' + (r.verified ? 'verified ' + r.path : 'refused ' + bad.id + ' ' + bad.detail) + ' [' + r.checks.map(c => c.id).join(' ') + ']';
+};
+for (const path of [undefined, 'deep/link', '%5Bpool%5D/', '200.html', '%5Bpool%5D/layout.js', 'main.js/x']) console.log('page ' + await page(path));
 EOF
-  OUT=$(node "$WORK/site-host.mjs" "$ROOT" "$PORT" "$SH" "$G" "$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')" 2>&1 || true)
+  OUT=$(node "$WORK/site-host.mjs" "$ROOT" "$PORT" "$SH" "$G" "$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')" "$LARGE_TIP" "$(shasum -a 256 "$GW/index.html" | cut -d' ' -f1)" 2>&1 || true)
   expect "  ...which the verifier's core reads as a site host of this git canister, certified" "$(flat "$OUT")" "site host e2e-large $LARGE_TIP "
   expect "  ...and of no other" "$(flat "$OUT")" 'another git canister: refused'
   expect "  ...and not while the record names another module" "$(flat "$OUT")" "another module recorded: not: H0 it runs module .* not ic-git's site host module"
+  expect "  ...its root verifies there, as the extensions check it" "$(flat "$OUT")" 'page / verified index.html \[H1 H0 H2 R B D E\]'
+  expect "  ...a deep link verifies as the 200.html the host answers it with" "$(flat "$OUT")" 'page /deep/link verified 200.html \[H1 H0 H2 R B P D E\]'
+  expect "  ...a directory with no index.html too" "$(flat "$OUT")" 'page /%5Bpool%5D/ verified 200.html \['
+  PAGES=$(printf '%s\n' "$OUT" | grep '^page ' || true)
+  expect "  ...and the 200.html by its own name" "$PAGES" '^page /200.html verified 200.html \['
+  expect "  ...and an address under a file" "$(printf '%s\n' "$OUT" | grep -A3 '^page /main.js/x' || printf '%s\n' "$OUT" | tail -5)" '^page /main.js/x verified 200.html \['
+  expect "  ...a script of the commit is no page" "$(flat "$OUT")" 'page /%5Bpool%5D/layout.js refused P it is \[pool\]/layout.js, which is no HTML page'
 fi
 expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'
 expect "  ...the stage too" "$(at_sh "$TEN" stage '(record { reset = true; pages = vec {} })')" 'only a controller'

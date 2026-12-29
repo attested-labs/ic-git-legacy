@@ -4237,7 +4237,9 @@ var NobleBls = (() => {
 // section 1), and Verifier.checkBackends(repo, options) -> which canisters
 // a verified page may call, judged from those reads (docs/GOVERNANCE.md,
 // section 4). verify({ siteHost }) checks a site where its site host
-// serves it. The last three need core/bls12-381.js loaded first (a vendored verifier,
+// serves it, verify({ path }) a page of the site other than its root, and
+// Verifier.siteHostOf(repo, options) -> the site host the git canister
+// names for a repo. The last three before these need core/bls12-381.js loaded first (a vendored verifier,
 // tools/vendor-bls.mjs); without it a certificate is reported unverified,
 // never trusted. Verifier.pageLead(text) -> where a page's leading
 // comments and doctype end, as the walk reads them (the loader writes its
@@ -4259,7 +4261,7 @@ var NobleBls = (() => {
 // fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.
@@ -4836,7 +4838,8 @@ function unverifiableSubresource(servedPath, body) {
       1, 0, ...fields.flatMap(f => f.value)]);
   }
   // Candid replies: opt, vec, record and variant over text, nat8, nat16,
-  // nat and bool -- what get_object, get_site and http_request return -- with
+  // nat64, nat, bool and principal -- what get_object, get_site,
+  // get_site_host and http_request return -- with
   // func types in the table so long as no value of one is read (an
   // HttpResponse's streaming strategy, absent here). A record decodes to
   // its field values in id order, with `ids` naming each (field() reads one
@@ -4864,6 +4867,8 @@ function unverifiableSubresource(servedPath, body) {
       if (t === -5) return b[p++];
       if (t === -6) { const v = b[p] | (b[p + 1] << 8); p += 2; return v; }
       if (t === -3) return leb();
+      if (t === -8) { let v = 0n; for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(b[p + i]); p += 8; return v; }
+      if (t === -24) { if (b[p++] !== 1) throw new Error('candid: bad principal'); const l = leb(), r = b.slice(p, p + l); p += l; return principalText(r); }
       if (t === -2) { const v = b[p++]; if (v > 1) throw new Error('candid: bad bool'); return v === 1; }
       const e = table[t];
       if (e && e.op === -18) return b[p++] ? val(e.of) : null;
@@ -5411,26 +5416,33 @@ function unverifiableSubresource(servedPath, body) {
   }
 
   // --- git objects, each checked against its id before it is believed.
+  // One check reads an object once (`o.objects`, verify's): a page other
+  // than the root walks the root's trees twice.
   async function object(o, oid) {
+    if (o.objects && o.objects.has(oid)) return o.objects.get(oid);
     const [raw] = await query(o, 'get_object', oid);
     if (!raw) throw new Error('object ' + oid + ' is missing');
     const got = await digest('SHA-1', raw);
     if (got !== oid) throw new Error('object ' + oid + ' hashes to ' + got);
     const nul = raw.indexOf(0);
-    return { type: td.decode(raw.subarray(0, nul)).split(' ')[0], body: raw.subarray(nul + 1) };
+    const out = { type: td.decode(raw.subarray(0, nul)).split(' ')[0], body: raw.subarray(nul + 1) };
+    if (o.objects) o.objects.set(oid, out);
+    return out;
   }
-  function entry(tree, name) {
+  function entry(tree, name, mode) {
     for (let i = 0; i < tree.length;) {
       const sp = tree.indexOf(0x20, i), nul = sp < 0 ? -1 : tree.indexOf(0, sp);
       if (nul < 0) return null; // malformed: stop rather than loop
-      if (td.decode(tree.subarray(sp + 1, nul)) === name) return hex(tree.subarray(nul + 1, nul + 21));
+      if (td.decode(tree.subarray(sp + 1, nul)) === name) {
+        const oid = hex(tree.subarray(nul + 1, nul + 21));
+        return mode ? { oid, dir: /^0?40000$/.test(td.decode(tree.subarray(i, sp))) } : oid;
+      }
       i = nul + 21;
     }
     return null;
   }
-  // The blob site::resolve_entry(repo, "") serves: the site root, and its
-  // index.html when the root is a directory.
-  async function entrypoint(o, commit, root) {
+  // The commit's tree, and the node at the site root in it.
+  async function rootNode(o, commit, root) {
     const c = await object(o, commit);
     const t = c.type === 'commit' && /^tree ([0-9a-f]{40})\n/.exec(td.decode(c.body));
     if (!t) throw new Error(commit + ' is not a commit');
@@ -5441,15 +5453,68 @@ function unverifiableSubresource(servedPath, body) {
       if (!oid) throw new Error('site root "' + root + '" is not in the attested commit');
       node = await object(o, oid);
     }
-    let path = parts.join('/');
+    return { node, parts };
+  }
+  // A directory's index.html: what the serving answers at the directory.
+  async function indexOf(o, node, path) {
+    const oid = entry(node.body, 'index.html');
+    if (!oid) return null;
+    const file = await object(o, oid);
+    return file.type === 'blob' ? { path: path ? path + '/index.html' : 'index.html', bytes: file.body } : null;
+  }
+  // The blob site::resolve_entry(repo, "") serves: the site root, and its
+  // index.html when the root is a directory.
+  async function entrypoint(o, commit, root) {
+    const { node, parts } = await rootNode(o, commit, root);
+    const path = parts.join('/');
     if (node.type === 'tree') {
-      const oid = entry(node.body, 'index.html');
-      if (!oid) throw new Error('no index.html under the site root at the attested commit');
-      node = await object(o, oid);
-      path = path ? path + '/index.html' : 'index.html';
+      const e = await indexOf(o, node, path);
+      if (!e) throw new Error('no index.html under the site root at the attested commit');
+      return e;
     }
     if (node.type !== 'blob') throw new Error(path + ' is not a file');
     return { path, bytes: node.body };
+  }
+  // The file the serving answers a page's address with, at the attested
+  // commit: { path, bytes, fallback }, or null where it answers a 404.
+  // `rel` is the address under the site's root, percent-decoded, with no
+  // leading slash. As site.rs resolve_blob and the site host's lookup
+  // (canisters/site/src/serve.rs) find it: the file at that path; for a
+  // directory, with or without a slash after it, its index.html; and for
+  // an address with no file, the bundle's 200.html (FALLBACK_PAGE), which
+  // answers every miss. An address the serving looks up as no file (an
+  // empty part, as in a doubled slash) is a miss here too.
+  const FALLBACK_PAGE = '200.html';
+  async function pageAt(o, commit, root, rel) {
+    const { node: top, parts: base } = await rootNode(o, commit, root);
+    if (top.type !== 'tree') return null;
+    const under = name => [...base, name].join('/');
+    const miss = async () => {
+      const oid = entry(top.body, FALLBACK_PAGE);
+      const file = oid && await object(o, oid);
+      return file && file.type === 'blob' ? { path: under(FALLBACK_PAGE), bytes: file.body, fallback: true } : null;
+    };
+    const parts = rel.replace(/\/$/, '').split('/');
+    if (parts.some(x => x === '')) return rel === '' ? indexOf(o, top, base.join('/')) : miss();
+    // A file is read only once it is known to be the page: by a tree's
+    // word (its mode) an entry is a directory or not, so no file on the
+    // way is fetched, nor one that is no HTML page -- either may be larger
+    // than a query answers. The object read is still held to its type.
+    let node = top;
+    const path = [...base, ...parts].join('/');
+    for (let i = 0; i < parts.length; i++) {
+      const e = entry(node.body, parts[i], true);
+      if (!e) return miss();
+      if (!e.dir) {
+        if (i < parts.length - 1 || rel.endsWith('/')) return miss();
+        if (!HTML_NAME.test(path)) return { path, bytes: null, fallback: false };
+        const file = await object(o, e.oid);
+        return file.type === 'blob' ? { path, bytes: file.body, fallback: false } : miss();
+      }
+      node = await object(o, e.oid);
+      if (node.type !== 'tree') return miss();
+    }
+    return await indexOf(o, node, path) || miss();
   }
 
   // --- the pinned policy (docs/EXTENSION.md) ---------------------------
@@ -5553,14 +5618,50 @@ function unverifiableSubresource(servedPath, body) {
   // for a replica): readSiteHost's checks first, which say the repo (`repo`, if
   // given, must be the one); then the same checks of its page, whose
   // objects are read from the git canister that copied it there.
+  //
+  // With `path`, a page of the site other than its root: the address under
+  // the root, as a URL spells it (percent-encoded, no leading slash, no
+  // query). The record attests a commit, and so every file of it: the page
+  // is the file the serving answers that address with at the recorded
+  // commit (pageAt), read from the objects and compared with what was
+  // served. Two checks stand in for B, which is of the root's page alone:
+  //   P  the address is an HTML page of the site: the file it is answered
+  //      with is named .html or .htm, in any case, the names the serving
+  //      types as HTML.
+  //      Any other file of the commit (a script, a data file) is no page:
+  //      read as one, markup in it would run as the site's own.
+  //   B  the site root holds the recorded entrypoint: the root the canister
+  //      names (get_site, a query, so a node's word) is the one whose
+  //      index.html hashes to the record's bundleHash, read from the
+  //      objects. Without it a node could name another directory of the
+  //      commit as the root, and have its pages taken for the site's.
+  // A site host's own two answers under /.well-known are never a site's
+  // page (ic_git_serve::host::reserved).
+  const RESERVED = ['.well-known/ic-git-site', '.well-known/ic-domains'];
+  const HTML_NAME = /\.html?$/i;
   async function verify(options) {
     const o = { ...DEFAULTS, ...options };
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
     const checks = [];
     const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
     const out = { repo: o.repo, key: o.repo + SITE_SUFFIX, url: siteUrl(o.host || o.canister, o.repo), checks, verified: false };
+    o.objects = new Map();
+    // The page asked for: null for the root (its index.html is the root's
+    // page too), or the address under it, decoded as the serving decodes
+    // it (ic_git_serve::request_path). One that does not decode is no page.
+    const P = 'the address is an HTML page of the site';
+    let rel = null;
+    const asked = typeof o.path === 'string' ? o.path : '';
+    if (asked !== '' && asked !== 'index.html') {
+      try { rel = decodeURIComponent(asked); } catch (_) { check('P', false, P, 'its path is not UTF-8 text'); return out; }
+      if (/[?#]/.test(asked)) { check('P', false, P, 'its path holds a query or a fragment'); return out; }
+      const plain = rel.replace(/\/$/, '');
+      if (RESERVED.some(r => plain === r || plain.startsWith(r + '/'))) { check('P', false, P, 'it is an answer of the site host\'s own'); return out; }
+    }
+    const under = base => rel === null ? base : base + asked;
+    out.url = under(out.url);
     if (o.siteHost) {
-      Object.assign(out, { siteHost: o.siteHost, url: o.siteHostUrl || siteHostUrl(o.siteHost), host: undefined });
+      Object.assign(out, { siteHost: o.siteHost, url: under(o.siteHostUrl || siteHostUrl(o.siteHost)), host: undefined });
       const sh = await readSiteHost(o.siteHost, o);
       checks.push(...sh.checks);
       if (!sh.siteHost) return out;
@@ -5590,21 +5691,32 @@ function unverifiableSubresource(servedPath, body) {
       if (landed !== o.canister && landed !== o.git) { check('S', false, 'fetch the served page', 'it was served from ' + (res.url || 'an unknown host') + ', which is no ic-git canister'); return out; }
       if (o.host && landed !== o.host) { check('S', false, 'fetch the served page', 'it was redirected to ' + res.url + ': ' + o.host + ' no longer serves it'); return out; }
       o.host = out.host = landed;
-      out.url = siteUrl(landed, o.repo);
+      out.url = under(siteUrl(landed, o.repo));
     }
     const site = await query(o, 'get_site', o.repo).catch(e => e);
     const served = new Uint8Array(await res.arrayBuffer());
     out.bytes = served;
 
     const h = await digest('SHA-256', served);
-    check('B', h === out.record.bundleHash, 'sha256 of the served page is the recorded bundleHash', h === out.record.bundleHash ? '' : 'served page hashes to ' + h);
+    out.hash = h;
+    if (rel === null) check('B', h === out.record.bundleHash, 'sha256 of the served page is the recorded bundleHash', h === out.record.bundleHash ? '' : 'served page hashes to ' + h);
 
     let path = 'index.html';
     try {
       if (site instanceof Error) throw site;
       if (!site[0]) throw new Error('the canister reports no site for ' + o.repo);
-      const e = await entrypoint(o, out.record.commit, site[0][0]);
+      let e;
+      if (rel === null) e = await entrypoint(o, out.record.commit, site[0][0]);
+      else {
+        const top = await entrypoint(o, out.record.commit, site[0][0]);
+        const th = await digest('SHA-256', top.bytes);
+        check('B', th === out.record.bundleHash, 'the site root holds the recorded entrypoint', th === out.record.bundleHash ? top.path + ' at the recorded commit' : top.path + ' under the root the canister names hashes to ' + th + ', not the recorded bundleHash');
+        e = await pageAt(o, out.record.commit, site[0][0], rel);
+        if (!e) throw new Error('the site has no page at this address at the recorded commit, and no ' + FALLBACK_PAGE + ' to answer it with');
+        check('P', HTML_NAME.test(e.path), P, HTML_NAME.test(e.path) ? e.path + (e.fallback ? ', the page the site answers every address it has no file at with' : '') : 'it is ' + e.path + ', which is no HTML page');
+      }
       path = e.path;
+      if (!e.bytes) throw new Error('the address is no page of the site');
       const same = equal(e.bytes, served);
       // A site host copies each commit the site serves after the git
       // canister has it, so for a moment it may serve the one before (or
@@ -5613,7 +5725,7 @@ function unverifiableSubresource(servedPath, body) {
       const lag = same && out.served && out.served !== out.record.commit ? '; the site host serves commit ' + out.served.slice(0, 12) + ', whose page is the same' : '';
       check('D', same, 'the served page is ' + path + ' at the recorded commit', same ? 'every object on the way checked against its SHA-1' + lag : 'the attested file differs from what was served');
     } catch (e) {
-      check('D', false, 'the served page is the recorded commit\'s entrypoint', e.message);
+      check('D', false, rel === null ? 'the served page is the recorded commit\'s entrypoint' : 'the served page is the recorded commit\'s page at this address', e.message);
     }
     out.path = path;
 
@@ -5635,7 +5747,23 @@ function unverifiableSubresource(servedPath, body) {
     return out;
   }
 
-  return { verify, derivePolicy, pageLead, readCanisterState, readSiteHost, checkBackends, DEFAULTS, VERSION };
+  // The site host the git canister names for `repo` (get_site_host), or
+  // null when it names none. A query, so a node's word: a caller takes the
+  // id only as readSiteHost or verify({ siteHost, repo }) then confirms it,
+  // which certify that the canister is a site host and that it serves this
+  // repo. A node that names none where there is one sends the caller to
+  // the git canister's own serving of the site, which is checked as ever.
+  async function siteHostOf(repo, options) {
+    const o = { ...DEFAULTS, ...options };
+    o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
+    const [host] = await query(o, 'get_site_host', repo, o.git);
+    if (!host) return null;
+    const id = field(host, 'canister');
+    if (typeof id !== 'string') throw new Error('get_site_host names no canister');
+    return id;
+  }
+
+  return { verify, derivePolicy, pageLead, readCanisterState, readSiteHost, siteHostOf, checkBackends, DEFAULTS, VERSION };
 })();
 // === end core ===
 </script>
