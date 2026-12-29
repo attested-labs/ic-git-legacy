@@ -121,3 +121,18 @@
   A file is read only once it is known to be the page: a file on the
   way to an address, or one that is no HTML page, is told from a
   directory by its tree's mode and never fetched.
+
+1.7.0 6605877e6d5fa4f148822940b70b66193e45507642a0016cbc807446cc647b99 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  DEFAULTS.zones (ic-git.com) is new: domains under which a name is a
+  site's by its site host's certificate alone, none pinned.
+  readSiteHost also reads the host's certified /.well-known/ic-domains
+  into `domains`; with options.domain, that the list holds it is check
+  H3. A list its certificate does not cover, a malformed one and a
+  stale one are no list.
+  siteAtDomain(domain, options) is new: the site a name under a zone
+  is served as. The git canister says where to look (Z1 get_domain_site,
+  Z2 get_site_host, both queries); the host's certificate is what is
+  taken (H1 H0 H2 H3). `unread` when the git canister could not be
+  asked.
+  Nothing 1.6.0 took is refused, and check E accepts and refuses the
+  same pages.

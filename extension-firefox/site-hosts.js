@@ -285,5 +285,63 @@ const SiteHosts = (() => {
     return run;
   }
 
-  return { ready: Promise.all([ready, hostsReady]).then(() => {}), loaded, known, idOf, origin, domain, covers, at, pagePath, claims, setup, cover, learn, reread, rules, hostFor, resolve };
+  // --- names under a zone (Verifier.DEFAULTS.zones) ---
+  // A name there is a site's when its site host's certificate says so
+  // (Verifier.siteAtDomain); none is pinned. domain -> { repo, id, at,
+  // why }: the site and its host (null: none), when it was asked, and for
+  // a name that is no site's, the check that said so. Kept across
+  // restarts, so a worker started again knows whose a name is before it
+  // has asked.
+  const ZONES = Verifier.DEFAULTS.zones;
+  // The name a URL is at, if it is under a zone (https, the default
+  // port); null anywhere else, the zone's own name included.
+  function zoneName(href) {
+    try {
+      const u = new URL(href);
+      return u.protocol === 'https:' && !u.port && ZONES.some(z => u.hostname.endsWith('.' + z)) ? u.hostname : null;
+    } catch (_) { return null; }
+  }
+  const zoneNames = new Map();
+  const namesReady = api.storage.local.get('zoneNames').then(r => {
+    for (const [d, n] of Object.entries((r && r.zoneNames) || {})) zoneNames.set(d, n);
+  }).catch(() => {});
+  // The site a name is, as last learned: { domain, repo, id }, or null.
+  // Its host must still be known for that repo. Read after `ready`.
+  const named = d => { const n = zoneNames.get(d); return n && n.id && known.has(n.id) && known.get(n.id).repo === n.repo ? { domain: d, repo: n.repo, id: n.id } : null; };
+  const names = () => [...zoneNames.keys()].map(named).filter(Boolean);
+  // Why a name is no site's, as last asked: the failed check's words.
+  const whyNot = d => { const n = zoneNames.get(d); return n && !n.id ? n.why || '' : ''; };
+  // No more names are kept than this: the oldest asked go first. A name
+  // is anything a link spells, so the list is bounded.
+  const NAMES_MAX = 64;
+  const naming = new Map();
+  // Learn whose the name `nm` is (again past RESOLVE_MS, or with `force`). An
+  // answer that could not be had leaves what was known.
+  function name(nm, force) {
+    if (naming.has(nm)) return naming.get(nm);
+    const run = (async () => {
+      await ready;
+      await namesReady;
+      const was = zoneNames.get(nm);
+      // A name that was no site's is asked again sooner: it may have been
+      // named since, and "Check again" there is a reload.
+      if (was && !force && Date.now() - was.at < (was.id ? RESOLVE_MS : 30_000)) return named(nm);
+      const r = await Verifier.siteAtDomain(nm, config.options()).catch(() => null);
+      if (!r || r.unread) return named(nm);
+      const ok = r.ok && HOST.test(domain(r.siteHost)) && !PINNED.includes(r.siteHost)
+        && await learn(r.siteHost) && known.get(r.siteHost) && known.get(r.siteHost).repo === r.repo;
+      const bad = r.checks.find(c => !c.ok);
+      zoneNames.set(nm, ok ? { repo: r.repo, id: r.siteHost, at: Date.now() }
+        : { repo: null, id: null, at: Date.now(), why: bad ? bad.label + ': ' + bad.detail : 'its site host could not be learned' });
+      for (const d of [...zoneNames.entries()].sort((a, b) => b[1].at - a[1].at).slice(NAMES_MAX).map(e => e[0])) zoneNames.delete(d);
+      await api.storage.local.set({ zoneNames: Object.fromEntries(zoneNames) }).catch(() => {});
+      return named(nm);
+    })();
+    naming.set(nm, run);
+    run.finally(() => naming.delete(nm)).catch(() => {});
+    return run;
+  }
+
+  return { ready: Promise.all([ready, hostsReady, namesReady]).then(() => {}), loaded, known, idOf, origin, domain, covers, at, pagePath, claims, setup, cover, learn, reread, rules, hostFor, resolve,
+    zoneName, named, names, whyNot, name };
 })();

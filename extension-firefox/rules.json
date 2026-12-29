@@ -70,7 +70,7 @@
       "type": "upgradeScheme"
     },
     "condition": {
-      "regexFilter": "^http://([^/?#@]*@)?ic-git\\.com(:[0-9]+)?([/?#]|$)",
+      "regexFilter": "^http://([^/?#@]*@)?([^/?#@.:]+\\.)*ic-git\\.com(:[0-9]+)?([/?#]|$)",
       "resourceTypes": [
         "main_frame",
         "sub_frame"
@@ -84,7 +84,7 @@
       "type": "block"
     },
     "condition": {
-      "regexFilter": "^https?://([^/?#@]*@)?ic-git\\.com(\\.|\\.?:[0-9]+)([/?#]|$)",
+      "regexFilter": "^https?://([^/?#@]*@)?([^/?#@.:]+\\.)*ic-git\\.com(\\.|\\.?:[0-9]+)([/?#]|$)",
       "resourceTypes": [
         "main_frame",
         "sub_frame"
@@ -98,24 +98,10 @@
       "type": "block"
     },
     "condition": {
-      "regexFilter": "^https?://([^/?#@]*@)?ic-git\\.com\\.?(:[0-9]+)?([/?#]|$)",
+      "regexFilter": "^https?://([^/?#@]*@)?([^/?#@.:]+\\.)*ic-git\\.com\\.?(:[0-9]+)?([/?#]|$)",
       "resourceTypes": [
         "sub_frame",
         "object"
-      ]
-    }
-  },
-  {
-    "id": 8,
-    "priority": 4,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "regexFilter": "^https?://([^/?#@]*@)?([^/?#@.:]+\\.)+ic-git\\.com\\.?(:[0-9]+)?([/?#]|$)",
-      "resourceTypes": [
-        "main_frame",
-        "sub_frame"
       ]
     }
   }

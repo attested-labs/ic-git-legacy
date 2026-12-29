@@ -1196,6 +1196,15 @@ const page = async path => {
   return '/' + (path || '') + ' ' + (r.verified ? 'verified ' + r.path : 'refused ' + bad.id + ' ' + bad.detail) + ' [' + r.checks.map(c => c.id).join(' ') + ']';
 };
 for (const path of [undefined, 'deep/link', '%5Bpool%5D/', '200.html', '%5Bpool%5D/layout.js', 'main.js/x']) console.log('page ' + await page(path));
+// Whose a name under a zone is, as the extensions learn it (siteAtDomain,
+// with `example` for a zone here): the git canister says where to look,
+// and the host's certified list of its domains is what is taken.
+const named = async domain => {
+  const r = await V.siteAtDomain(domain, { zones: ['example'], icApi: api, rootKey, git, ...registry(module) });
+  const bad = r.checks.find(c => !c.ok);
+  return domain + ' ' + (r.ok ? 'is ' + r.repo + ' at ' + r.siteHost : 'none ' + bad.id + ' ' + bad.detail) + ' [' + r.checks.map(c => c.id).join(' ') + ']';
+};
+for (const domain of ['large.example', 'nobody.example', 'app.example']) console.log('name ' + await named(domain));
 EOF
   OUT=$(node "$WORK/site-host.mjs" "$ROOT" "$PORT" "$SH" "$G" "$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')" "$LARGE_TIP" "$(shasum -a 256 "$GW/index.html" | cut -d' ' -f1)" 2>&1 || true)
   expect "  ...which the verifier's core reads as a site host of this git canister, certified" "$(flat "$OUT")" "site host e2e-large $LARGE_TIP "
@@ -1207,6 +1216,10 @@ EOF
   PAGES=$(printf '%s\n' "$OUT" | grep '^page ' || true)
   expect "  ...and the 200.html by its own name" "$PAGES" '^page /200.html verified 200.html \['
   expect "  ...and an address under a file" "$(printf '%s\n' "$OUT" | grep -A3 '^page /main.js/x' || printf '%s\n' "$OUT" | tail -5)" '^page /main.js/x verified 200.html \['
+  NAMES=$(printf '%s\n' "$OUT" | grep '^name ' || true)
+  expect "  ...its domain is learned as its site's, from its certified list" "$NAMES" "^name large.example is e2e-large at $SH \\[Z1 Z2 H1 H0 H2 H3\\]"
+  expect "  ...a name no site holds is none" "$NAMES" '^name nobody.example none Z1 no site holds it'
+  expect "  ...nor is one of a site the git canister serves itself" "$NAMES" '^name app.example none Z2 e2e-app is served by the git canister itself'
   expect "  ...a script of the commit is no page" "$(flat "$OUT")" 'page /%5Bpool%5D/layout.js refused P it is \[pool\]/layout.js, which is no HTML page'
 fi
 expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'

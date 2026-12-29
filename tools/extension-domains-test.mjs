@@ -32,6 +32,10 @@ const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 const Verifier = new Function(read('../core/verifier.js') + '\nreturn Verifier;')();
 const DOMAINS = Object.entries(Verifier.DEFAULTS.domains);
 assert.ok(DOMAINS.length > 0, 'the core pins no domain');
+// The zones: every name under one is covered, and whose it is is learned.
+const ZONES = Verifier.DEFAULTS.zones;
+assert.ok(Array.isArray(ZONES) && ZONES.every(z => /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(z)), 'the core\'s zones are not DNS names');
+for (const z of ZONES) for (const y of ZONES) assert.ok(z === y || !z.endsWith('.' + y), z + ' is under the zone ' + y);
 
 for (const [d, repo] of DOMAINS) {
   assert.match(d, /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/, d + ' is not a DNS name as a gateway sends it');
@@ -88,8 +92,9 @@ for (const pkg of ['extension', 'extension-firefox']) {
       assert.ok(!upgraded(rules, url.replace('https:', 'http:'), 'main_frame'), pkg + ': ' + url + ' upgraded');
     }
     // Its subdomains: the same DNS, so whoever answers at the domain answers
-    // there, and nothing of the extension runs there.
-    for (const url of ['https://www.' + d + '/', 'https://a.b.' + d + '/x', 'http://www.' + d + '/', 'https://u@www.' + d + '/', 'https://www.' + d + '.:8443/']) {
+    // there. Unless the domain is a zone (below), nothing of the extension
+    // runs there and no page there loads.
+    if (!ZONES.includes(d)) for (const url of ['https://www.' + d + '/', 'https://a.b.' + d + '/x', 'http://www.' + d + '/', 'https://u@www.' + d + '/', 'https://www.' + d + '.:8443/']) {
       for (const type of ['main_frame', 'sub_frame']) assert.ok(blocked(rules, url, type), pkg + ': ' + url + ' (' + type + ') not blocked');
     }
     // Over http: asked for over https.
@@ -106,6 +111,27 @@ for (const pkg of ['extension', 'extension-firefox']) {
     }
   }
   console.log('PASS  ' + pkg + ': permissions, content scripts and static rules cover every pinned domain, and only those names');
+
+  // A zone: every name under it is covered as a pinned domain is, at any
+  // depth, and only those names.
+  assert.match(read('../' + pkg + '/site-hosts.js'), /Verifier\.DEFAULTS\.zones/, pkg + '/site-hosts.js does not read the core\'s zones');
+  for (const z of ZONES) {
+    assert.ok(!worker.includes(z), pkg + '/background.js names ' + z + ' itself');
+    assert.ok(manifest.host_permissions.includes('https://*.' + z + '/*'), pkg + ': no host permission for the names under ' + z);
+    for (const cs of manifest.content_scripts) assert.ok(cs.matches.includes('https://*.' + z + '/*'), pkg + ': ' + cs.js + ' does not run at the names under ' + z);
+    for (const n of ['app.' + z, 'a.b.' + z, 'x--y.' + z]) {
+      for (const url of ['https://' + n + '/', 'https://' + n + '/index.html?x=1#/r', 'https://' + n + '/deep/link']) assert.ok(!blocked(rules, url, 'main_frame'), pkg + ': ' + url + ' blocked');
+      for (const url of ['http://' + n + '/', 'http://' + n + '/x?y', 'http://u@' + n + '/']) assert.ok(upgraded(rules, url, 'main_frame'), pkg + ': ' + url + ' not upgraded');
+      for (const url of ['https://' + n + './', 'https://' + n + ':8443/', 'https://' + n + '.:8443/x', 'https://u@' + n + './', 'http://' + n + './']) assert.ok(blocked(rules, url, 'main_frame'), pkg + ': ' + url + ' not blocked');
+      for (const url of ['https://' + n + '/', 'https://' + n + '/x.html', 'https://u@' + n + '/', 'https://' + n + './', 'http://' + n + '/', 'https://' + n + ':8443/']) {
+        for (const type of ['sub_frame', 'object']) assert.ok(blocked(rules, url, type), pkg + ': ' + url + ' (' + type + ') not blocked');
+      }
+    }
+    for (const url of ['https://app.' + z + '.example/', 'https://appx' + z + '/', 'https://example.com/app.' + z + '/']) {
+      for (const type of ['main_frame', 'sub_frame', 'object']) assert.ok(!blocked(rules, url, type), pkg + ': ' + url + ' (' + type + ') blocked');
+    }
+  }
+  console.log('PASS  ' + pkg + ': permissions, content scripts and static rules cover every name under a zone, and only those names');
 }
 
 // Chrome's rules hold the page's policy: no script on any page at the
@@ -123,7 +149,15 @@ for (const pkg of ['extension', 'extension-firefox']) {
     }
     assert.ok(api.condition.initiatorDomains.includes(d), 'extension: calls from ' + d + ' to the IC\'s API are not blocked');
   }
-  console.log('PASS  extension: every page at a pinned domain gets the no-script policy and the HTML type, and its IC API calls are blocked');
+  // A name under a zone: no script until the worker pins a page it
+  // learned and checked there, whether the name is a site's or nobody's.
+  for (const z of ZONES) {
+    for (const url of ['https://app.' + z + '/', 'https://a.b.' + z + '/deep/link', 'https://u@app.' + z + '/x.html']) {
+      assert.ok(rules.some(r => policy(r) && applies(r, url, 'main_frame')), 'extension: ' + url + ' has no static policy');
+    }
+    assert.ok(api.condition.initiatorDomains.some(i => z === i || z.endsWith('.' + i)), 'extension: calls from the names under ' + z + ' to the IC\'s API are not blocked');
+  }
+  console.log('PASS  extension: every page at a pinned domain or under a zone gets the no-script policy and the HTML type, and its IC API calls are blocked');
 }
 
 // The headers that act after a page is checked: stripped from every page
@@ -143,7 +177,7 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
   // every type at each domain, from a rule that strips.
   const covered = (url, type) => rules.some(r => strips(r) && appliesAny(r, url, type));
   for (const h of [Verifier.DEFAULTS.canister, Verifier.DEFAULTS.git]) assert.ok(covered('https://' + h + '.raw.icp0.io/site/x/', 'main_frame'), 'extension: no strip on ' + h);
-  for (const d of Object.keys(Verifier.DEFAULTS.domains)) {
+  for (const d of [...Object.keys(Verifier.DEFAULTS.domains), ...ZONES.flatMap(z => ['app.' + z, 'a.b.' + z])]) {
     for (const type of TYPES) for (const url of ['https://' + d + '/', 'https://' + d + '/api/x?y', 'https://u@' + d + '/z.png']) {
       assert.ok(covered(url, type), 'extension: ' + url + ' (' + type + ') keeps its headers');
     }

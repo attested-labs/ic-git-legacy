@@ -137,10 +137,10 @@ const time = () => leaf(Uint8Array.from(uleb(BigInt(NOW) * 1_000_000n)));
 // A certificate of `entries` (the canister/<id> level's labels for HOST_B,
 // or for `cid`), signed by the subnet key under a delegation from the root
 // key for `ranges`.
-function certificate(entries, { cid = HOST_B, ranges = [[canister(0), canister(200)]], signer = SUBNET_SK } = {}) {
+function certificate(entries, { cid = HOST_B, ranges = [[canister(0), canister(200)]], signer = SUBNET_SK, at = NOW } = {}) {
   const dtree = level([['subnet', level([[SUBNET, level([['canister_ranges', leaf(enc(ranges))], ['public_key', leaf(der(SUBNET_SK))]])]])], ['time', time()]]);
   const delegation = { subnet_id: SUBNET, certificate: enc({ tree: dtree, signature: sign(dtree, ROOT_SK) }) };
-  const tree = level([['canister', level([[cid, level(entries)]])], ['time', time()]]);
+  const tree = level([['canister', level([[cid, level(entries)]])], ['time', leaf(Uint8Array.from(uleb(BigInt(at) * 1_000_000n)))]]);
   return enc({ tree, signature: sign(tree, signer), delegation });
 }
 
@@ -192,9 +192,9 @@ const B64 = b => Buffer.from(b).toString('base64');
 // what it says (repo, commit, git_canister), the status, the expression,
 // the path it is certified at, and the certificate's own options.
 function wellKnown({ info = { repo: REPO, commit: COMMIT, git_canister: GIT }, status = 200, expr = RESPONSE_ONLY, path = ['.well-known', 'ic-git-site', '<$>'],
-  certCid = HOST_B, ranges, signer, version = 2, dataFor = null, alter = r => r, streaming = false } = {}) {
-  const body = te.encode(JSON.stringify(info));
-  const headers = [['Content-Type', 'application/json'], ['Cache-Control', 'no-cache'], ['IC-CertificateExpression', expr]];
+  certCid = HOST_B, ranges, signer, version = 2, dataFor = null, alter = r => r, streaming = false, text = null, at } = {}) {
+  const body = te.encode(text === null ? JSON.stringify(info) : text);
+  const headers = [['Content-Type', text === null ? 'application/json' : 'text/plain'], ['Cache-Control', 'no-cache'], ['IC-CertificateExpression', expr]];
   const named = (/headers:\[([^\]]*)\]\}\}\}\}\)$/.exec(expr) || [, ''])[1].replace(/"/g, '').split(',').map(h => h.toLowerCase());
   const covered = headers.map(([k, v]) => [k.toLowerCase(), v]).filter(([k]) => k === 'ic-certificateexpression' || named.includes(k));
   const hash = sha256(concat(rih([...covered, [':ic-cert-status', status]]), sha256(body)));
@@ -203,10 +203,13 @@ function wellKnown({ info = { repo: REPO, commit: COMMIT, git_canister: GIT }, s
   node = level([[sha256(te.encode(expr)), node]]);
   for (const seg of [...path].reverse()) node = level([[seg, node]]);
   const witness = level([['http_expr', node]]);
-  const cert = certificate([['certified_data', leaf(dataFor || treeHash(witness))]], { cid: certCid, ranges, signer });
+  const cert = certificate([['certified_data', leaf(dataFor || treeHash(witness))]], { cid: certCid, ranges, signer, at });
   const r = alter({ status, headers: [...headers, ['IC-Certificate', 'certificate=:' + B64(cert) + ':, tree=:' + B64(enc(witness)) + ':, version=' + version + ', expr_path=:' + B64(enc(['http_expr', ...path])) + ':']], body, streaming });
   return httpResponse(r);
 }
+
+// The host's certified list of its domains, a line each.
+const domainsAnswer = (names, more = {}) => wellKnown({ text: names.map(d => d + '\n').join(''), path: ['.well-known', 'ic-domains', '<$>'], ...more });
 
 // --- git objects of the site: index.html in a tree in a commit.
 const PAGE = te.encode('<!doctype html><title>demo</title><script>window.ok = 1;</script>');
@@ -218,6 +221,20 @@ const OBJECTS = Object.fromEntries([BLOB, TREE, COMMIT_OBJ].map(o => [o.oid, o.r
 const SITE_COMMIT = COMMIT_OBJ.oid;
 const optBlob = b => Uint8Array.from([...te.encode('DIDL'), 2, ...sleb(-18), 1, ...sleb(-19), ...sleb(-5), 1, 0, ...(b ? [1, ...uleb(b.length), ...b] : [0])]);
 const optRoot = root => Uint8Array.from([...te.encode('DIDL'), 2, ...sleb(-18), 1, ...sleb(-20), 1, ...uleb(idlHash('root')), ...sleb(-15), 1, 0, 1, ...ctext(root)]);
+
+// get_domain_site's reply: record { repo : opt text; under : opt record {
+// domain : text; repo : text } }, for a domain `repo` holds (or none).
+const domainSiteReply = repo => {
+  const [hd, hr, hu] = ['domain', 'repo', 'under'].map(idlHash);
+  const inner = [[hd, sleb(-15)], [hr, sleb(-15)]].sort((a, b) => a[0] - b[0]);
+  const outer = [[hr, [0], repo ? [1, ...ctext(repo)] : [0]], [hu, [2], [0]]].sort((a, b) => a[0] - b[0]);
+  return Uint8Array.from([...te.encode('DIDL'), 4,
+    ...sleb(-18), ...sleb(-15),
+    ...sleb(-20), 2, ...inner.flatMap(([h, t]) => [...uleb(h), ...t]),
+    ...sleb(-18), 1,
+    ...sleb(-20), 2, ...outer.flatMap(([h, t]) => [...uleb(h), ...t]),
+    1, 3, ...outer.flatMap(f => f[2])]);
+};
 
 // get_site_host's reply: opt record { canister : principal; module : text;
 // sent_bytes : nat64 }, enough of SiteHost to hold the reader to its types.
@@ -251,7 +268,7 @@ const MODULE = 'ab'.repeat(32), FOREIGN = 'ee'.repeat(32), RELEASE = 'd'.repeat(
 // `entry`, `commit`: another site than the one page above. `siteHost`: what
 // the git canister's get_site_host names.
 function world({ controllers = [GIT_B], module = MODULE, answer = wellKnown(), page = PAGE, redirect = null, records = {}, hostRecord = MODULE, registry = 'up',
-  pages = {}, objects = OBJECTS, root = '', entry = PAGE, commit = SITE_COMMIT, siteHost = null } = {}) {
+  pages = {}, objects = OBJECTS, root = '', entry = PAGE, commit = SITE_COMMIT, siteHost = null, domains = domainsAnswer([]), domainSite = null } = {}) {
   const state = certificate([['controllers', leaf(enc(controllers))], ['module_hash', leaf(unhex(module))]]);
   const reply = (b, status = 200) => ({ ok: status === 200, status, redirected: false, url: '', arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) });
   const replied = arg => reply(enc({ status: 'replied', reply: { arg } }));
@@ -263,9 +280,10 @@ function world({ controllers = [GIT_B], module = MODULE, answer = wellKnown(), p
     const [, id, kind] = m;
     if (kind === 'read_state') return id === HOST ? reply(enc({ certificate: state })) : reply(new Uint8Array(0), 404);
     const { content } = dec(new Uint8Array(init.body));
-    if (id === HOST && content.method_name === 'http_request') return replied(answer);
+    if (id === HOST && content.method_name === 'http_request') return replied(td.decode(content.arg).includes('/.well-known/ic-domains') ? domains : answer);
     if (id === GIT && content.method_name === 'get_site') return replied(optRoot(root));
     if (id === GIT && content.method_name === 'get_site_host') return replied(optSiteHost(siteHost));
+    if (id === GIT && content.method_name === 'get_domain_site') { if (domainSite === 'down') throw new Error('the node is down'); return replied(domainSiteReply(domainSite)); }
     if (id === GIT && content.method_name === 'get_object') { const oid = td.decode(content.arg.subarray(8)); return replied(optBlob(objects[oid] || null)); }
     throw new Error('unexpected query ' + id + ' ' + content.method_name);
   };
@@ -576,6 +594,64 @@ const judged = async opts => (await V.checkBackends(REPO, { ...world(opts), cani
   assert.equal(old.siteHost, false);
   assert.match(failed(old), /^H0: it runs module /);
   pass('...and while the record names another module (a release under way) -- ' + failed(old));
+}
+
+// --- the domains a site host serves its site at (DEFAULTS.zones).
+{
+  const names = ['app.ic-git.com', 'demo.example'];
+  let r = await V.readSiteHost(HOST, world({ domains: domainsAnswer(names) }));
+  if (!r.siteHost || r.domains.join() !== names.join()) throw new Error('its certified domains should be read: ' + JSON.stringify(r.domains));
+  pass('a site host\'s domains are read from its certified /.well-known/ic-domains');
+  r = await V.readSiteHost(HOST, { ...world({ domains: domainsAnswer(names) }), domain: 'app.ic-git.com' });
+  if (!r.checks.some(c => c.id === 'H3' && c.ok)) throw new Error('H3 should pass for a listed domain');
+  r = await V.readSiteHost(HOST, { ...world({ domains: domainsAnswer(names) }), domain: 'other.ic-git.com' });
+  if (!r.siteHost || !r.checks.some(c => c.id === 'H3' && !c.ok && /it lists app\.ic-git\.com, demo\.example/.test(c.detail))) throw new Error('H3 should fail for a domain it does not list');
+  pass('  ...a domain it lists passes H3, one it does not fails it');
+  r = await V.readSiteHost(HOST, world());
+  if (!r.siteHost || r.domains.length) throw new Error('a host with no domains has none');
+  pass('  ...a host with none has none');
+  const lies = {
+    'a list its certificate does not cover': domainsAnswer(names, { alter: x => ({ ...x, body: te.encode('evil.ic-git.com\n') }) }),
+    'the list certified at another path': domainsAnswer(names, { path: ['.well-known', 'ic-git-site', '<$>'] }),
+    'a list certified for another canister': domainsAnswer(names, { certCid: GIT_B }),
+    'a line that is no domain': domainsAnswer(['App.ic-git.com']),
+    'a list with no final newline': wellKnown({ text: 'app.ic-git.com', path: ['.well-known', 'ic-domains', '<$>'] }),
+    'more names than a site has': domainsAnswer(Array.from({ length: 9 }, (_, i) => 'n' + i + '.ic-git.com')),
+    'a stale list': domainsAnswer(names, { at: NOW - 3_600_000 }),
+  };
+  for (const [what, domains] of Object.entries(lies)) {
+    r = await V.readSiteHost(HOST, { ...world({ domains }), domain: 'app.ic-git.com' });
+    if (!r.siteHost || r.domains.length || !r.checks.some(c => c.id === 'H3' && !c.ok)) throw new Error(what + ': should give no domains, got ' + JSON.stringify(r.domains) + ' ' + JSON.stringify(r.checks.at(-1)));
+    pass('  ...' + what + ' is no list (the host stays a site host at its own address)');
+  }
+  if (V.DEFAULTS.zones.join() !== 'ic-git.com') throw new Error('the zones are not as expected');
+
+  // siteAtDomain: the site a name under a zone is served as.
+  const D = 'app.ic-git.com';
+  const at = (over = {}) => V.siteAtDomain(over.name || D, world({ domainSite: REPO, siteHost: HOST, domains: domainsAnswer([D]), ...over }));
+  const why = r => { const c = r.checks.find(c => !c.ok); return c ? c.id + ': ' + c.detail : 'ok'; };
+  r = await at();
+  if (!r.ok || r.repo !== REPO || r.siteHost !== HOST || r.checks.map(c => c.id).join(' ') !== 'Z1 Z2 H1 H0 H2 H3') throw new Error('a listed name should be learned: ' + why(r));
+  pass('a name under a zone is the site its host certifies it for (Z1 Z2 H1 H0 H2 H3)');
+  const none = [
+    ['a name no site holds', { domainSite: null }, /^Z1: no site holds it/],
+    ['the git canister not answering', { domainSite: 'down' }, /^Z1: get_domain_site/],
+    ['a site with no host', { siteHost: null }, /^Z2: .*served by the git canister itself/],
+    ['a host that does not list the name', { domains: domainsAnswer(['other.ic-git.com']) }, /^H3: it lists other\.ic-git\.com/],
+    ['a host that lists nothing', { domains: domainsAnswer([]) }, /^H3: it lists no domain/],
+    ['a node naming another site, whose host serves ' + REPO, { domainSite: 'evil' }, /^Z2: the host named for evil serves /],
+    ['a canister that is no site host', { controllers: [GIT_B, HOST_B] }, /^H1: /],
+    ['a host running another module', { module: FOREIGN }, /^H0: /],
+    ['the zone itself', { name: 'ic-git.com' }, /^Z1: it is under no zone/],
+    ['a name under no zone', { name: 'app.example.com' }, /^Z1: it is under no zone/],
+    ['a name that only ends as the zone does', { name: 'notic-git.com' }, /^Z1: it is under no zone/],
+    ['a name that is no domain', { name: 'App.ic-git.com' }, /^Z1: it is under no zone/],
+  ];
+  for (const [what, over, re] of none) {
+    r = await at(over);
+    if (r.ok || r.repo || r.siteHost || !re.test(why(r))) throw new Error(what + ': should be no site, got ' + why(r));
+    pass('  ...' + what + ' is none -- ' + why(r).slice(0, 90));
+  }
 }
 
 console.log(`\nsite host reader: ${passed} checks passed`);

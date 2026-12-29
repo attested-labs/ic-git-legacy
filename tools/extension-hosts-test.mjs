@@ -766,5 +766,84 @@ await stepAsync('Firefox: a sandboxed page\'s calls are judged by its tab\'s pag
   assert.deepEqual(await call(-1, 'https://icp0.io/api/v2/canister/aaaaa-aa/call', ''), {});
 });
 
+await stepAsync('both: a name under a zone is the site its host certifies it for, and no site until then', async () => {
+  const ZONE = Verifier.DEFAULTS.zones[0], NAME = 'app.' + ZONE, AT = 'https://' + NAME + '/';
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const chrome = file === 'extension/background.js';
+    const { w, log } = hosted(file, ['siteOf', 'settled', 'SiteHosts', 'Verifier', ...(chrome ? ['pin', 'keyOf', 'record'] : ['held'])], 'web', false, {});
+    await w.SiteHosts.ready;
+    // Which URLs are at a name under the zone: https, the default port,
+    // never the zone itself or a name that only ends as it does.
+    assert.equal(w.SiteHosts.zoneName(AT + 'x?y'), NAME);
+    assert.equal(w.SiteHosts.zoneName('https://a.b.' + ZONE + '/'), 'a.b.' + ZONE);
+    for (const not of ['https://' + ZONE + '/', 'https://x' + ZONE + '/', 'http://' + NAME + '/', 'https://' + NAME + ':8443/', 'https://' + NAME + '.example/', 'not a url']) assert.equal(w.SiteHosts.zoneName(not), null, file + ': ' + not);
+    if (!chrome) assert.ok(w.held(AT + 'anything'), 'Firefox holds every page under a zone, learned or not');
+    assert.equal(w.siteOf(AT), null, file + ': a name not learned is a site\'s');
+
+    let answer, asked = 0;
+    w.Verifier.siteAtDomain = async () => { asked++; return answer; };
+    const yes = (repo = 'web') => ({ ok: true, unread: false, repo, siteHost: SITE_HOST, checks: [] });
+    const no = (unread, detail) => ({ ok: false, unread, repo: null, siteHost: null, checks: [{ id: 'Z1', ok: false, label: 'the git canister names the site', detail }] });
+
+    // Learned: every page there is the host's site's, by its path.
+    answer = yes();
+    await w.settled(AT + 'earn/');
+    assert.deepEqual(w.siteOf(AT + 'earn/'), { host: SITE_HOST, repo: 'web', domain: NAME, path: 'earn/', siteHost: true }, file);
+    assert.deepEqual(w.siteOf(AT), { host: SITE_HOST, repo: 'web', domain: NAME, path: '', siteHost: true }, file);
+    assert.equal(w.siteOf('https://other.' + ZONE + '/'), null, file + ': another name is the site\'s');
+    await w.settled(AT);
+    assert.equal(asked, 1, file + ': asked again within the hour\'s tenth');
+    if (chrome) {
+      // Pinned at the host's address and at the name.
+      log.length = 0;
+      await w.pin(106, SITE_HOST, 'web', P, 'earn/');
+      const added = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules')[0][1][0].addRules;
+      assert.equal(added.length, 2);
+      assert.equal(added.filter(r => applies(r, AT + 'earn/', 'main_frame')).length, 1, 'the page is pinned at the name');
+      assert.equal(added.filter(r => applies(r, AT, 'main_frame') || applies(r, 'https://other.' + ZONE + '/earn/', 'main_frame')).length, 0, 'pinned at another address');
+    }
+    // The answer names a site the known host does not serve: not taken.
+    answer = yes('other');
+    assert.equal(await w.SiteHosts.name('b.' + ZONE), null, file);
+    assert.equal(w.siteOf('https://b.' + ZONE + '/'), null, file);
+    // The git canister could not be asked: what was known stays.
+    answer = no(true, 'get_domain_site: the node is down');
+    assert.deepEqual(await w.SiteHosts.name(NAME, true), { domain: NAME, repo: 'web', id: SITE_HOST }, file);
+    // It names no site for it any more: the name is nobody's, and why is kept.
+    answer = no(false, 'no site holds it');
+    assert.equal(await w.SiteHosts.name(NAME, true), null, file);
+    assert.equal(w.siteOf(AT + 'earn/'), null, file);
+    assert.match(w.SiteHosts.whyNot(NAME), /no site holds it/, file);
+    assert.deepEqual(w.SiteHosts.names(), [], file);
+    // Asked again soon, not after ten minutes: it may be named since.
+    const before = asked;
+    await w.settled(AT);
+    assert.equal(asked, before, file + ': asked again at once');
+  }
+});
+
+await stepAsync('Chrome: a name that becomes a site\'s, or another\'s, has the pages kept for those sites forgotten and its origin cleared once', async () => {
+  const ZONE = Verifier.DEFAULTS.zones[0], NAME = 'app.' + ZONE;
+  const store = {};
+  const { w, log } = hosted('extension/background.js', ['nameAt', 'keyOf', 'SiteHosts', 'Verifier'], 'web', false, store);
+  await w.SiteHosts.ready;
+  // The site was visited at its host's own address before the name was its.
+  store.sites = { [w.keyOf(SITE_HOST, 'web')]: { host: SITE_HOST, repo: 'web', path: '', ruleId: 100, status: 'verified' }, [w.keyOf(SITE_HOST, 'web', 'earn/')]: { host: SITE_HOST, repo: 'web', path: 'earn/', ruleId: 101, status: 'verified' },
+    [w.keyOf(git, 'kept')]: { host: git, repo: 'kept', path: '', ruleId: 102, status: 'verified' } };
+  w.Verifier.siteAtDomain = async () => ({ ok: true, unread: false, repo: 'web', siteHost: SITE_HOST, checks: [] });
+  log.length = 0;
+  await w.nameAt(NAME);
+  assert.deepEqual(Object.keys(store.sites), [w.keyOf(git, 'kept')], 'the pages kept for the site stay, with no rule at the name');
+  const removed = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => a[0].removeRuleIds || []);
+  for (const id of [100, 101]) assert.ok(removed.includes(id), 'rule ' + id + ' stays');
+  assert.ok(!removed.includes(102), 'another site\'s rule went');
+  const cleared = log.filter(([p]) => p === 'api.browsingData.remove').map(([, a]) => JSON.stringify(a[0]));
+  assert.ok(cleared.some(c => c.includes('https://' + NAME)), 'the name\'s origin was not cleared: ' + cleared);
+  // Asked again with the same answer: nothing is forgotten.
+  store.sites[w.keyOf(SITE_HOST, 'web')] = { host: SITE_HOST, repo: 'web', path: '', ruleId: 100, status: 'verified' };
+  await w.nameAt(NAME, true);
+  assert.ok(store.sites[w.keyOf(SITE_HOST, 'web')], 'a name that is whose it was forgets its site\'s pages');
+});
+
 if (failed) { console.log('\n' + failed + ' failed'); process.exit(1); }
 console.log('\nall passed');

@@ -107,14 +107,25 @@ const originOf = host => 'https://' + host + '.raw.icp0.io';
 // checked: at the repo's site host, when the git canister names one and
 // it is known for that repo's (SiteHosts.resolve); else on the git
 // canister's own host.
-const DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
-const hostOfDomain = d => SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
-const domainsOf = (host, repo) => DOMAINS.filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => d.domain);
-// The pinned domain a URL is at, or undefined.
-const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS.find(d => o === 'https://' + d.domain); } catch (_) { return undefined; } };
-// Before a URL at a pinned domain is read as a site's (siteOf): which
-// host its repo has, asked if it is not known or the answer is old.
-const settled = async href => { await SiteHosts.ready; const d = domainAt(href); if (d) await resolveRepo(d.repo); };
+const PINNED_DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
+// And the names learned under a zone (Verifier.DEFAULTS.zones; site-
+// hosts.js `name`), each the site its site host certifies it for: `id` is
+// that host. Read after SiteHosts.ready.
+const DOMAINS = () => [...PINNED_DOMAINS, ...SiteHosts.names()];
+const hostOfDomain = d => d.id || SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
+const domainsOf = (host, repo) => DOMAINS().filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => d.domain);
+// The domain a URL is at, pinned or learned, or undefined.
+const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS().find(d => o === 'https://' + d.domain); } catch (_) { return undefined; } };
+// Before a URL at a domain is read as a site's (siteOf): at a name under
+// a zone, whose it is; at a pinned domain, which host its repo has. Each
+// asked if it is not known or the answer is old.
+const settled = async href => {
+  await SiteHosts.ready;
+  const z = SiteHosts.zoneName(href);
+  if (z) return nameAt(z);
+  const d = PINNED_DOMAINS.find(d => { try { return new URL(href).origin === 'https://' + d.domain; } catch (_) { return false; } });
+  if (d) await resolveRepo(d.repo);
+};
 // A domain is another site's than it was, or a site's for the first time:
 // every page kept for the sites it was and is goes, with its rules (two
 // pinned policies at one address would each refuse the other's scripts,
@@ -129,6 +140,16 @@ const forgetSites = repos => exclusive(async () => {
   }
   await save(sites);
 });
+// Learn whose a name under a zone is (again, with `force`). The first
+// time it is a site's, what its origin kept from before goes (clearOnce),
+// and its service workers.
+async function nameAt(name, force) {
+  const was = SiteHosts.named(name);
+  const now = await SiteHosts.name(name, force).catch(() => was);
+  if ((was && was.id) === (now && now.id) && (was && was.repo) === (now && now.repo)) return;
+  await forgetSites([was && was.repo, now && now.repo].filter(Boolean));
+  if (now) { await clearWorkers([name]).catch(() => {}); await clearOnce().catch(() => {}); }
+}
 // Ask which host a pinned domain's repo has (again, with `force`). When
 // the answer changes, the domain is another site's in state from then on
 // (the site on the other host), and what was kept for the repo goes.
@@ -158,7 +179,7 @@ const sandboxed = policy => policy.replace(/[\s;]*$/, '') + '; ' + SITE_SANDBOX;
 // routes on the gateway (ic-git's JSON API, whatever a repo is named).
 const API_HOSTS = '^https://([a-z0-9-]+\\.)*(icp-api\\.io|icp0\\.io|ic0\\.app)/api/v[0-9]+/(canister/|subnet/|status)';
 // Where a site's page can be: the hosts and the pinned domains.
-const SITE_DOMAINS = [...HOSTS.map(h => h + '.raw.icp0.io'), ...DOMAINS.map(d => d.domain)];
+const SITE_DOMAINS = [...HOSTS.map(h => h + '.raw.icp0.io'), ...PINNED_DOMAINS.map(d => d.domain)];
 
 const twoRpcs = {
   async request({ method, params = [] }) {
@@ -222,7 +243,7 @@ function siteOf(href) {
   if (SiteHosts.covers(href)) return SiteHosts.at(href);
   try {
     const u = new URL(href);
-    const d = DOMAINS.find(d => u.origin === 'https://' + d.domain);
+    const d = DOMAINS().find(d => u.origin === 'https://' + d.domain);
     if (d) {
       const path = SiteHosts.pagePath(u.pathname), host = hostOfDomain(d);
       return path === null ? null : { host, repo: d.repo, domain: d.domain, path, ...(isSiteHost(host) ? { siteHost: true } : {}) };
@@ -342,17 +363,19 @@ const clearedFor = new Map();
 // this one.
 async function clearOnce() {
   const { clearedDomains = [] } = await chrome.storage.local.get('clearedDomains');
-  for (const d of DOMAINS.map(d => d.domain).filter(d => !clearedDomains.includes(d))) {
+  await SiteHosts.ready;
+  for (const d of DOMAINS().map(d => d.domain).filter(d => !clearedDomains.includes(d))) {
     if (await clearOrigin('https://' + d).then(() => true, () => false)) clearedDomains.push(d);
   }
   await chrome.storage.local.set({ clearedDomains });
 }
 async function clearAll() {
-  await clearWorkers(DOMAINS.map(d => d.domain)).catch(() => {});
+  await SiteHosts.ready;
+  await clearWorkers(DOMAINS().map(d => d.domain)).catch(() => {});
   await clearOnce().catch(() => {});
   // A tab already at a pinned domain was loaded before this package ran
   // there (at install, or by a worker since removed): it loads again.
-  for (const d of DOMAINS) for (const t of await chrome.tabs.query({ url: 'https://' + d.domain + '/*' }).catch(() => [])) chrome.tabs.reload(t.id).catch(() => {});
+  for (const d of DOMAINS()) for (const t of await chrome.tabs.query({ url: 'https://' + d.domain + '/*' }).catch(() => [])) chrome.tabs.reload(t.id).catch(() => {});
 }
 chrome.runtime.onInstalled.addListener(clearAll);
 chrome.runtime.onStartup.addListener(clearAll);
@@ -522,7 +545,7 @@ const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
 // has given the tab its answer meanwhile, that answer stands.
 const ORIGINS = SITE_DOMAINS.map(d => 'https://' + d);
 // An origin of ours: a host's, a pinned domain's, or a known site host's.
-const ours = href => { try { return ORIGINS.includes(new URL(href).origin) || SiteHosts.covers(href); } catch (_) { return false; } };
+const ours = href => { try { return ORIGINS.includes(new URL(href).origin) || SiteHosts.covers(href) || Boolean(SiteHosts.named(SiteHosts.zoneName(href))); } catch (_) { return false; } };
 // The tab's "open anyway" exceptions but the one for the page at `href`:
 // its rules and its stored entries go.
 const disallow = (tabId, href) => exclusive(async () => {
@@ -583,7 +606,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     // An origin of its own: a pinned domain, or a site host (at its root
     // or any other page).
     const hostId = SiteHosts.covers(href) ? SiteHosts.idOf(href) : null;
-    const domain = hostId ? SiteHosts.domain(hostId) : at ? at.domain : DOMAINS.map(d => d.domain).find(d => { try { return new URL(href).origin === 'https://' + d; } catch (_) { return false; } });
+    const domain = hostId ? SiteHosts.domain(hostId) : at ? at.domain : DOMAINS().map(d => d.domain).find(d => { try { return new URL(href).origin === 'https://' + d; } catch (_) { return false; } });
     const again = domain && Date.now() - (clearedFor.get(tabId) || 0) < 60_000;
     const cleared = domain && !again && await clearWorkers([domain]).then(() => true, () => false);
     const site = { repo: at ? at.repo : '', status: 'failed', openAnyway: false, checks: [{ id: 'W', ok: false, label: 'the page comes from the network, not a service worker',
@@ -599,7 +622,13 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     badge(tabId, 'failed', site);
     return { status: 'failed', site: summary(site, true) };
   }
-  if (at === null) { badge(tabId, 'uncovered'); await tabRules(tabId, null, []); return { status: 'uncovered' }; }
+  if (at === null) {
+    badge(tabId, 'uncovered');
+    await tabRules(tabId, null, []);
+    // A name under a zone that is no site's: why, as it was last asked.
+    const z = SiteHosts.zoneName(href);
+    return { status: 'uncovered', ...(z && !SiteHosts.named(z) ? { site: { why: SiteHosts.whyNot(z) } } : {}) };
+  }
   const { host, repo, path } = at, key = keyOf(host, repo, path);
   // What the tab may hear of the site: at a pinned domain or a site host,
   // never "open anyway", which would run there what no record attests.
@@ -773,7 +802,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       : msg.type === 'allow' ? (own(here) ? Promise.reject(new Error('no page at an origin of its own is opened unchecked')) : allow(tabId, here.host, here.repo).then(() => ({ ok: true })))
       // "Check again", at a pinned domain: where its site is served is asked
       // again first, since that may be what changed.
-      : msg.type === 'retry' ? (here.domain ? resolveRepo(here.repo, true) : Promise.resolve()).then(() => {
+      : msg.type === 'retry' ? (!here.domain ? Promise.resolve() : SiteHosts.zoneName(where) ? nameAt(here.domain, true) : resolveRepo(here.repo, true)).then(() => {
         const now = siteOf(where) || here;
         return verifySite(now.host, now.repo, now.path).then(site => ({ status: site.status, site: summary(site, own(now)) }));
       })
@@ -821,7 +850,9 @@ chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'refresh') return;
   await SiteHosts.reread().catch(() => {});
   // Which of the pinned domains' repos have a site host: asked again.
-  for (const repo of new Set(DOMAINS.map(d => d.repo))) await resolveRepo(repo, true);
+  for (const repo of new Set(PINNED_DOMAINS.map(d => d.repo))) await resolveRepo(repo, true);
+  // And whose each learned name is.
+  for (const n of SiteHosts.names()) await nameAt(n.domain, true);
   // Each site's entrypoint. Its other pages are checked again when a tab
   // next loads one (visit), which is when it matters.
   for (const site of Object.values(await load())) if (!site.path) await verifySite(site.host, site.repo).catch(() => {});

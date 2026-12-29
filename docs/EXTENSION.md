@@ -84,10 +84,79 @@ either, so it is held to less than a page on the git canister's host:
   to another site: that takes the tab off the domain, where nothing of
   the extension runs, and the address bar shows where it went.
 
-A domain that is not pinned is not covered: nothing of the extension
-runs there. Adding one takes a package release (the manifest's host
-permission and content scripts, and the static rules below, which
-`tools/extension-domains-test.mjs` holds to the core's list).
+A domain that is neither pinned nor under a zone (below) is not covered:
+nothing of the extension runs there. Pinning one takes a package release
+(the manifest's host permission and content scripts, and the static
+rules below, which `tools/extension-domains-test.mjs` holds to the
+core's lists).
+
+### Zones: names learned from their site hosts
+
+A zone (`DEFAULTS.zones`: `ic-git.com`) is a domain every name under
+which is covered, at any depth, with no name pinned and no release for
+a new one. The zone's own name is not one of them: `ic-git.com` is
+pinned, above. Whose a name is, the extension learns
+(`Verifier.siteAtDomain`):
+
+- **Z1, Z2: where to look.** The git canister is asked which repo's
+  site holds the name (`get_domain_site`) and which site host that repo
+  has (`get_site_host`). Both are queries, a node's word, and neither
+  is taken for more than where to look. The name itself is asked
+  nothing: what answers there is whoever holds its DNS.
+- **H1, H0, H2, H3: what is taken.** The canister named is read as any
+  site host is: the git canister is its only controller, it runs the
+  recorded module, its certified `/.well-known/ic-git-site` names the
+  repo -- and its certified `/.well-known/ic-domains` lists the name
+  (H3). A list that its certificate does not cover, that is malformed,
+  or that is older than five minutes is no list.
+- **Why that list can be trusted.** A site host's list is written by
+  the git canister alone, for the names the authority took for that
+  site: each proved by the domain's DNS, and, under a domain a site
+  already holds, named only by that holder's account or an operator
+  (docs/TENANCY.md, "Whose a held domain is"). `ic-git.com` is held by
+  ic-git's own site, so no name under it is anyone's to make but
+  ic-git's, and none moves by a DNS proof: a hijacker of the zone's DNS
+  can point a name at a server of their own, which is then stopped, but
+  cannot have a site of theirs verified at any name under it.
+- **A lying node** can name no site (the name is then not covered, and
+  stopped), or a host whose certificate does not list the name (the
+  same). It cannot have a name taken for a site whose host does not
+  certify it.
+
+A learned name is then a domain of its site as a pinned one is: the
+same checked state as at the host's own address, every page by its path
+("Pages other than the entrypoint"), the checked bytes written into the
+tab (Chrome) or the response held to them (Firefox), no "open anyway",
+its headers stripped, its service workers and what its origin kept
+removed the first time it is learned.
+
+- **Until it is learned**, and at a name that is no site's, the page is
+  stopped and runs nothing: Chrome's static rules give every page under
+  a zone the no-script policy, and Firefox holds it. The stop page says
+  what the lookup found ("no site holds it", or the check that failed).
+- **How long an answer is kept.** Ten minutes for a name that is a
+  site's, then asked again behind the next visit and at each refresh;
+  thirty seconds for one that is not, so a name just given to a site is
+  found at the next reload. An answer that could not be had (the git
+  canister not reached) leaves what was known. At most 64 names are
+  kept, the oldest asked going first.
+- **When a name becomes another site's**, the pages Chrome kept for
+  either site are forgotten with their rules, and checked again at the
+  next visit.
+- **Only a site with a site host.** A site the git canister serves
+  itself certifies no list of its names that says which repo they are,
+  so a name of such a site under a zone is not learned, and is stopped.
+  A site at a name under a zone turns its site host on
+  (docs/LARGE_SITES.md).
+- **Permissions.** The packages ask for `https://*.ic-git.com/*` from
+  0.9.0. Chrome keeps an updated extension disabled until its user
+  accepts the wider permission; Firefox does not grant it at an update,
+  and says so on the badge until it is given (`checkHosts`).
+
+What the zone does not cover: a tenant's own domain elsewhere
+(`app.example.com`) is still pinned or not covered. The same reading
+would hold for it -- the certified list, the authority's rule -- but
+the packages may not reach a domain they do not name.
 
 ## Site hosts
 
@@ -765,7 +834,8 @@ given `--chrome` and `--firefox`, every case below in each browser.
   tab only, with the badge still warning.
 - Not yet checked (Chrome's first visit): a neutral "Checking" screen for
   a few seconds, then the page. Firefox simply waits.
-- A page no record covers (anything under `/site/` but an entrypoint):
+- A page no record covers (anything under `/site/` but an entrypoint;
+  a name under a zone that no site holds, with what the lookup found):
   stopped. At a pinned domain or a site host, an address the recorded
   commit holds no HTML page for is stopped as not verified, with the
   check that failed (P, D, or the fetch).
@@ -1292,12 +1362,13 @@ against v0.3.30 and the `ic-git#site-host` record of 2026-12-22: Chrome
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.
-- A tenant's own domain (docs/TENANCY.md, "Custom domains") is covered
-  once the core pins it and a package carries it; until then it loads
-  unchecked, and a hijacked one shows no badge at all. Pinning is a
-  release for every domain added: the list is the core's, as the ids
-  are, never what a canister's `/.well-known/ic-domains` says, which the
-  canister answers. The loader needs no list: it reads a site by its
+- A tenant's own domain (docs/TENANCY.md, "Custom domains") outside a
+  zone is covered once the core pins it and a package carries it; until
+  then it loads unchecked, and a hijacked one shows no badge at all.
+  Pinning is a release for every domain added. Learning it as a name
+  under a zone is learned ("Zones") needs only that the package may
+  reach it: an optional permission the user grants at the domain is the
+  design question. The loader needs no list: it reads a site by its
   repo, from the pinned host.
 - At a pinned domain, Chrome cannot cancel a redirect to another site by
   where it leads (a rule sees the request it leads to, not the redirect),
