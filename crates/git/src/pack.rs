@@ -681,6 +681,12 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         if object_type == ObjectType::Commit {
             ic_git_types::commit::parse(&content).map_err(|e| format!("commit {}: {e}", store::oid_hex(&oid)))?;
         }
+        // A tree too: one with a name twice, or out of git's order, is
+        // one file to the diff a reviewer reads and another to the site
+        // (ic_git_types::tree).
+        if object_type == ObjectType::Tree {
+            ic_git_types::tree::check(&content).map_err(|e| format!("tree {}: {e}", store::oid_hex(&oid)))?;
+        }
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
@@ -1129,6 +1135,29 @@ mod tests {
             let forged = store::put_object(ObjectType::Commit, forged.as_bytes());
             let e = prepare(&build_pack(&[(tree, ObjectType::Tree), (forged, ObjectType::Commit)])).err().unwrap_or_default();
             assert!(e.contains(&store::oid_hex(&forged)), "{e}");
+        }
+    }
+
+    /// Nor a tree with two readings (`ic_git_types::tree`): a name twice
+    /// is one file to a reader that takes the first entry (the site) and
+    /// another to one that takes the last (the diff). The pack is refused,
+    /// whether the store already holds the tree or not, and one git
+    /// writes goes through.
+    #[test]
+    fn a_pack_with_a_tree_of_two_readings_is_refused() {
+        let old = store::put_object(ObjectType::Blob, b"what the reviewers approved");
+        let new = store::put_object(ObjectType::Blob, b"what the site would serve");
+        let entry = |mode: &str, name: &str, oid: &Oid| [format!("{mode} {name}\0").as_bytes(), oid.as_slice()].concat();
+        let good = store::put_object(ObjectType::Tree, &[entry("100644", "app.js", &old), entry("100644", "index.html", &new)].concat());
+        assert!(prepare(&build_pack(&[(old, ObjectType::Blob), (new, ObjectType::Blob), (good, ObjectType::Tree)])).is_ok());
+        for (forged, why) in [
+            ([entry("100644", "index.html", &new), entry("100644", "index.html", &old)].concat(), "names 'index.html' twice"),
+            ([entry("100644", "index.html", &new), entry("100644", "app.js", &old)].concat(), "out of git's order"),
+            ([entry("040000", "docs", &good)].concat(), "which git does not write"),
+        ] {
+            let forged = store::put_object(ObjectType::Tree, &forged);
+            let e = prepare(&build_pack(&[(old, ObjectType::Blob), (new, ObjectType::Blob), (good, ObjectType::Tree), (forged, ObjectType::Tree)])).err().unwrap_or_default();
+            assert!(e.contains(&format!("tree {}", store::oid_hex(&forged))) && e.contains(why), "{e}");
         }
     }
 
