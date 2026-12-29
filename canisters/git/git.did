@@ -85,6 +85,7 @@ type PullView = record {
 type PullPage = record { pulls : vec PullView; next : opt nat64; total : nat64 };
 type ResultPull = variant { Ok : nat64; Err : text };
 type SiteConfig = record { root : text; domains : vec text };
+type DomainSite = record { repo : opt text; under : opt record { domain : text; repo : text } };
 // A site host (docs/LARGE_SITES.md, section 1): a canister of one site,
 // which this canister created and alone controls.
 type SiteHost = record {
@@ -162,7 +163,8 @@ type SetDeployConfigs = record { repo : text; seq : nat64; configs : DeployConfi
 type SetPushPolicy = record { repo : text; seq : nat64; policy : PushPolicy };
 type SetApproved = record { repo : text; seq : nat64; approved : opt vec text; retry : opt Retry };
 type SetSite = record { repo : text; root : text };
-type SetSiteDomains = record { repo : text; domains : vec text; proven : opt vec text };
+type SetSiteDomains = record { repo : text; domains : vec text; proven : opt vec text; seen : opt vec DomainSeen };
+type DomainSeen = record { domain : text; at : DomainSite };
 type CheckNewRepo = record { name : text };
 type CreateRepo = record { name : text };
 type HasCommit = record { oid : blob; repo : text };
@@ -302,4 +304,7 @@ service : (InitArg) -> {
   list_refs : (text) -> (vec record { text; text }) query;
   list_repos : () -> (vec text) query;
   get_site : (text) -> (opt SiteConfig) query;
+  // whose a domain is: the repo whose site holds it, and the nearest
+  // domain above it that a site holds (docs/TENANCY.md, "Custom domains")
+  get_domain_site : (text) -> (DomainSite) query;
 }

@@ -502,11 +502,14 @@ mod tests {
         fn set_site<'a>(&'a self, _: &'a str, _: String) -> Fut<'a, Reply<Result<(), String>>> {
             ready(Ok(Ok(())))
         }
-        fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
+        fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>, _: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
             ready(Ok(Ok(())))
         }
         fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
             ready(Ok(None))
+        }
+        fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+            ready(Ok(Default::default()))
         }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
             ready(Ok(Ok(name.to_string())))
@@ -843,11 +846,14 @@ mod tests {
             fn set_site<'a>(&'a self, _: &'a str, _: String) -> Fut<'a, Reply<Result<(), String>>> {
                 ready(Ok(Ok(())))
             }
-            fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
+            fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>, _: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
                 ready(Ok(Ok(())))
             }
             fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
                 ready(Ok(None))
+            }
+            fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+                ready(Ok(Default::default()))
             }
             fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
                 ready(Ok(Ok(name.to_string())))

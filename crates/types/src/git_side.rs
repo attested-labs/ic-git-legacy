@@ -274,7 +274,14 @@ pub trait GitSide {
     /// it from the repo that holds it if one does (from one other repo at
     /// a time), and refuses the list otherwise. It serves a request whose
     /// Host is one of them as the site.
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>>;
+    ///
+    /// `seen`: whose each name the list adds was (`domain_site`) when the
+    /// authority judged that this repo may name it. The git side refuses
+    /// the list if any is another's by the time it lands: the proofs are
+    /// looked up in between, and another call may have named it, or a
+    /// domain above it. `None` for an operator's call, which may name a
+    /// domain whoever holds it.
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>>;
 
     /// The site's domains as the git side holds them, or `None` for a repo
     /// with no site. Read-only. The authority asks before it looks up the
@@ -283,6 +290,16 @@ pub trait GitSide {
     /// canister answers it with its public `get_site` query, which every
     /// git canister has had, so the read needs no release of one.
     fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>>;
+
+    /// Whose a domain is, as the git side holds the sites' domains: the
+    /// repo that holds it, and the nearest domain above it that a site
+    /// holds. Read-only. The authority asks for each name a list adds,
+    /// before it charges or looks anything up: a held domain, and a name
+    /// under one, are not another account's to name by a DNS proof alone
+    /// (docs/TENANCY.md, "Custom domains"). The git canister answers it
+    /// with its public `get_domain_site` query; one from before 2026-12
+    /// has none, and the list is then refused.
+    fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<DomainSite>>;
 
     /// Would a repo of this name be created? Returns its label. The
     /// authority asks before it charges the creation fee.
@@ -375,6 +392,32 @@ pub struct SiteHostChange {
     /// side's word, and no credit is made by it: the authority credits
     /// what arrived, as it arrives.
     pub returned: u64,
+}
+
+/// Whose a domain is (`GitSide::domain_site`, the git canister's
+/// `get_domain_site`).
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DomainSite {
+    /// The repo whose site holds the domain, if one does.
+    pub repo: Option<String>,
+    /// The nearest domain above it that a site holds, and that site's
+    /// repo: for `app.example.com`, `example.com` if a site holds it.
+    pub under: Option<DomainUnder>,
+}
+
+/// Whose a domain was when the authority judged a list that names it
+/// (`GitSide::set_site_domains`).
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DomainSeen {
+    pub domain: String,
+    pub at: DomainSite,
+}
+
+/// A held domain above another, and the repo that holds it.
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DomainUnder {
+    pub domain: String,
+    pub repo: String,
 }
 
 /// A site host, as `GitSide::site_hosts` lists it.

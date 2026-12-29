@@ -15,7 +15,7 @@
 
 use crate::{mirror, store};
 use candid::Principal;
-use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{ready, Fut, Reply};
 use ic_git_types::wire::{pieces, Staged, MAX_CHUNK, MAX_STAGED_BYTES};
@@ -143,12 +143,16 @@ impl GitSide for Git {
         ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_config(repo, root))))
     }
 
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-        ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_domains(repo, domains, proven))))
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
+        ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_domains_as_seen(repo, domains, proven, seen))))
     }
 
     fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
         ready(Ok(crate::site::get_config(repo).map(|c| c.domains)))
+    }
+
+    fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+        ready(Ok(crate::site::domain_site(domain)))
     }
 
     /// In one canister no cycles come with the call: a host that was

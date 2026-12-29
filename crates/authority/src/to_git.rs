@@ -6,7 +6,7 @@
 //! authority calls; each is awaited and answers a `Reply` (phase 3, step
 //! 8). The mirror writes are made only by mirrors.rs, which numbers them.
 
-use ic_git_types::git_side::{Attested, DeployConfigs, GitSide, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, DeployConfigs, DomainSeen, GitSide, RecordKind, Release, Retry, Standing};
 pub use ic_git_types::git_side::{Cover, Payer};
 pub use ic_git_types::git_side::PushPolicy;
 use ic_git_types::oid::Oid;
@@ -101,8 +101,8 @@ pub async fn set_site(repo: &str, root: String) -> Reply<Result<(), String>> {
 
 /// The site's own domains, the whole list. The caller has checked the
 /// right to name them; the git side checks the names and keeps them.
-pub async fn set_site_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Reply<Result<(), String>> {
-    via!(set_site_domains(repo, domains, proven))
+pub async fn set_site_domains(repo: &str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Reply<Result<(), String>> {
+    via!(set_site_domains(repo, domains, proven, seen))
 }
 
 /// Turn the site's host on, with `cycles` for it, or off. The answer
@@ -125,6 +125,12 @@ pub async fn site_host_cycles(repos: Vec<String>) -> Reply<Vec<ic_git_types::git
 /// before a list's new names are looked up (dns_proof).
 pub async fn site_domains(repo: &str) -> Reply<Option<Vec<String>>> {
     via!(site_domains(repo))
+}
+
+/// Whose a domain is: its holder, and the nearest held domain above it.
+/// Read for each name a list adds, before anything is charged.
+pub async fn domain_site(domain: &str) -> Reply<ic_git_types::git_side::DomainSite> {
+    via!(domain_site(domain))
 }
 
 /// Would a repo of this name be created? The authority asks before it
@@ -264,12 +270,16 @@ pub(crate) mod flaky {
             self.go("set_site", move || self.real.set_site(repo, root), Some(Err("refused by the git side".into())))
         }
 
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains, proven), Some(Err("refused by the git side".into())))
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
+            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains, proven, seen), Some(Err("refused by the git side".into())))
         }
 
         fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
             self.go("site_domains", move || self.real.site_domains(repo), None)
+        }
+
+        fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+            self.go("domain_site", move || self.real.domain_site(domain), None)
         }
 
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {

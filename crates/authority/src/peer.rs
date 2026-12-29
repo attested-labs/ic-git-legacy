@@ -11,7 +11,7 @@
 use candid::Principal;
 use ic_git_common::call::Canister;
 use ic_git_common::peer::Peer;
-use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{Fut, Reply};
 use ic_git_types::wire::{self, send, Staged, Transport};
@@ -171,8 +171,8 @@ impl<T: Transport> GitSide for Git<T> {
         Box::pin(send(&self.transport, wire::SetSite { repo: repo.into(), root }))
     }
 
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-        Box::pin(send(&self.transport, wire::SetSiteDomains { repo: repo.into(), domains, proven: Some(proven) }))
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
+        Box::pin(send(&self.transport, wire::SetSiteDomains { repo: repo.into(), domains, proven: Some(proven), seen }))
     }
 
     /// With the cycles of its creation attached, when on, and what the
@@ -207,6 +207,18 @@ impl<T: Transport> GitSide for Git<T> {
             candid::decode_one::<Option<Site>>(&reply)
                 .map(|site| site.map(|s| s.domains))
                 .map_err(|e| ic_git_types::side::Failure::Lost(format!("get_site's reply undecodable: {e}")))
+        })
+    }
+
+    /// The git canister's public `get_domain_site` query, called as a
+    /// message. A git canister from before it has no such method: the call
+    /// is rejected, and the caller refuses the list.
+    fn domain_site<'a>(&'a self, domain: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
+        Box::pin(async move {
+            let arg = candid::encode_one(domain).map_err(|e| ic_git_types::side::Failure::NotDelivered(format!("get_domain_site not encodable: {e}")))?;
+            let reply = self.transport.call("get_domain_site", arg).await?;
+            candid::decode_one::<ic_git_types::git_side::DomainSite>(&reply)
+                .map_err(|e| ic_git_types::side::Failure::Lost(format!("get_domain_site's reply undecodable: {e}")))
         })
     }
 
@@ -427,7 +439,7 @@ mod tests {
             }
             m if m == wire::SetSiteDomains::METHOD => {
                 let m: wire::SetSiteDomains = dec(arg);
-                enc(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default()).await.unwrap())
+                enc(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default(), m.seen).await.unwrap())
             }
             // A public query of the git canister, not a wire message.
             "get_site" => {
@@ -599,11 +611,14 @@ mod tests {
         assert_eq!(block_on(git.set_site(name, "/www/".into())), Ok(Ok(())));
         assert_eq!(ic_git_git::site::get_config(name).map(|c| c.root), Some("www".into()));
         assert!(block_on(git.set_site("peer-none", String::new())).unwrap().is_err(), "a repo the git side does not hold");
-        assert_eq!(block_on(git.set_site_domains(name, vec!["Peer.Example".into()], vec!["peer.example".into()])), Ok(Ok(())));
+        let seen = |repo: Option<&str>| Some(vec![DomainSeen { domain: "peer.example".into(), at: ic_git_types::git_side::DomainSite { repo: repo.map(Into::into), under: None } }]);
+        let e = block_on(git.set_site_domains(name, vec!["Peer.Example".into()], vec!["peer.example".into()], seen(Some("other")))).unwrap().unwrap_err();
+        assert!(e.contains("changed hands"), "what the authority saw crosses with the list: {e}");
+        assert_eq!(block_on(git.set_site_domains(name, vec!["Peer.Example".into()], vec!["peer.example".into()], seen(None))), Ok(Ok(())));
         assert_eq!(ic_git_git::site::get_config(name).map(|c| c.domains), Some(vec!["peer.example".into()]));
         assert_eq!(ic_git_git::site::repo_for_host(Some("peer.example:443")).as_deref(), Some(name));
-        assert!(block_on(git.set_site_domains(name, vec!["x.icp0.io".into()], vec![])).unwrap().is_err(), "the git side checks the names");
-        assert_eq!(block_on(git.set_site_domains(name, vec![], vec![])), Ok(Ok(())));
+        assert!(block_on(git.set_site_domains(name, vec!["x.icp0.io".into()], vec![], None)).unwrap().is_err(), "the git side checks the names");
+        assert_eq!(block_on(git.set_site_domains(name, vec![], vec![], None)), Ok(Ok(())));
 
         let tip = push(name, b"module");
         assert_eq!(block_on(git.has_commit(name, &tip)), Ok(true));

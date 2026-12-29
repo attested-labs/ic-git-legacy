@@ -115,6 +115,19 @@ pub use ic_git_types::domains::check as check_domain;
 /// certifies nothing. Until 2026-11 the limit was checked last, after a
 /// walk of every site config for each element of a list of any length.
 pub fn set_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Result<(), String> {
+    set_domains_as_seen(repo, domains, proven, None)
+}
+
+/// `set_domains`, with whose each name the list adds was when the
+/// authority judged that this repo may name it (`GitSide::set_site_domains`,
+/// `seen`). It judged before it looked the proofs up, and this is the
+/// message that changes the domains, so it is here that what it judged
+/// must still hold: a name another call has named since, or that is now
+/// under a domain one has, is refused, the whole list with it. Without
+/// it two accounts that named one free domain at the same time would both
+/// be judged to be naming a free one, and the later would take it from
+/// the earlier.
+pub fn set_domains_as_seen(repo: &str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> Result<(), String> {
     let Some(mut cfg) = get_config(repo) else {
         return Err(if store::repo_exists(repo) {
             format!("no site configured for {repo}: set_site first")
@@ -137,31 +150,37 @@ pub fn set_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Res
         return Ok(());
     }
     let proven: Vec<String> = proven.iter().map(|d| ic_git_types::domains::normalize(d)).collect();
+    let configs = if names.is_empty() { Vec::new() } else { all_configs() };
+    if let Some(seen) = &seen {
+        for d in names.iter().filter(|d| !cfg.domains.contains(d) && proven.contains(d)) {
+            if !seen.iter().any(|s| s.domain == *d && s.at == domain_site_in(&configs, d)) {
+                return Err(format!("{d:?}, or a domain above it, changed hands while its proof was looked up: nothing was changed, try again"));
+            }
+        }
+    }
     // The site the list takes from, as it is left, and what it loses.
     let mut taken: Option<(String, SiteConfig, Vec<String>)> = None;
-    if !names.is_empty() {
-        for (holder, mut other) in all_configs() {
-            if holder == repo {
-                continue;
-            }
-            let lost: Vec<String> = names.iter().filter(|d| other.domains.contains(d)).cloned().collect();
-            let Some(first) = lost.first() else { continue };
-            if let Some(d) = lost.iter().find(|d| !proven.contains(d)) {
-                return Err(format!(
-                    "{d:?} is held by {holder}; it moves to this site with its proof, a TXT record at {} that reads {repo:?}",
-                    ic_git_types::domains::proof_name(d)
-                ));
-            }
-            if let Some((before, _, theirs)) = &taken {
-                return Err(format!(
-                    "a change of a site's domains takes them from one other site at a time: {:?} is held by {before} and {first:?} by {holder}; \
-                     take one site's in a change of its own first",
-                    theirs[0]
-                ));
-            }
-            other.domains.retain(|d| !lost.contains(d));
-            taken = Some((holder, other, lost));
+    for (holder, mut other) in configs {
+        if holder == repo {
+            continue;
         }
+        let lost: Vec<String> = names.iter().filter(|d| other.domains.contains(d)).cloned().collect();
+        let Some(first) = lost.first() else { continue };
+        if let Some(d) = lost.iter().find(|d| !proven.contains(d)) {
+            return Err(format!(
+                "{d:?} is held by {holder}; it moves to this site with its proof, a TXT record at {} that reads {repo:?}",
+                ic_git_types::domains::proof_name(d)
+            ));
+        }
+        if let Some((before, _, theirs)) = &taken {
+            return Err(format!(
+                "a change of a site's domains takes them from one other site at a time: {:?} is held by {before} and {first:?} by {holder}; \
+                 take one site's in a change of its own first",
+                theirs[0]
+            ));
+        }
+        other.domains.retain(|d| !lost.contains(d));
+        taken = Some((holder, other, lost));
     }
     if let Some(d) = names.iter().find(|d| !cfg.domains.contains(d) && !proven.contains(d)) {
         return Err(format!(
@@ -235,6 +254,39 @@ pub fn repo_for_domain(domain: &str) -> Option<String> {
         .into_iter()
         .find(|(_, c)| c.domains.iter().any(|d| d == domain))
         .map(|(repo, _)| repo)
+}
+
+/// Whose a domain is: the repo that holds it, and the nearest domain
+/// above it that a site holds, with that site's repo
+/// (`get_domain_site`). One walk of the site configs. The authority
+/// reads it before a list names the domain; a verifier reads it to find
+/// the site a name is served as, and takes that only as the site's host
+/// certifies it (docs/EXTENSION.md).
+pub fn domain_site(domain: &str) -> ic_git_types::git_side::DomainSite {
+    domain_site_in(&all_configs(), domain)
+}
+
+/// `domain_site`, among site configs already read.
+fn domain_site_in(configs: &[(String, SiteConfig)], domain: &str) -> ic_git_types::git_side::DomainSite {
+    use ic_git_types::git_side::{DomainSite, DomainUnder};
+    let domain = ic_git_types::domains::normalize(domain);
+    if domain.len() > 253 {
+        return DomainSite::default();
+    }
+    let holder = |name: &str| configs.iter().find(|(_, c)| c.domains.iter().any(|d| d == name)).map(|(repo, _)| repo.clone());
+    let mut under = None;
+    let mut rest = domain.as_str();
+    while let Some((_, above)) = rest.split_once('.') {
+        if !above.contains('.') {
+            break;
+        }
+        if let Some(repo) = holder(above) {
+            under = Some(DomainUnder { domain: above.to_string(), repo });
+            break;
+        }
+        rest = above;
+    }
+    DomainSite { repo: holder(&domain), under }
 }
 
 /// A Host header as a domain: lowercase, without a port or a trailing dot.
@@ -2317,6 +2369,32 @@ mod tests {
     /// and a list takes from one other site at a time. Until 2026-12 a
     /// move was two changes, the holder's giving the domain up and the
     /// other's naming it, and the domain was no site's between them.
+    /// `domain_site`: the holder of a name, and the nearest held domain
+    /// above it. The top label alone is never one.
+    #[test]
+    fn whose_a_domain_is() {
+        for repo in ["ds-a", "ds-b"] {
+            crate::store::create_repo(repo).unwrap();
+            set_config(repo, String::new()).unwrap();
+        }
+        set_domains("ds-a", vec!["zone.example".into()], vec!["zone.example".into()]).unwrap();
+        set_domains("ds-b", vec!["app.zone.example".into()], vec!["app.zone.example".into()]).unwrap();
+        let at = |d: &str| {
+            let s = domain_site(d);
+            (s.repo, s.under.map(|u| (u.domain, u.repo)))
+        };
+        let zone = || Some(("zone.example".to_string(), "ds-a".to_string()));
+        assert_eq!(at("zone.example"), (Some("ds-a".into()), None));
+        assert_eq!(at("ZONE.example."), (Some("ds-a".into()), None), "as a name is kept");
+        assert_eq!(at("app.zone.example"), (Some("ds-b".into()), zone()));
+        assert_eq!(at("new.zone.example"), (None, zone()));
+        assert_eq!(at("a.b.zone.example"), (None, zone()), "any depth, the nearest held");
+        assert_eq!(at("x.app.zone.example"), (None, Some(("app.zone.example".to_string(), "ds-b".to_string()))));
+        assert_eq!(at("other.example"), (None, None));
+        assert_eq!(at("example"), (None, None));
+        assert_eq!(at(&"a.".repeat(200)), (None, None));
+    }
+
     #[test]
     fn a_proven_domain_moves_in_one_change() {
         for repo in ["mv-a", "mv-b", "mv-c"] {
@@ -2364,6 +2442,36 @@ mod tests {
         let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
         assert!(set_domains("mv-c", vec![], many).unwrap_err().contains("at most"));
         assert_eq!(get_config("mv-c").unwrap().domains, ["c.example"]);
+    }
+
+    /// A list is judged by whose its names were when the authority asked
+    /// (`seen`): one that has changed hands since, or that nothing was
+    /// said of, refuses the list, proven or not.
+    #[test]
+    fn a_name_that_changed_hands_since_it_was_judged_is_refused() {
+        use ic_git_types::git_side::DomainSeen;
+        for repo in ["sn-a", "sn-b"] {
+            store::create_repo(repo).unwrap();
+            set_config(repo, String::new()).unwrap();
+        }
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        let see = |l: &[&str]| Some(l.iter().map(|d| DomainSeen { domain: d.to_string(), at: domain_site(d) }).collect::<Vec<_>>());
+        let set = |repo: &str, d: &str, seen| set_domains_as_seen(repo, names(&[d]), names(&[d]), seen);
+
+        let (free, under) = (see(&["sn.example"]), see(&["x.sn.example"]));
+        set("sn-a", "sn.example", free.clone()).unwrap();
+        for (d, seen) in [("sn.example", free), ("x.sn.example", under), ("sn.example", Some(vec![]))] {
+            let e = set("sn-b", d, seen).unwrap_err();
+            assert!(e.contains("changed hands"), "{d}: {e}");
+        }
+        assert_eq!(repo_for_domain("sn.example").as_deref(), Some("sn-a"));
+        assert!(get_config("sn-b").unwrap().domains.is_empty());
+
+        // Judged as it is now, it moves. A name kept is not judged again.
+        set("sn-b", "sn.example", see(&["sn.example"])).unwrap();
+        assert_eq!(repo_for_domain("sn.example").as_deref(), Some("sn-b"));
+        set_domains_as_seen("sn-b", names(&["sn.example", "y.sn.example"]), names(&["y.sn.example"]), see(&["y.sn.example"])).unwrap();
+        assert_eq!(get_config("sn-b").unwrap().domains, ["sn.example", "y.sn.example"]);
     }
 
     /// A name the site does not hold as its list lands is taken only with

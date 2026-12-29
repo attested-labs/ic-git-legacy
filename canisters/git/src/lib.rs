@@ -214,7 +214,7 @@ async fn set_site(m: wire::SetSite) -> Result<(), String> {
 /// decided who may.
 #[ic_cdk::update(guard = "from_authority")]
 async fn set_site_domains(m: wire::SetSiteDomains) -> Result<(), String> {
-    answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default()).await)
+    answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default(), m.seen).await)
 }
 
 /// `GitSide::set_site_host`: turn the site's host on, with the cycles
@@ -1192,6 +1192,13 @@ fn list_repos() -> Vec<String> {
 #[ic_cdk::query]
 fn get_site(repo: String) -> Option<site::SiteConfig> {
     site::get_config(&repo)
+}
+
+/// Whose a domain is: the repo whose site holds it, and the nearest held
+/// domain above it (site.rs `domain_site`).
+#[ic_cdk::query]
+fn get_domain_site(domain: String) -> ic_git_types::git_side::DomainSite {
+    site::domain_site(&domain)
 }
 
 // --- wallet standards: ICRC-10 and ICRC-21 -----------------------------------
