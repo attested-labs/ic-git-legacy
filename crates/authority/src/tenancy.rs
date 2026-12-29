@@ -2338,6 +2338,49 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
     Ok(Some(owner))
 }
 
+/// Would `charge_action` take `cycles` for `repo` now? Asked before work a
+/// charge follows only once it is done: a deploy's job, or a record's
+/// artifact, is asked of the git side and carried across (up to 32 MiB)
+/// before the action is charged, and until 2026-12 an owner with no
+/// balance had that done as often as they asked, for nothing.
+pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<(), String> {
+    let m = existing(repo)?;
+    if exempt(&m) {
+        return Ok(());
+    }
+    if m.delinquent {
+        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
+    }
+    let have = balance(&m.owner.expect("non-exempt repo has an owner"));
+    if have < cycles {
+        return Err(format!("insufficient balance for {what}: need {cycles} cycles, have {have}; nothing was asked of the git side"));
+    }
+    Ok(())
+}
+
+/// What carrying `bytes` across from the git side costs `repo`'s owner:
+/// each priced as a byte a push stores, as a push pays for the job it
+/// hands over (`Cover::charge_job`). Charged once they are here, whatever
+/// the action they were for then does, and not refunded: the work is
+/// done. An owner whose balance is short of it pays what they have, and
+/// the action is refused. Nothing for an exempt repo.
+pub fn charge_carried(repo: &str, bytes: u64, what: &str) -> Result<(), String> {
+    let m = existing(repo)?;
+    if exempt(&m) {
+        return Ok(());
+    }
+    let owner = m.owner.expect("non-exempt repo has an owner");
+    let fee = pricing().push_per_byte.saturating_mul(bytes);
+    let have = balance(&owner);
+    if have >= fee {
+        return debit(&owner, fee, what);
+    }
+    if have > 0 {
+        let _ = debit(&owner, have, what);
+    }
+    Err(format!("insufficient balance for {what}: the {bytes} bytes carried from the git side cost {fee} cycles, and the {have} the balance had were taken"))
+}
+
 /// Serve the repo's site from `root`, a directory or file of the served
 /// commit ("" = the repo's root): owner or operator. The git side keeps
 /// the config. On a governed repo it is the voters' (`PolicyChange::

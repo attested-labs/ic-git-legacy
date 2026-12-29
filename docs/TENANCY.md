@@ -136,6 +136,7 @@ margin:
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
 | gas markup | 1% (100 bps) | on what each EVM transaction's gas cost, from the gas balance rather than cycles (below); at most 100%; optional in `set_pricing`, null keeps the default |
+| job or record artifact asked for | 5K per byte carried from the git side (the push price) | each `deploy_now`, `evm_registry_publish` and `evm_registry_publish_site`, once the job or the artifact is here and before the action is charged; not refunded when the action then fails. Asked for only when the owner's balance covers the action. A push or an approval pays for its job as the push row says |
 | IC deploy | 5B | each install from the deploy queue; the queue takes 24 jobs a day for a repo from its pushes and approvals (below) |
 | git canister floor | 1T | not a charge: under it, the rent timer tops the git canister up (below); optional in `set_pricing`, null keeps the default |
 | push fees an hour | 2T | not a charge: the most push fees one owner is charged in an hour (below); at least the most one push can be charged, 1.55T at the default prices; optional in `set_pricing`, null keeps the default |
