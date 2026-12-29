@@ -6,7 +6,7 @@
 //! authority calls; each is awaited and answers a `Reply` (phase 3, step
 //! 8). The mirror writes are made only by mirrors.rs, which numbers them.
 
-use ic_git_types::git_side::{Attested, DeployConfigs, GitSide, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, DeployConfigs, DomainSeen, GitSide, RecordKind, Release, Retry, Standing};
 pub use ic_git_types::git_side::{Cover, Payer};
 pub use ic_git_types::git_side::PushPolicy;
 use ic_git_types::oid::Oid;
@@ -101,8 +101,8 @@ pub async fn set_site(repo: &str, root: String) -> Reply<Result<(), String>> {
 
 /// The site's own domains, the whole list. The caller has checked the
 /// right to name them; the git side checks the names and keeps them.
-pub async fn set_site_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Reply<Result<(), String>> {
-    via!(set_site_domains(repo, domains, proven))
+pub async fn set_site_domains(repo: &str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Reply<Result<(), String>> {
+    via!(set_site_domains(repo, domains, proven, seen))
 }
 
 /// Turn the site's host on, with `cycles` for it, or off. The answer
@@ -270,8 +270,8 @@ pub(crate) mod flaky {
             self.go("set_site", move || self.real.set_site(repo, root), Some(Err("refused by the git side".into())))
         }
 
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains, proven), Some(Err("refused by the git side".into())))
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
+            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains, proven, seen), Some(Err("refused by the git side".into())))
         }
 
         fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {

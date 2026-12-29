@@ -19,7 +19,7 @@
 //! rest are fetched by (`Staged`, `ReplyChunk`).
 
 use crate::authority_side::{Event, Published};
-use crate::git_side::{Cover, DeployConfigs, PushPolicy, RecordKind, Retry, Standing};
+use crate::git_side::{Cover, DeployConfigs, DomainSeen, PushPolicy, RecordKind, Retry, Standing};
 use crate::side::{Failure, Fut, Reply};
 use candid::CandidType;
 use serde::Deserialize;
@@ -151,8 +151,10 @@ messages! {
     /// from before it ignores it and refuses a domain another site holds,
     /// as before. One from after it reads an authority's message from
     /// before as no name proven, and refuses every name a list adds: the
-    /// authority is upgraded first.
-    SetSiteDomains = "set_site_domains" -> Result<(), String> { repo: String, domains: Vec<String>, proven: Option<Vec<String>> }
+    /// authority is upgraded first. `seen` came after it, with
+    /// `get_domain_site`: a message without it (an operator's call, or an
+    /// authority from before) is taken on its proofs alone.
+    SetSiteDomains = "set_site_domains" -> Result<(), String> { repo: String, domains: Vec<String>, proven: Option<Vec<String>>, seen: Option<Vec<DomainSeen>> }
     /// `GitSide::check_new_repo`.
     CheckNewRepo = "check_new_repo" -> Result<String, String> { name: String }
     /// `GitSide::create_repo`.
@@ -282,8 +284,8 @@ mod tests {
         }
         let old = candid::encode_one(Before { repo: "r".into(), domains: vec!["a.example".into()] }).unwrap();
         let m: SetSiteDomains = candid::decode_one(&old).unwrap();
-        assert_eq!((m.repo.as_str(), m.domains.as_slice(), m.proven), ("r", &["a.example".to_string()][..], None));
-        let new = candid::encode_one(SetSiteDomains { repo: "r".into(), domains: vec!["a.example".into()], proven: Some(vec!["a.example".into()]) }).unwrap();
+        assert_eq!((m.repo.as_str(), m.domains.as_slice(), m.proven, m.seen), ("r", &["a.example".to_string()][..], None, None));
+        let new = candid::encode_one(SetSiteDomains { repo: "r".into(), domains: vec!["a.example".into()], proven: Some(vec!["a.example".into()]), seen: Some(vec![]) }).unwrap();
         let m: Before = candid::decode_one(&new).unwrap();
         assert_eq!((m.repo.as_str(), m.domains.as_slice()), ("r", &["a.example".to_string()][..]));
     }

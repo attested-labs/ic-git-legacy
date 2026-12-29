@@ -274,7 +274,14 @@ pub trait GitSide {
     /// it from the repo that holds it if one does (from one other repo at
     /// a time), and refuses the list otherwise. It serves a request whose
     /// Host is one of them as the site.
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>>;
+    ///
+    /// `seen`: whose each name the list adds was (`domain_site`) when the
+    /// authority judged that this repo may name it. The git side refuses
+    /// the list if any is another's by the time it lands: the proofs are
+    /// looked up in between, and another call may have named it, or a
+    /// domain above it. `None` for an operator's call, which may name a
+    /// domain whoever holds it.
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>>;
 
     /// The site's domains as the git side holds them, or `None` for a repo
     /// with no site. Read-only. The authority asks before it looks up the
@@ -396,6 +403,14 @@ pub struct DomainSite {
     /// The nearest domain above it that a site holds, and that site's
     /// repo: for `app.example.com`, `example.com` if a site holds it.
     pub under: Option<DomainUnder>,
+}
+
+/// Whose a domain was when the authority judged a list that names it
+/// (`GitSide::set_site_domains`).
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DomainSeen {
+    pub domain: String,
+    pub at: DomainSite,
 }
 
 /// A held domain above another, and the repo that holds it.
