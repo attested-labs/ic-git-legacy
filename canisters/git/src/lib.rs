@@ -463,7 +463,7 @@ fn unauthorized() -> HttpResponse {
     }
 }
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn http_request(req: HttpRequest) -> HttpResponse {
     let mut res = routed(&req);
     // With the certificate the gateway verifies it by (certify.rs): by
@@ -558,7 +558,7 @@ fn upload_pack(repo: &str, body: &[u8]) -> HttpResponse {
     }
 }
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn http_request_streaming_callback(token: StreamingCallbackToken) -> StreamingCallbackHttpResponse {
     match pack::next_chunk(&token) {
         Ok(chunk) => chunk,
@@ -809,7 +809,7 @@ fn api_route(url: &str) -> HttpResponse {
 // --- candid admin API (guard = is_admin, see is_operator) --------------------
 
 /// Canonical (inflated) object bytes: "<type> <len>\0" + content.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_object(oid_hex: String) -> Option<Vec<u8>> {
     store::get_object(&store::parse_oid(&oid_hex).ok()?)
 }
@@ -947,6 +947,13 @@ fn caller() -> candid::Principal {
 /// else is a tenant.
 fn operator() -> bool {
     is_operator(&caller())
+}
+
+/// Guard: a query answered as a query alone (ic_git_common::ingress,
+/// `QUERY_ONLY`). Run as an update it is refused, from a canister too,
+/// which no ingress filter sees; an operator's is not.
+fn query_only() -> Result<(), String> {
+    ingress::query_only(operator)
 }
 
 // --- the ingress filter (ic_git_common::ingress) ------------------------------
@@ -1099,7 +1106,7 @@ fn arm_push_cert_seed_after(delay: std::time::Duration) {
 /// The live push tokens of a repo, by id, soonest to expire first. Public:
 /// an id is a prefix of the token's hash, not the token, and says nothing a
 /// holder could push with.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn list_push_tokens(repo: String) -> Vec<tokens::PushTokenInfo> {
     tokens::list(&repo)
 }
@@ -1165,7 +1172,7 @@ fn close_pull(repo: String, id: u64) -> Result<(), String> {
 /// A repo's pull requests, newest first from position `from`: the open
 /// ones, or (`open` false) the merged and closed ones it still keeps. At
 /// most `max`, and at most 50, a call.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn list_pulls(repo: String, open: bool, from: u64, max: u32) -> pulls::PullPage {
     pulls::list(&repo, open, from, max)
 }
@@ -1176,7 +1183,7 @@ fn get_pull(repo: String, id: u64) -> Option<pulls::PullView> {
     pulls::get(&repo, id)
 }
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn list_refs(repo: String) -> Vec<(String, String)> {
     store::list_refs(&repo)
         .into_iter()
@@ -1184,7 +1191,7 @@ fn list_refs(repo: String) -> Vec<(String, String)> {
         .collect()
 }
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn list_repos() -> Vec<String> {
     store::list_repos()
 }
@@ -1232,6 +1239,20 @@ mod tests {
         let did = include_str!("../git.did");
         assert_eq!(ingress::against_did(did, rule), Vec::<String>::new());
         assert_eq!(ingress::stale(did, RULES), Vec::<String>::new());
+    }
+
+    /// A query that reads more than one record has the guard that keeps
+    /// it from running as an update, and one the authority reads as a
+    /// message has none.
+    #[test]
+    fn a_query_answered_as_a_query_alone_is_guarded() {
+        assert_eq!(ingress::unguarded(include_str!("lib.rs"), rule), Vec::<String>::new());
+        for m in ["http_request", "http_request_streaming_callback", "get_object", "list_repos"] {
+            assert_eq!(rule(m), Some(ingress::QUERY_ONLY), "{m}");
+        }
+        for m in ["get_site", "get_domain_site", "get_authority", "cycle_balance"] {
+            assert_eq!(rule(m), Some(ingress::READ), "{m}");
+        }
     }
 
     /// A Host that could be a domain and that no site here holds is

@@ -676,6 +676,13 @@ expect "an account that does not cover a repo creates none" "$(ic "$V2" create_r
 expect "a query sent as an update carries a query's argument" "$(ic anonymous get_repo_info "(\"$(head -c 2000 /dev/zero | tr '\0' a)\")" --update)" 'get_repo_info: the argument is [0-9]+ bytes, and a call of it carries at most 1024'
 expect "attached cycles are no signed message's to deposit" "$(ic "$TEN" deposit)" 'deposit: a signed message carries no cycles'
 expect "a query sent as an update is taken" "$(ic anonymous get_pricing --update)" 'push_base'
+# A read of more than one record is a query and no update: run on every
+# replica, the canister would pay for it, for anyone.
+expect "a list sent as an update is refused, from anyone" "$(ic anonymous list_repos --update)" 'is not an operator'
+expect "  ...a tenant's too" "$(ic "$TEN" my_repos "(principal \"$T\")" --update)" 'is not an operator'
+expect "  ...and an HTTP request" "$(ic anonymous http_request '(record { url = "/api/repos"; method = "GET"; body = blob ""; headers = vec {} })' --update)" 'is not an operator'
+expect "  ...an operator's is taken" "$(ic "$OP" list_repos --update)" 'vec'
+expect "  ...and as a query it is anyone's" "$(ic anonymous list_repos)" 'vec'
 expect "a method the canister has not is refused" "$(cd "$WORK" && dfx canister call git no_such_call --identity "$TEN" 2>&1)" 'no such call|has no .*method'
 # A push comes through the gateway unsigned, so its token is read here:
 # without one the message is not taken, and with one a body of the

@@ -113,7 +113,7 @@ and for pages that use relative paths.
   The module takes content only from its controllers, which a certified
   `read_state` shows. With the git canister its only controller, what it
   serves is what the git canister copied there, and nothing in the init
-  arguments (which no module hash covers) decides who may write. This is
+  arguments (which no module hash covers) decides who may write. It takes a signed message from its controllers alone (its `inspect_message`): in service everything it is sent is the git canister's call or a query, and until 2026-12 a stranger's `put` of 2 MiB cost the host its ingress before the write was refused, as often as it was sent. This is
   the module's doing, so it holds only of a canister that runs it: the
   verifier checks the module before it takes the rest (below, "The
   verifier", step 2).

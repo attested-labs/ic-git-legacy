@@ -2131,7 +2131,7 @@ request. What stays the list's word is the count and who has voted.
   deposit from a ledger (64 bytes), a query sent as an update, the
   consent message. What remains is the price of a message that is
   taken, its fixed part and its bytes up to those bounds, which no
-  filter removes. The filter routes a push as `http_request_update`
+  filter removes. A query is taken as an update, for a certified answer, only when it reads one record (`get_repo_info`, `get_pricing`, `get_site`). One that reads more (a list, a history, `http_request`) is taken as an update from operators alone, and its own guard refuses it from a canister, whose call no filter sees: run as an update it runs on every replica at the canister's cost, and until 2026-12 an anonymous `http_request` of a hundred bytes, sent as an update, built a repo's whole pack each time (`QUERY_ONLY` in ic_git_common::ingress; each canister's tests hold its queries to the rule). The filter routes a push as `http_request_update`
   does, by its Host too: a push at a site's own domain, which the update
   refuses uncharged, is not taken in (until 2026-11 it was).
 - The gas float (docs/EVM_GAS.md, section 5): `get_gas_float` gives
