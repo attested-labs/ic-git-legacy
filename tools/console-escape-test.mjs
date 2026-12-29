@@ -417,6 +417,22 @@ await check('Markdown: a file written to cost time is drawn in little, or shown 
   assert.ok(!/<a [^>]*>(q|out)<\/a>/.test(links), 'a link to nowhere goes somewhere');
   assert.ok((await view('# C#\n\n# Title ##\n')).includes('<h1>C#</h1><h1>Title</h1>'));
 });
+await check('the list of repositories: a clone address is cut short, whole in what the dots and the button give, and a name is written as text', async () => {
+  const { page } = await browse('#/', [[/\/api\/repos$/, [{ name: 'r', head: 'refs/heads/main', site: true }, { name: BAD, head: BAD, site: false }]]]);
+  const main = page.el('main').innerHTML;
+  const whole = 'git clone https://' + GIT + '.raw.icp0.io/r.git';
+  assert.ok(main.includes('<code class="tok cut" data-full="' + whole + '">git clone https://34koz<button class="dots" title="show the whole address">&hellip;</button>/r.git</code><button class="small" data-copy="' + whole + '">copy</button>'), 'the address is not cut short with the whole of it kept');
+  assert.ok(!main.includes('<img') && main.includes('href="#/.about"'));
+});
+await check('the about page: drawn from the page alone, at an address no repository has', async () => {
+  const asked = [];
+  const { page, mounted } = await browse('#/.about', [[/./, (asked.push(1), { error: BAD })]]);
+  const main = page.el('main').innerHTML;
+  assert.ok(main.includes('<div class="about">') && main.includes('<svg ') && main.includes('What the extension checks'));
+  assert.deepEqual(mounted, []);
+  // Past the name, the address is a repository's view again, and fails as one that is not there does.
+  assert.ok(!(await browse('#/.about/tree/HEAD', [])).page.el('main').innerHTML.includes('class="about"'));
+});
 await check('the ref menu: HEAD is its branch where the list of repositories names one, and itself where it names none', async () => {
   const refs = [{ name: 'refs/heads/dev', oid: 'c'.repeat(40) }, { name: 'refs/heads/main', oid: 'a'.repeat(40) }, { name: 'refs/tags/v1', oid: 'a'.repeat(40) }];
   const view = repos => browse('#/r/tree/HEAD', [[/\/api\/r\/refs$/, refs], [/\/api\/r\/tree\//, { ...mdTree, entries: [] }], [/\/api\/repos$/, repos]]);

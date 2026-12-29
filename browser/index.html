@@ -104,15 +104,27 @@ button.danger:disabled { opacity:.45; cursor:not-allowed; }
   button.small:hover { border-color:var(--link); }
   .lead { margin:.4rem 0 1.4rem; }
   .lead p.pitch { font-size:1.15rem; line-height:1.45; max-width:46rem; margin:0 0 .8rem; }
-  .lead .points { display:grid; grid-template-columns:repeat(auto-fit, minmax(15rem, 1fr)); gap:.6rem; align-items:start; }
-  .lead details { border:1px solid var(--line); border-radius:8px; padding:.5rem .8rem; background:var(--code); }
-  .lead details > summary { cursor:pointer; font-weight:600; }
-  .lead details p { margin:.4rem 0 .2rem; color:var(--muted); }
-  .empty { border:1px dashed var(--line); border-radius:8px; padding:1.2rem 1rem; margin:1rem 0; text-align:center; }
-  .empty p { margin:.2rem auto; max-width:36rem; }
-  .latest { display:flex; gap:1rem; align-items:baseline; padding:.45rem .6rem; margin-bottom:.3rem; border:1px solid var(--line); border-radius:6px; background:var(--code); }
-  .latest > a { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .latest > span { white-space:nowrap; font-size:.85rem; }
+  .lead a.more { display:inline-block; border:1px solid var(--line); border-radius:6px; padding:.25rem .7rem; background:var(--code); }
+  code.cut { white-space:nowrap; }
+  button.dots { font:inherit; border:1px solid var(--line); border-radius:4px; background:var(--code); color:var(--muted); cursor:pointer; padding:0 .3rem; margin:0 .1rem; line-height:1.2; }
+  button.dots:hover { border-color:var(--link); color:var(--fg); }
+  .about { max-width:52rem; }
+  .about h2 { font-size:1.6rem; margin:.6rem 0 .3rem; }
+  .about h3 { font-size:1.15rem; margin:2rem 0 .4rem; }
+  .about p.pitch { font-size:1.15rem; line-height:1.45; margin:0 0 .6rem; }
+  .about svg { display:block; width:100%; height:auto; margin:.8rem 0; }
+  .about svg text { font:13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill:var(--fg); }
+  .about svg .box { fill:var(--code); stroke:var(--line); }
+  .about svg .ink { stroke:var(--muted); fill:none; }
+  .about svg .small { font-size:11px; fill:var(--muted); }
+  .about svg .good { stroke:var(--plus); } .about svg .bad { stroke:var(--minus); }
+  .about svg text.good { fill:var(--plus); stroke:none; } .about svg text.bad { fill:var(--minus); stroke:none; }
+  .about ol, .about ul { padding-left:1.4rem; } .about li { margin:.25rem 0; }
+  .about table td:first-child { white-space:nowrap; font-weight:600; }
+  .about .two { display:grid; grid-template-columns:repeat(auto-fit, minmax(16rem, 1fr)); gap:.8rem; }
+  .about .card { border:1px solid var(--line); border-radius:8px; padding:.6rem .9rem; background:var(--code); }
+  .about .card.pass { border-color:var(--plus); } .about .card.stop { border-color:var(--minus); }
+  .about .card p { margin:.3rem 0; }
   h2.title { font-size:1.2rem; margin:.2rem 0 .3rem; overflow-wrap:anywhere; }
   td.r { text-align:right; white-space:nowrap; }
   .commit > a.one { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -138,6 +150,7 @@ button.danger:disabled { opacity:.45; cursor:not-allowed; }
 <header>
   <h1><a href="#/">ic-git</a></h1>
   <span class="muted">a git remote on the Internet Computer</span>
+  <a href="#/.about">about</a>
   <span class="prov" id="prov"></span>
   <span id="wallet"></span>
 </header>
@@ -1069,6 +1082,9 @@ const Routes = (() => {
   const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
   // A press on a copy button puts its text on the clipboard, and says so.
   main.addEventListener('click', e => {
+    // The dots in an address cut short: the whole of it, as text.
+    const dots = e.target.closest && e.target.closest('button.dots');
+    if (dots && dots.parentNode && dots.parentNode.dataset.full) { dots.parentNode.textContent = dots.parentNode.dataset.full; return; }
     const b = e.target.closest && e.target.closest('button[data-copy]');
     if (!b) return;
     const done = () => { b.textContent = 'copied'; setTimeout(() => { b.textContent = 'copy'; }, 1500); };
@@ -1076,24 +1092,88 @@ const Routes = (() => {
     catch (_) { b.textContent = 'select the text to copy'; }
   });
 
+  // What ic-git is and what is checked, with its drawings (#/.about: a
+  // repository's name cannot start with a dot, so the address is no
+  // repository's). The page's own words and marks: nothing here is read
+  // from a canister.
+  function showAbout() {
+    const doc = (path, label) => '<a href="' + esc(H('ic-git', 'blob', 'HEAD', path)) + '">' + label + '</a>';
+    // Five steps in a row, an arrow between each pair.
+    const steps = [['git push', 'stock git, to main'], ['vote', 'K of N wallets'], ['deploy', 'the canister serves it'], ['record', 'commit + hash, on chain'], ['check', 'in your browser']];
+    const W = 150, GAP = 34, HT = 64;
+    const flow = '<svg viewBox="0 0 ' + (steps.length * W + (steps.length - 1) * GAP + 2) + ' ' + (HT + 2) + '" role="img" aria-label="From a push to a page that is checked: push, vote, deploy, record, check">' +
+      steps.map(([t, sub], i) => {
+        const x = 1 + i * (W + GAP);
+        return '<rect class="box" x="' + x + '" y="1" width="' + W + '" height="' + HT + '" rx="8"/>' +
+          '<text x="' + (x + W / 2) + '" y="28" text-anchor="middle" font-weight="600">' + (i + 1) + '. ' + t + '</text>' +
+          '<text class="small" x="' + (x + W / 2) + '" y="47" text-anchor="middle">' + sub + '</text>' +
+          (i ? '<path class="ink" d="M' + (x - GAP + 5) + ' ' + (HT / 2 + 1) + ' H' + (x - 7) + ' m-6 -5 l6 5 l-6 5"/>' : '');
+      }).join('') + '</svg>';
+    // What is served, hashed, against what is recorded: once the same, once not.
+    const pair = (y, served, cls, mark, says) =>
+      '<rect class="box" x="1" y="' + y + '" width="250" height="46" rx="8"/><text x="126" y="' + (y + 20) + '" text-anchor="middle">what the site served</text>' +
+      '<text class="small" x="126" y="' + (y + 37) + '" text-anchor="middle" font-family="ui-monospace, Menlo, monospace">sha256 ' + served + '</text>' +
+      '<text class="' + cls + '" x="290" y="' + (y + 30) + '" text-anchor="middle" font-size="22" font-weight="700">' + mark + '</text>' +
+      '<rect class="box" x="329" y="' + y + '" width="250" height="46" rx="8"/><text x="454" y="' + (y + 20) + '" text-anchor="middle">the record on chain</text>' +
+      '<text class="small" x="454" y="' + (y + 37) + '" text-anchor="middle" font-family="ui-monospace, Menlo, monospace">sha256 9f2c...41ab</text>' +
+      '<path class="ink ' + cls + '" d="M590 ' + (y + 23) + ' H625 m-6 -5 l6 5 l-6 5"/>' +
+      '<text class="' + cls + '" x="636" y="' + (y + 28) + '" font-weight="600">' + says + '</text>';
+    const match = '<svg viewBox="0 0 800 112" role="img" aria-label="The hash of what the site served against the hash recorded on chain: the same, the page runs; different, the page is stopped">' +
+      pair(1, '9f2c...41ab', 'good', '=', 'the page runs') + pair(63, '03d7...e9c0', 'bad', '&ne;', 'the page is stopped') + '</svg>';
+    render('<div class="about">' +
+      '<h2>ic-git</h2>' +
+      '<p class="pitch">Git hosting on the Internet Computer, where the site a visitor gets can be checked against the code in its repository, by the visitor, on every visit.</p>' +
+      '<p>A frontend is the part of an app that is easiest to swap: a changed DNS record, a taken-over host or a changed bundle puts another page in front of the same users, and nothing in the browser says so. ic-git records what was published where it cannot be quietly changed, and gives the browser the means to compare.</p>' +
+
+      '<h3>From a push to a page that is checked</h3>' + flow +
+      '<ol><li><b>Push.</b> Stock git, over HTTPS, to a repository here.</li>' +
+      '<li><b>Vote.</b> Where a repository asks for it, a commit deploys only once enough of its approvers, each a wallet, have approved that commit. The console shows each of them what changed, read and hashed in their own browser.</li>' +
+      '<li><b>Deploy.</b> The canister serves the site from that commit. There is no build server in between to trust.</li>' +
+      '<li><b>Record.</b> The commit and the hash of the page are written to a registry contract on Ethereum (Sepolia today), <a href="https://sepolia.etherscan.io/address/0xa1362DAda583c56a395D305a8C7A458E0B62A209" rel="noopener noreferrer">which a block explorer shows</a>.</li>' +
+      '<li><b>Check.</b> The ic-git extension reads the record and checks the page before any of its scripts run.</li></ol>' +
+
+      '<h3>What the extension checks</h3>' + match +
+      '<table><tr><th>check</th><th>what it holds</th><th>what a failure means</th></tr>' +
+      '<tr><td>The record</td><td>The site\'s record is read from the registry through two independent RPC providers, which must agree.</td><td>No record, or a provider that lies about one.</td></tr>' +
+      '<tr><td>The page</td><td>The sha256 of the page served is the hash in the record.</td><td>What is served is not what was published.</td></tr>' +
+      '<tr><td>The commit</td><td>The recorded commit is walked to the page\'s file through git objects, each hashed to its id.</td><td>The page is not that commit\'s file: the record and the repository disagree.</td></tr>' +
+      '<tr><td>What it loads</td><td>Every script and style is inline or pinned by a hash, and the browser is given a policy that admits only those.</td><td>Code the record does not cover could run.</td></tr>' +
+      '<tr><td>What it calls</td><td>Each canister the page may call is judged by the Internet Computer\'s own certified account of its code and controllers.</td><td>A backend nobody approved, or one somebody can change alone.</td></tr></table>' +
+      '<div class="two"><div class="card pass"><p><b class="plus">Verified</b></p><p>The page runs as published. The toolbar says OK, with the commit on hover: green when every backend is approved, amber when one is ungoverned.</p></div>' +
+      '<div class="card stop"><p><b class="minus">Not verified</b></p><p>The page is stopped before its scripts run. A stop page names each check that failed, the record, and what was served instead.</p></div></div>' +
+      '<p class="muted">' + doc('docs/EXTENSION.md', 'The extension, in full') + ' &middot; ' + doc('SECURITY.md', 'what is not covered') + '</p>' +
+
+      '<h3>Backends: the hash that runs, tied to code that can be read</h3>' +
+      '<p>The Internet Computer certifies the hash of the code a canister runs. A hash alone says nothing a person can read: each voter would have to rebuild the code and compare. ic-git builds off chain, reproducibly, and records the approved hash on chain beside the commit it was built from, so the hash that runs leads back to source anyone can read and rebuild.</p>' +
+      '<p class="muted">' + doc('REPRODUCIBLE_BUILD.md', 'Reproducible builds') + ' &middot; ' + doc('docs/GOVERNANCE.md', 'governance') + '</p>' +
+
+      '<h3>ic-git is built with ic-git</h3>' +
+      '<p>The <a href="' + esc(H('ic-git')) + '">ic-git repository</a> on this canister holds the canisters, the extensions and this page. This page is served from it at the commit named at the top, and is recorded and checked like any other site here. The canisters themselves change only by their approvers\' vote.</p>' +
+
+      '<h3>Using it</h3>' +
+      '<p>Clone, fetch and push with the git you have. Reading needs no account. A wallet creates repositories, mints the tokens a push carries and pays for storage in cycles; <a href="#/">the list of repositories</a> has the prices. ' + doc('README.md', 'Getting started') + '.</p>' +
+      '</div>');
+  }
+
   async function showRepos() {
     const { data } = await api('repos');
     if (!data.length) return render('<p class="muted">no repositories yet</p>');
-    const own = data.some(r => r.name === 'ic-git');
-    const doc = (path, label) => own ? ' <a href="' + esc(H('ic-git', 'blob', 'HEAD', path)) + '">' + label + '</a>' : '';
     const lead = '<div class="lead"><p class="pitch">Git hosting on the Internet Computer. A repository here can serve a site, and anyone can check that the site is the code in its repository.</p>' +
-      '<div class="points">' +
-      '<details><summary>How a site is checked</summary><p>A push to a repository\'s main branch can deploy its site. The commit that was deployed is recorded on chain. The ic-git browser extension reads that record, hashes what the site serves, and stops a page that does not match.' + doc('docs/EXTENSION.md', 'How the extension works') + '</p></details>' +
-      '<details><summary>ic-git is built with ic-git</summary><p>The ic-git repository below holds the canisters, the extensions and this page. This page is served from that repository at the commit named at the top, and it is recorded and checked like any other site here.' + (own ? ' <a href="' + esc(H('ic-git')) + '">Open the repository</a>' : '') + '</p></details>' +
-      '<details><summary>Use it with stock git</summary><p>Clone, fetch and push with the git you have. Reading needs no account. A wallet creates repositories, mints push tokens and pays for storage in cycles.' + doc('README.md', 'Getting started') + '</p></details>' +
-      '</div></div>';
+      '<a class="more" href="#/.about">How it works, and what is checked</a></div>';
+    // A clone command with its address cut short: the canister's id is
+    // long and the same in every row. The dots give the whole of it; the
+    // button copies the whole of it either way.
+    const cut = url => { const m = /^(https?:\/\/[a-z0-9]{1,8})[^/]*(\/.*)$/.exec(url); return m && m[0].length > 44 ? [m[1], m[2]] : null; };
     render(lead + '<h2>repositories</h2><table><tr><th>name</th><th>site</th><th>clone</th></tr>' +
       data.map(r => {
         const url = GIT + '/' + enc(r.name) + '.git';
         const branch = r.head.replace(/^refs\/heads\//, '');
+        const parts = cut(url);
         return '<tr><td><a href="' + esc(H(r.name)) + '">' + esc(r.name) + '</a>' + (branch === 'main' ? '' : ' <span class="muted">' + esc(branch) + '</span>') + '</td><td>' +
           (r.site ? '<a href="' + esc(GIT) + '/site/' + esc(enc(r.name)) + '/">/site/' + esc(r.name) + '/</a>' : '<span class="muted">&ndash;</span>') +
-          '</td><td><details class="clone"><summary>show the command</summary><code class="tok">git clone ' + esc(url) + '</code><button class="small" data-copy="git clone ' + esc(url) + '">copy</button></details></td></tr>';
+          '</td><td><code class="tok cut" data-full="git clone ' + esc(url) + '">git clone ' +
+          (parts ? esc(parts[0]) + '<button class="dots" title="show the whole address">&hellip;</button>' + esc(parts[1]) : esc(url)) +
+          '</code><button class="small" data-copy="git clone ' + esc(url) + '">copy</button></td></tr>';
       }).join('') + '</table>');
     Console.mount('repos');
   }
@@ -1527,6 +1607,7 @@ const Routes = (() => {
     const seg = raw ? raw.split('/').map(dec) : [];
     try {
       if (!seg.length) return await showRepos();
+      if (seg[0] === '.about' && seg.length === 1) return showAbout();
       const repo = seg[0];
       const kind = seg[1] || 'tree';
       const rev = seg[2] || 'HEAD';

@@ -138,7 +138,10 @@ commit's message after its first line; a clone command. A README is drawn
 under its folder's list and a Markdown file is drawn in its view, from the
 file's text alone: every character is escaped, a link goes to http(s) or
 to a view of the same repository, and nothing is loaded from elsewhere
-(`tools/console-escape-test.mjs`). The routes:
+(`tools/console-escape-test.mjs`). `#/.about` is the page's own account
+of what ic-git is and what is checked, with its drawings; a repository's
+name cannot start with a dot, so the address is no repository's. The
+routes:
 
 ```
 GET /api/repos                          [{name, head, site}]
