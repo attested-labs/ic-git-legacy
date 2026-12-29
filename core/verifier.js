@@ -1583,6 +1583,53 @@ function unverifiableSubresource(servedPath, body) {
     return id;
   }
 
-  return { verify, derivePolicy, pageLead, readCanisterState, readSiteHost, siteHostOf, checkBackends, DEFAULTS, VERSION };
+  // Whether `domain` is under a zone (DEFAULTS.zones): a name whose site
+  // is learned, never the zone's own name.
+  const zoneOf = (o, domain) => DOMAIN_FORM.test(domain) ? o.zones.find(z => domain.endsWith('.' + z)) || null : null;
+
+  // The site a name under a zone is served as, or why it is none: the
+  // repo, and the site host that serves it there. Three steps, the first
+  // two a node's word and the third the host's certificate, which is all
+  // that is taken:
+  //   Z1  the git canister names the repo whose site holds the name
+  //       (get_domain_site, a query);
+  //   Z2  and that repo's site host (get_site_host, a query);
+  //   H1 H0 H2 H3 (readSiteHost with the domain): that canister is a site
+  //       host, says which repo it serves, and lists the name.
+  // A node that lies at Z1 or Z2 can only name a host that then certifies
+  // the name for its own site, or none: the name is some site's by the
+  // authority's rule (a list is written to a host only for names proved
+  // by DNS, and a name under a held domain is its holder's to name:
+  // docs/TENANCY.md, "Whose a held domain is"), or it is not covered. A
+  // site the git canister serves itself, with no host, certifies no such
+  // list: its names under a zone are not learned.
+  async function siteAtDomain(domain, options) {
+    const o = { ...DEFAULTS, ...options };
+    o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
+    const checks = [];
+    const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
+    const out = { ok: false, domain, zone: zoneOf(o, domain), repo: null, siteHost: null, commit: null, checks };
+    const Z1 = 'the git canister names the site that holds ' + domain, Z2 = 'that site has a site host';
+    if (!out.zone) { check('Z1', false, Z1, 'it is under no zone this verifier learns names in'); return out; }
+    let named;
+    try {
+      const [at] = await query(o, 'get_domain_site', domain, o.git);
+      const repo = at && field(at, 'repo');
+      named = typeof repo === 'string' && repo ? repo : null;
+    } catch (e) { check('Z1', false, Z1, 'get_domain_site: ' + (e.message || e)); return out; }
+    if (!check('Z1', !!named, Z1, named || 'no site holds it')) return out;
+    let id;
+    try { id = await siteHostOf(named, o); } catch (e) { check('Z2', false, Z2, e.message || String(e)); return out; }
+    if (!check('Z2', !!id, Z2, id || named + ' is served by the git canister itself, which certifies no list of a site\'s names')) return out;
+    const host = await readSiteHost(id, { ...options, domain });
+    checks.push(...host.checks);
+    const same = host.siteHost && host.repo === named;
+    if (host.siteHost && !same) check('Z2', false, Z2, 'the host named for ' + named + ' serves ' + host.repo);
+    out.ok = same && checks.every(c => c.ok);
+    if (out.ok) Object.assign(out, { repo: host.repo, siteHost: id, commit: host.commit });
+    return out;
+  }
+
+  return { verify, derivePolicy, pageLead, readCanisterState, readSiteHost, siteHostOf, siteAtDomain, checkBackends, DEFAULTS, VERSION };
 })();
 // === end core ===
