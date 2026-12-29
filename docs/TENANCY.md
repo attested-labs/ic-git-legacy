@@ -489,7 +489,7 @@ not use:
   lock goes before any other send (docs/GOVERNOR.md).
 - **No provider can hold the transaction** (a nonce, fee or balance read
   failed, the gas balance or the float could not cover it, the signature
-  failed, or a provider refused it: nonce too low or too high,
+  failed, or a provider refused it: nonce too high,
   insufficient funds, a JSON-RPC error, a 429): the owner pays the cycles
   attached to the outcalls made (3B per RPC call, 30B for the signature),
   and gets the rest back. The worst case is 45B, under the price; a
@@ -497,7 +497,7 @@ not use:
   bring it to 51B, and one that stale holds would refuse reads up to
   seven more (21B, below), and the owner pays at most the price, ic-git
   the rest. The hold on the gas balance comes back whole.
-- **A provider may hold it** (lost consensus on the broadcast reply, a 5xx,
+- **A provider may hold it** (lost consensus on the broadcast reply, a nonce too low, which says a transaction of the address holds the nonce and does not say it is another one: every replica of the RPC canister's subnet posts the transaction, and where the first is mined before the rest arrive, the rest are told the nonce is used; a 5xx,
   providers disagreeing, the call to the RPC canister failing): the full
   charge stays, and so does the hold on the gas balance, until a receipt
   settles it or the operators release it (`gas_release_hold`) for a

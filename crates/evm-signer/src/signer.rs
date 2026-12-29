@@ -1107,8 +1107,8 @@ impl Signer {
                 // A refusal all but one provider gave is taken as the threshold
                 // read took it: it is the chain's own state (the nonce used, the
                 // balance short), which the odd provider shares, so that one
-                // timing out leaves it definite, and NonceTooLow still steps the
-                // nonce past (below).
+                // timing out leaves it definite. NonceTooLow is the one such
+                // answer that does not say the transaction is nowhere (below).
                 if let Some(status) = agreed_refusal(&results) {
                     status
                 } else {
@@ -1136,22 +1136,37 @@ impl Signer {
                 reserve();
                 Ok(outcome)
             }
+            // NonceTooLow: a transaction of this address holds this nonce, and
+            // this canister alone signs for the address, so it is one of its
+            // own. It may be an earlier one the confirmed count could not see
+            // (the store was empty or reset while it was pending). It may be
+            // this one: every replica of the RPC canister's subnet posts the
+            // transaction to each provider, and where the first of those is
+            // mined before the rest arrive, the rest are told the nonce is
+            // used, and that is the answer the replicas agree on. The answer
+            // does not tell the two apart, so the outcome is unknown: the hold
+            // stays, the hash is reported and its receipt read, and the nonce
+            // is stepped past either way, so the caller's next send does not
+            // sign over it. Until 2026-12 this was a definite refusal: a
+            // transaction that had landed gave its hold back, the float paid
+            // its gas, the deploy was logged as failed with no hash, and the
+            // retry deployed the contract a second time. A hold whose
+            // transaction never appears is released once its nonce is final
+            // with no receipt (`recheck_stale_holds`).
+            status if may_be_this_one(&status) => Err(unknown(format!(
+                "{what}: {status:?}: a transaction of {from_hex} holds nonce {nonce}, which may be this one"
+            ))),
             // Definite refusals: no provider holds the transaction, so no gas is
             // spent and only the outcalls are charged.
-            other => {
-                // NonceTooLow: a transaction already holds this nonce, which the
-                // confirmed count cannot see (the store was empty or reset while
-                // one was pending). Step past it so the caller's retry succeeds;
-                // moving up never replaces anything. Every other refusal keeps
-                // the store: dropping it would fall back to the confirmed count
-                // and sign over a pending transaction.
-                if matches!(other, SendRawTransactionStatus::NonceTooLow) {
-                    reserve();
-                }
-                Err(fail(format!("{what}: {other:?}")))
-            }
+            other => Err(fail(format!("{what}: {other:?}"))),
         }
     }
+}
+
+/// A refusal that does not say the transaction is nowhere: the nonce is
+/// used, by a transaction of this address, and this one may be it.
+fn may_be_this_one(status: &SendRawTransactionStatus) -> bool {
+    matches!(status, SendRawTransactionStatus::NonceTooLow)
 }
 
 /// The refusal at least all but one provider gave, when none took the
@@ -2304,6 +2319,18 @@ mod tests {
         assert_eq!(agreed_refusal(&two), Some(NonceTooLow), "with two providers, one");
         let two = of(vec![RpcResult::Ok(NonceTooLow), RpcResult::Ok(InsufficientFunds)]);
         assert_eq!(agreed_refusal(&two), None, "two refusals that common is neither");
+    }
+
+    /// A nonce already used is used by a transaction of this address, and
+    /// this one may be it: the send's outcome is unknown, not refused. The
+    /// other refusals say no provider holds the transaction.
+    #[test]
+    fn a_nonce_too_low_may_be_this_transaction() {
+        use SendRawTransactionStatus::{InsufficientFunds, NonceTooHigh, NonceTooLow};
+        assert!(may_be_this_one(&NonceTooLow));
+        assert!(!may_be_this_one(&NonceTooHigh));
+        assert!(!may_be_this_one(&InsufficientFunds));
+        assert!(!may_be_this_one(&SendRawTransactionStatus::Ok(None)));
     }
 
     /// The receipt polls run about 28 minutes, and a hold is stale, to be
