@@ -16,7 +16,7 @@
 //   - the response headers that act after a page is checked are stripped
 //     from every covered page, by Chrome's static rules and by Firefox's
 //     listener alike;
-//   - each worker's own siteOf, run here, takes exactly the entrypoints
+//   - each worker's own siteOf, run here, takes the entrypoints
 //     its rules pin (Chrome's entryRegex), a user name in the URL
 //     included, and Firefox holds every page at each domain.
 // The rules are read as the browsers read them: a regexFilter is matched as
@@ -178,29 +178,39 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
     // host here.
     return new Function('Verifier', 'chrome', 'browser', read('../extension/site-hosts.js') + '\n' + src.slice(a, b) + '\nreturn { ' + names.join(', ') + ' };')(Verifier, {}, { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} }, storage: { local: { get: async () => ({}), set: async () => {} } } });
   };
-  const chrome = run('../extension/background.js', '// Session rule ids: one per site', ['siteOf', 'entryRegex']);
+  const chrome = run('../extension/background.js', '// Session rule ids: one per page', ['siteOf', 'entryRegex']);
   const firefox = run('../extension-firefox/background.js', '// --- state', ['siteOf', 'FILTER']);
   const git = Verifier.DEFAULTS.git;
   for (const [d, repo] of DOMAINS) {
     const pin = new RegExp(chrome.entryRegex(git, repo));
     const entry = ['https://' + d + '/', 'https://' + d + '/index.html', 'https://' + d + '/?x=1#/r', 'https://u@' + d + '/', 'https://u:p@' + d + '/index.html#x', 'https://' + d.toUpperCase() + '/'];
-    const other = ['https://' + d + '/x.html', 'https://' + d + '//', 'https://' + d + '/index.htm', 'https://' + d + '/site/' + repo + '/', 'https://www.' + d + '/', 'https://' + d + ':8443/'];
-    for (const url of [...entry, ...other]) {
-      const u = canon(url), isEntry = entry.includes(url);
+    // Every other address at the domain is a page of the site by its
+    // path, which the core then looks for in the recorded commit; each is
+    // pinned by a rule of its own, at the domain alone.
+    const pages = [['https://' + d + '/x.html', 'x.html'], ['https://' + d + '//', '/'], ['https://' + d + '/index.htm', 'index.htm'], ['https://' + d + '/site/' + repo + '/', 'site/' + repo + '/'],
+      ['https://u@' + d + '/earn/%5Bpool%5D/?a=1#b', 'earn/%5Bpool%5D/'], ['https://' + d + '/Earn', 'Earn']];
+    const other = ['https://www.' + d + '/', 'https://' + d + ':8443/', 'https://' + d + '/' + 'a'.repeat(201)];
+    for (const url of [...entry, ...pages.map(p => p[0]), ...other]) {
+      const u = canon(url), isEntry = entry.includes(url), page = pages.find(p => p[0] === url);
       for (const [name, w] of [['extension', chrome], ['extension-firefox', firefox]]) {
         const at = w.siteOf(u);
-        assert.equal(Boolean(at), isEntry, name + ' siteOf(' + u + ')');
-        if (at) assert.deepEqual([at.host, at.repo, at.domain], [git, repo, d], name + ' siteOf(' + u + ')');
+        assert.equal(Boolean(at), isEntry || Boolean(page), name + ' siteOf(' + u + ')');
+        if (at) assert.deepEqual([at.host, at.repo, at.domain, at.path], [git, repo, d, page ? page[1] : ''], name + ' siteOf(' + u + ')');
       }
       assert.equal(pin.test(u), isEntry, 'extension entryRegex on ' + u);
+      // A page's own rule takes its address and no other page's.
+      for (const [other, path] of pages) assert.equal(new RegExp(chrome.entryRegex(git, repo, true, path)).test(u), other === url, 'the rule for ' + path + ' on ' + u);
     }
+    // On the git canister's host a site has one page: a path there is none.
+    assert.equal(chrome.siteOf('https://' + git + '.raw.icp0.io/site/' + repo + '/x.html'), null);
+    assert.equal(firefox.siteOf('https://' + git + '.raw.icp0.io/site/' + repo + '/x.html'), null);
     assert.ok(firefox.FILTER.urls.includes('https://' + d + '/*'), 'extension-firefox holds no page at ' + d);
     // The canister host's entrypoint, with a user name too.
     for (const url of ['https://' + git + '.raw.icp0.io/site/' + repo + '/', 'https://u@' + git + '.raw.icp0.io/site/' + repo + '/index.html?q#f']) {
       assert.ok(pin.test(canon(url)) && chrome.siteOf(canon(url)) && !chrome.siteOf(canon(url)).domain, 'extension on ' + url);
     }
   }
-  console.log('PASS  each worker\'s siteOf takes exactly the entrypoints Chrome pins, a user name included; Firefox holds every page at each domain');
+  console.log('PASS  each worker\'s siteOf takes the entrypoints Chrome pins, a user name included, and every other address at a domain as a page by its path, each with a rule of its own; Firefox holds every page at each domain');
 }
 
 console.log('\nall passed');

@@ -98,7 +98,7 @@
     const why = status === 'unpinnable'
       ? 'It matches its record, but its scripts cannot be pinned (' + (site.policyError || 'unknown reason') + '), so they have been blocked.'
       : status === 'uncovered'
-        ? 'Records cover a site\'s entry page only. This page\'s scripts have been blocked.'
+        ? 'This address is not a page of a recorded site. Its scripts have been blocked.'
         : 'What was served does not match what the record attests, so its scripts have been blocked. Nothing on this page can act for you, including through your wallet.';
     const rows = (site.checks || []).map(c => el('li', {},
       el('span', { className: c.ok ? 'pass' : 'fail', textContent: c.ok ? 'PASS' : 'FAIL' }),

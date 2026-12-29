@@ -39,12 +39,17 @@ with the repo whose site it serves (`DEFAULTS.domains`: `ic-git.com` is
 `ic-git`'s). A pinned domain's root (`/` or `/index.html`) is that site's
 entrypoint: the same site, with the same checked state, as at
 `/site/<repo>/` on the git canister's host, and checked there, where no
-DNS can point elsewhere. Chrome writes into the tab the bytes it checked
+DNS can point elsewhere. When the site has a site host, the domain is
+served by that host (docs/TENANCY.md, "A domain at a site host"), and
+its page is checked there, at the host's own origin ("A pinned domain
+at a site host", below). Chrome writes into the tab the bytes it checked
 there, never the body the domain delivered; Firefox holds that body and
 releases it only if it is those bytes. A hijacked domain's page is not
 shown or run: Chrome shows the recorded page in its place, at the
-domain, and Firefox stops it. Every other page at the domain is covered by
-no record, and stopped. What else the domain sends is not the record's
+domain, and Firefox stops it. Every other address at the domain is a
+page of the site only if the recorded commit holds an HTML page for it
+("Pages other than the entrypoint", below), and is stopped otherwise.
+What else the domain sends is not the record's
 either, so it is held to less than a page on the git canister's host:
 
 - The response's headers are the domain's. Those that act after the
@@ -125,7 +130,9 @@ site hosts are not pinned: each extension learns them, from 0.5.0
 - **Covered.** A site host found so is known from then on, across
   restarts (`storage.local`), and covered as a pinned domain is:
   - its root (`/` or `/index.html`) is its repo's entrypoint, and every
-    other page there runs no script;
+    other address there is a page of the site only if the recorded
+    commit holds an HTML page for it ("Pages other than the entrypoint");
+    anything else runs no script;
   - it gets the same stripped headers;
   - there is no "open anyway".
 
@@ -194,6 +201,105 @@ warning, as a release under way; that let a foreign canister handed to
 the git canister through. The module hashes come from records, so
 a site host release needs no extension release.
 
+### Pages other than the entrypoint
+
+A record names a commit and the hash of one file, the entrypoint. Until
+0.9.0 (core 1.6.0) that one page was all an extension took for a site's:
+a deep link into an app was stopped, a reload anywhere but the root was
+stopped, and a page that moved its own address lost its badge. But the
+commit attests every file in it, so at an origin of a site's own (a
+site host, a pinned domain) every address is now checked as the page it
+is:
+
+- **Which file.** The core finds the file the serving answers the
+  address with, in the recorded commit (`verify` with `path`; `pageAt`
+  follows `site.rs` `resolve_blob` and the site host's lookup): the
+  file at that path, percent-decoded; for a directory, with or without
+  its slash, its `index.html`; and for an address with no file, the
+  bundle's `200.html`, which the serving answers every miss with
+  (docs/LARGE_SITES.md, section 4). With no `200.html`, an address with
+  no file is no page. A file is read only once it is known to be the
+  page: one on the way to an address, or one that is no HTML page, is
+  told from a directory by its tree's mode and not fetched (it may be
+  larger than a query answers). `tools/e2e-local.sh` holds this to what
+  a real site host serves.
+- **Checked as the entrypoint is.** The file is read from the git
+  canister's objects, each checked against its SHA-1 on the way from
+  the recorded commit, and compared with what was served (check D);
+  check E and the pinned policy are of that page. Two checks stand
+  where B stood, which is of the entrypoint alone:
+  - **P**, the address is an HTML page of the site: the file is named
+    `.html` or `.htm`, in any case, the names the serving types as HTML. A script or
+    a data file of the commit is no page. Opened as one, markup inside
+    it would run as the site's own, at the site's origin.
+  - **B**, the site root holds the recorded entrypoint: the root the
+    canister names (`get_site`, a query, so a node's word) is the
+    directory whose `index.html` hashes to the record's `bundleHash`.
+    Without it a node could name another directory of the commit (test
+    fixtures, say) and have its pages taken for the site's.
+- **A policy of its own.** Each page is pinned under the policy the core
+  derives for it, by a rule for its address alone (Chrome: one session
+  rule a page, a pinned domain's beside the host's; Firefox: the policy
+  set on that response). A framework that inlines a different script in
+  every page (Next.js does) is pinned page by page.
+- **When.** The first time a tab loads the address: Chrome shows
+  "Checking" for a few seconds, then loads it again under its policy;
+  Firefox holds it. After that the page is kept as the entrypoint is,
+  shown at once and checked again behind (Chrome), up to sixteen pages
+  a site, the one checked longest ago going first. The ten-minute
+  refresh reads only entrypoints again; a kept page is checked again
+  when a tab next loads it.
+- **A page that moves its own address** (`history.pushState`, as an
+  app's router does on every link) loads nothing: the page running is
+  still the checked one, and at an origin of the site's own every
+  address is the site's. Its OK stays. Before, any such move took the
+  badge to "!".
+- **Not on the two shared hosts.** Under `/site/<repo>/` a site still
+  has one page, its entrypoint: every page there is sandboxed, an
+  origin of its own with no storage, which no app can run as. A page
+  that moves its address there keeps OK only at its entrypoint, as
+  before.
+- **The paths an address may have.** At most 200 characters, as the URL
+  spells them: a session rule's expression is held to a size. A longer
+  one is no page. A site host's own two answers under `/.well-known/`
+  are never a site's page.
+
+What a lying node can still do: answer an address with a page of the
+same commit other than the one the serving would give it. Check D
+compares what was served with the one file the address resolves to, so
+that is refused; the 200.html is taken only for an address the commit
+has no file at.
+
+### A pinned domain at a site host
+
+A pinned domain names a repo, not a canister. When the repo's site has a
+site host, the host serves the domain, and the git canister serves
+nothing there. So the page at the domain is checked where it is served:
+
+- The extension asks the git canister which site host the repo has
+  (`Verifier.siteHostOf`, the query `get_site_host`). That is a node's
+  word, so the canister it names is then learned as any site host is
+  (H1, H0 and H2, above), and counts only if its certified answer names
+  the same repo. A node that names no host, or another site's, sends
+  the check to the git canister's own serving of the site, which is
+  checked as ever.
+- The answer is kept across restarts and asked again every ten minutes,
+  at "Check again", and whenever it is older than that at a visit. When
+  it changes, Chrome forgets every page kept for the repo, and its
+  rules: one left at the domain by the host it was at before, and a
+  page checked at the site host's own address before the domain was its,
+  which has no rule at the domain. Each is checked again at its next
+  visit.
+- The domain's pages are then the site host's site: the same checked
+  state at `https://<id>.icp0.io` and at the domain, a rule at each.
+  What the tab shows at the domain is the bytes checked at the host's
+  own origin, never the domain's (Chrome), or the domain's only if they
+  are those bytes (Firefox).
+
+Before 0.9.0 a pinned domain was always checked at `/site/<repo>/` on
+the git canister, so a domain of a site too large for it could not be
+verified.
+
 ### What an origin kept from before
 
 A page that ran at an origin before the extension covered it could have
@@ -243,6 +349,9 @@ canister's `get_object` query, every object checked against its own
 SHA-1; and check E, that everything the page loads is inline or
 SRI-pinned. The record attests one file, the entrypoint, and SRI covers
 what it loads, so a page needs exactly one response checked: its own.
+A page other than the entrypoint, at an origin of the site's own, is
+checked against the recorded commit in the same way, with checks P and
+B in place of the hash ("Pages other than the entrypoint").
 
 From the verified page, `derivePolicy` builds the Content-Security-Policy
 that admits only that page's scripts and styles: inline ones by the
@@ -656,8 +765,12 @@ given `--chrome` and `--firefox`, every case below in each browser.
   tab only, with the badge still warning.
 - Not yet checked (Chrome's first visit): a neutral "Checking" screen for
   a few seconds, then the page. Firefox simply waits.
-- A page no record covers (anything under `/site/` but an entrypoint,
-  anything at a pinned domain but its root): stopped.
+- A page no record covers (anything under `/site/` but an entrypoint):
+  stopped. At a pinned domain or a site host, an address the recorded
+  commit holds no HTML page for is stopped as not verified, with the
+  check that failed (P, D, or the fetch).
+- A deep link into an app at its own origin: "Checking" once (Chrome),
+  then the page, with OK. Moving about inside the app keeps OK.
 
 ## Testing
 
@@ -770,7 +883,19 @@ given `--chrome` and `--firefox`, every case below in each browser.
   gone, what is kept after stays, across a restart too. Firefox, whose
   background a test cannot reach: the pinned domain's storage removed at
   install, and the no-script policy beside the domain's own on a page
-  that does not verify. 18 cases in Chrome and 5 in Firefox.
+  that does not verify. And, in Chrome, with the core's `verify` stood
+  in for (no record can be read with no network), the worker's own
+  handling of a page other than the root: at a site host, a deep link
+  checked by its path, written and run under its own policy at its own
+  address, OK on the badge, OK kept while the page moves its own address
+  three times, another page loaded there checked as itself, the first
+  shown again from what was kept, one session rule a page, and an
+  address that is no HTML page of the site stopped; and at the pinned
+  domain with its repo at a site host, the page checked at the host and
+  written at the domain, OK kept over a move, and its root. 30 cases in
+  Chrome and 5 in Firefox. Firefox's handling of a page by its path is
+  held offline (`tools/extension-hosts-test.mjs`) and by the live suite
+  once a site with more than one page has a site host on mainnet.
 - `node tools/extension-hosts-test.mjs` holds both packages to the two
   hosts, offline: the no-script policy on every page and frame of each,
   at every path, with or without a user name in the URL, and HTML typing

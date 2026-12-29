@@ -99,3 +99,25 @@
   policy there, and no longer after a comment the parser had already
   ended (audit 2026-12-21, medium; loader/index.html outside the core
   also checks the parsed result).
+
+1.6.0 c793709509a898f7570c7e89cd02ab8c2709a1fcb27890bcc67d5c207ed919be 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  verify({ path }) checks a page of a site other than its root, at the
+  site's host or its site host: `path` is the address under the root as
+  a URL spells it. The page is the file the serving answers that
+  address with at the recorded commit -- the file at the path, a
+  directory's index.html, or the bundle's 200.html for an address with
+  no file -- read from the objects and compared with what was served
+  (D). Two checks stand in for the root's B: P, the file is named
+  .html or .htm in any case (any other file of the commit is no page),
+  and B, the root the canister names holds the recorded entrypoint. A
+  site host's own answers under /.well-known are no page. With no path, or
+  index.html, verify is as in 1.5.0, and its result also carries
+  `hash`, the sha256 of the served page.
+  siteHostOf(repo, options) is new: the site host the git canister
+  names for a repo (get_site_host, a query), or null. The caller takes
+  the id only as readSiteHost or verify({ siteHost, repo }) confirms
+  it. The Candid reader takes nat64 and principal.
+  Check E accepts and refuses the same pages as 1.5.0.
+  A file is read only once it is known to be the page: a file on the
+  way to an address, or one that is no HTML page, is told from a
+  directory by its tree's mode and never fetched.
