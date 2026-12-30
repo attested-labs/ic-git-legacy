@@ -16,8 +16,14 @@ use ic_http_certification::{
 /// client reads. The body and the status are always covered.
 /// `Content-Range` places a chunk's bytes in the whole (`crate::CHUNK`):
 /// a gateway that reads it uncertified could be made to put a chunk where
-/// another belongs.
-pub const CERTIFIED_HEADERS: [&str; 8] = [
+/// another belongs. `X-Content-Type-Options` is the `nosniff` every one
+/// of its answers carries since 2026-12 (`crate::headers::DEFAULTS`):
+/// certified, so that a replica cannot leave it off and have a browser
+/// take a file for a type its content type does not say. A reader of a
+/// certificate takes the list from the expression each answer carries
+/// (core/verifier.js `certifiedGet`, the gateways), so a header added
+/// here needs nothing of them.
+pub const CERTIFIED_HEADERS: [&str; 9] = [
     "Content-Type",
     "Cache-Control",
     "Location",
@@ -26,6 +32,7 @@ pub const CERTIFIED_HEADERS: [&str; 8] = [
     "X-Ic-Git-Path",
     "Content-Security-Policy",
     "Content-Range",
+    "X-Content-Type-Options",
 ];
 
 /// The methods an entry with the request in its hash is made for.

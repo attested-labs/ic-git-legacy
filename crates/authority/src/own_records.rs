@@ -16,6 +16,10 @@
 //!   transaction (an outcall, the signature, a refusal of the float) is
 //!   tried again after `RETRY_BASE_SECS`, doubling up to `RETRY_MAX_SECS`,
 //!   until `MAX_TRIES` have failed: about a day.
+//! - A try cut short by a trap in a callback after one of its waits
+//!   (`Trying`) is a try that failed, tried again as one is, when it had
+//!   not reached its send; cut short in its send, it is a record whose
+//!   outcome is unknown.
 //! - Nothing is kept that no try would change: no chain config or
 //!   registry, or a git canister that no longer runs the stated module,
 //!   which every try of its record checks first (`provenance::running`),
@@ -46,7 +50,8 @@
 //! already runs asks; the registry names it once that transaction's
 //! receipt says it succeeded, read at most once an hour
 //! (`RECEIPT_READ_SECS`). Until then the record is kept and tried, and
-//! nothing is sent: a reverted transaction lets it go out again, and so
+//! nothing is sent, a receipt whose status is neither success nor a revert
+//! being read as none yet: a reverted transaction lets it go out again, and so
 //! does the operators' `evm_reset_nonce`, the recovery for one dropped
 //! from every mempool. Every try is held to it, a waiting one when its
 //! turn comes, and one held back is not kept.
@@ -170,8 +175,9 @@ enum Bound {
     /// This transaction sent it, and its receipt is to be read before it is
     /// taken for the record.
     Unread(TxOutcome),
-    /// This transaction sent it, and its receipt was not found when last
-    /// read, less than `RECEIPT_READ_SECS` ago.
+    /// This transaction sent it, and its receipt was not found, or did not
+    /// say whether it succeeded, when last read, less than
+    /// `RECEIPT_READ_SECS` ago.
     Unseen(String),
     Spent(String),
 }
@@ -190,7 +196,7 @@ fn git_bound(c: &Counted) -> Bound {
             return Bound::Unread(l.out.clone());
         }
         return Bound::Unseen(format!(
-            "{name} went out in transaction {}, whose receipt was not found {since} s ago: it may still \
+            "{name} went out in transaction {}, whose receipt was not found, or did not say whether it succeeded, {since} s ago: it may still \
              be pending, and nothing is sent again until it is known not to land. Its receipt is read at most once an hour; \
              if the transaction was dropped, the operators' evm_reset_nonce lets the record go out again",
             l.out.tx_hash
@@ -362,6 +368,7 @@ async fn attempt(
     let Some(record) = start(key, ask) else {
         return Tried::Dropped("replaced, landed, or being tried".into());
     };
+    let mut trying = Trying { key, ask, sending: None };
     // The git canister's records are counted: its own, checked against the
     // module it runs, and the site host module's, counted for that module.
     let mut counted = None;
@@ -444,12 +451,19 @@ async fn attempt(
                     }
                     match read {
                         Ok(Some(status)) if status == crate::evm::RECEIPT_REVERTED => with_landed(&out.tx_hash, |l| *l = None),
-                        Ok(Some(_)) => with_landed(&out.tx_hash, |l| {
+                        Ok(Some(status)) if status == crate::evm::RECEIPT_SUCCESS => with_landed(&out.tx_hash, |l| {
                             if let Some(l) = l {
                                 l.mined = true;
                             }
                         }),
-                        Ok(None) => {}
+                        // No receipt yet, or one that does not say whether
+                        // the transaction succeeded (`RECEIPT_UNKNOWN`, or
+                        // any status this code does not know): neither the
+                        // record nor a revert. It is kept, nothing is sent,
+                        // and its receipt is read again in an hour. Until
+                        // 2026-12 every status but "reverted" was taken for
+                        // success (audit 2026-12-21, a low).
+                        Ok(Some(_)) | Ok(None) => {}
                         Err(e) => return failed(key, ask, format!("the receipt of transaction {} could not be read: {e}", out.tx_hash)),
                     }
                 }
@@ -484,7 +498,11 @@ async fn attempt(
     // Where the send goes, as it starts: the git canister's record is
     // counted for that registry.
     let git = counted.and_then(|c| Some((c, destination()?)));
-    match publish(record.clone()).await {
+    // Set before the wait, so a try cut short during it knows it by this.
+    trying.sending = Some(git);
+    let sent = publish(record.clone()).await;
+    let git = trying.sending.take().flatten();
+    match sent {
         Ok(out) => {
             if let Some((c, to)) = git {
                 note_git_send(&c, to, Some(&out));
@@ -502,6 +520,49 @@ async fn attempt(
             dropped(key, ask, e.message)
         }
         Err(e) => failed(key, ask, e.message),
+    }
+}
+
+/// A try under way, from `start` to its end: what ends a try that is
+/// cut short. Every way out of `attempt` leaves the record not being
+/// tried, or not kept. But a trap in a callback after one of its waits
+/// rolls back that callback alone, and `trying`, set before the wait,
+/// stayed set: no timer started another try, and the record was kept and
+/// never tried again, until the next install's ask (audit 2026-12, a
+/// low). The IC then runs the call's cleanup, where ic-cdk drops the
+/// future and this with it, as it drops the send lock.
+struct Trying<'a> {
+    key: &'a str,
+    ask: u64,
+    /// Set while the send is awaited: what it is counted by, for one of
+    /// the git canister's records.
+    sending: Option<Option<(Counted, (u64, String))>>,
+}
+
+/// What the list says of a try cut short before its send.
+const CUT_SHORT: &str = "a try of it ended before its answer was handled (a trap after a wait)";
+
+impl Drop for Trying<'_> {
+    fn drop(&mut self) {
+        let cut_short = PENDING.with(|p| p.borrow().get(self.key).is_some_and(|r| r.ask == self.ask && r.trying));
+        if !cut_short {
+            return;
+        }
+        match self.sending.take() {
+            // Before the send: a try that failed, tried again after the
+            // wait.
+            None => {
+                failed(self.key, self.ask, CUT_SHORT.into());
+            }
+            // During it: a provider may hold the transaction, so it is a
+            // send of unknown outcome, counted as one and not kept.
+            Some(git) => {
+                if let Some((c, to)) = git {
+                    note_git_send(&c, to, None);
+                }
+                dropped(self.key, self.ask, String::new());
+            }
+        }
     }
 }
 
@@ -1092,6 +1153,53 @@ mod tests {
         assert_eq!(sent.get(), GIT_SENDS_PER_MODULE);
     }
 
+    /// A try that never comes back from a wait: what a trap in the
+    /// callback after it leaves, once the IC has dropped the call.
+    fn cut_short<T>(try_of: impl std::future::Future<Output = T>) {
+        let mut try_of = Box::pin(try_of);
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(try_of.as_mut().poll(&mut cx).is_pending(), "it waits");
+        drop(try_of);
+    }
+
+    /// A try cut short by a trap after a wait does not leave its record
+    /// taken for good. Before the send, it is a try that failed: the
+    /// record is kept, and tried again after the wait. During the send, a
+    /// provider may hold the transaction: the record is not kept, and one
+    /// of the git canister's is counted as a send that may have gone out.
+    #[test]
+    fn a_try_cut_short_is_not_being_tried_for_good() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let never_info = async |_: Principal| -> Result<CanisterInfo, String> { std::future::pending().await };
+        let never_sent = async |_: Record| -> Result<TxOutcome, SendError> { std::future::pending().await };
+        let land = async |_: Record| -> Result<TxOutcome, SendError> { Ok(tx()) };
+
+        // While the git canister's module is read.
+        cut_short(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &never_info));
+        let ask = ask_of();
+        let listed = pending();
+        assert_eq!((listed.len(), listed[0].failed_tries, listed[0].last_error.as_str()), (1, 1, CUT_SHORT));
+        assert_eq!(armed(), vec![(GIT_CANISTER_KEY.to_string(), ask, 60)]);
+        // The timer's try finds it free, and one cut short in its send
+        // leaves nothing kept, and a send counted.
+        cut_short(attempt(GIT_CANISTER_KEY, ask, &never_sent, &runs));
+        assert_eq!(pending(), vec![]);
+        assert!(armed().is_empty());
+        let counted = sends_of(GIT_SENDS_KEY, HASH, &destination().unwrap()).unwrap();
+        assert_eq!((counted.sends, counted.landed.is_none()), (1, true));
+
+        // The canister's own record, which is not counted: the same.
+        cut_short(ask_with(canister_record(COMMIT, HASH).unwrap(), &never_sent, &no_info));
+        assert_eq!(pending(), vec![]);
+        // A try that ends is not one cut short.
+        assert_eq!(block_on(ask_with(canister_record(COMMIT, HASH).unwrap(), &land, &no_info)), Ok(tx()));
+        assert!(pending().is_empty() && armed().is_empty());
+    }
+
     /// A send is the record the registry names only once its receipt says
     /// it succeeded. A broadcast accepted may never land: it can be
     /// dropped from every mempool, or revert. Until its receipt is found
@@ -1141,6 +1249,52 @@ mod tests {
         assert_eq!(ask().unwrap().tx_hash, "0xr3");
         assert_eq!(receipt_reads(), before, "a landed record is not read again");
         assert!(pending().is_empty());
+    }
+
+    /// Each status a receipt can carry: success is the record; a revert
+    /// lets it go out again; and one that says neither, unknown or a word
+    /// this code does not know, is no record and no revert. It is kept,
+    /// nothing is sent, and it is read again after the hour.
+    #[test]
+    fn a_receipt_of_unknown_status_is_neither_the_record_nor_a_revert() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let t0 = 2_000_000_000_000u64;
+        crate::clock::set_test_now(t0);
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let sent = Cell::new(0u32);
+        let land = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            Ok(TxOutcome { tx_hash: format!("0xu{}", sent.get()), nonce: 7, from: "0x02".into(), contract_address: None })
+        };
+        let ask = || block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs));
+        let hour = RECEIPT_READ_SECS * 1_000_000_000;
+        let reads = receipt_reads();
+        assert_eq!(ask().unwrap().tx_hash, "0xu1");
+        for (n, status) in [crate::evm::RECEIPT_UNKNOWN, "", "pending"].into_iter().enumerate() {
+            receipt("0xu1", status);
+            crate::clock::set_test_now(t0 + hour * n as u64);
+            let e = ask().unwrap_err();
+            assert!(e.contains("0xu1") && e.contains("did not say whether it succeeded") && e.contains("tried again"), "{status:?}: {e}");
+            assert_eq!(sent.get(), 1, "{status:?}: nothing sent again");
+            assert_eq!(pending().len(), 1, "{status:?}: kept, not taken for the record");
+            assert_eq!(receipt_reads() - reads, n as u32 + 1, "{status:?}: read once");
+            // Within the hour it is not read again.
+            ask().unwrap_err();
+            assert_eq!(receipt_reads() - reads, n as u32 + 1);
+        }
+        // A revert lets it go out again.
+        receipt("0xu1", crate::evm::RECEIPT_REVERTED);
+        crate::clock::set_test_now(t0 + hour * 3);
+        assert_eq!(ask().unwrap().tx_hash, "0xu2");
+        assert_eq!(sent.get(), 2);
+        // Success is the record: answered with it, kept no more.
+        receipt("0xu2", crate::evm::RECEIPT_SUCCESS);
+        assert_eq!(ask().unwrap().tx_hash, "0xu2");
+        assert!(pending().is_empty());
+        assert_eq!(sent.get(), 2);
     }
 
     /// A send is counted, and answered, for the registry it went to: the

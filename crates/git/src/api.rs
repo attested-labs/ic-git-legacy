@@ -295,10 +295,11 @@ pub fn handle(req: &ApiPath, url: &str) -> HttpResponse {
                 Err(e) => return error(400, &e),
             };
             with_rev(&repo, rev, |tip| {
-                let body = object::blob_at_path(&tip, &sub)?;
-                if body.len() > site::MAX_BODY {
+                // A file past the limit is refused by the size its
+                // stored value states, not inflated to be measured.
+                let Some(body) = object::blob_at_path_within(&tip, &sub, site::MAX_BODY)? else {
                     return Ok(error(413, "file exceeds the single-response limit"));
-                }
+                };
                 let mut res = crate::git_response(200, "text/plain; charset=utf-8", body);
                 res.headers
                     .push(("X-Content-Type-Options".to_string(), "nosniff".to_string()));
@@ -490,13 +491,19 @@ fn resolve_rev(repo: &str, rev: &str) -> Result<Oid, String> {
     peel(oid)
 }
 
-/// Follow annotated tags to the commit they name.
+/// Follow annotated tags to the commit they name. A tag's target is
+/// read off its first line (`StoredObject::tag_target`); what is not a
+/// tag is known by the type its stored value states, and is not
+/// inflated: a rev may name any object in the store by its id, a blob of
+/// the most an object may be included. A tag stored before 2026-12 that
+/// names no object on its first line peels to nothing, and is refused.
 fn peel(mut oid: Oid) -> Result<Oid, String> {
     for _ in 0..8 {
-        match store::get_object_parsed(&oid).ok_or("object missing")? {
-            (ObjectType::Tag, content) => oid = object::tag_target(&content)?,
-            (ObjectType::Commit, _) => return Ok(oid),
-            (ty, _) => return Err(format!("{} is a {}, not a commit", store::oid_hex(&oid), ty.as_str())),
+        let stored = store::get_object_stored(&oid).ok_or("object missing")?;
+        match stored.object_type {
+            ObjectType::Tag => oid = stored.tag_target().ok_or_else(|| format!("the tag {} names no object on its first line", store::oid_hex(&oid)))?,
+            ObjectType::Commit => return Ok(oid),
+            ty => return Err(format!("{} is a {}, not a commit", store::oid_hex(&oid), ty.as_str())),
         }
     }
     Err("tag chain too deep".into())
@@ -833,6 +840,50 @@ mod tests {
         // Old commit sees the old tree.
         let old = body_json(&get("/api/api-tree/tree/v1"));
         assert_eq!(old["entries"].as_array().unwrap().len(), 1);
+    }
+
+    /// What a rev or a path names is told from a tag or a file of a size
+    /// to answer with by its stored value's type and size, with nothing
+    /// inflated: values here whose streams do not inflate at all are
+    /// answered for, where a read of their content would trap.
+    #[test]
+    fn a_type_or_a_size_is_read_with_nothing_inflated() {
+        let (c1, _) = seed("uninflated");
+        let as_stored = |object_type: ObjectType, len: u32| {
+            let mut value = vec![object_type as u8];
+            value.extend_from_slice(&len.to_le_bytes());
+            value.extend_from_slice(b"no stream");
+            value
+        };
+        let blob = store::oid_of(ObjectType::Blob, b"a blob no read inflates");
+        store::put_stored(blob, as_stored(ObjectType::Blob, 10));
+        let commit = store::oid_of(ObjectType::Commit, b"a commit no read inflates");
+        store::put_stored(commit, as_stored(ObjectType::Commit, 10));
+        assert_eq!(peel(commit), Ok(commit));
+        assert_eq!(peel(blob), Err(format!("{} is a blob, not a commit", store::oid_hex(&blob))));
+        let res = get(&format!("/api/uninflated/commit/{}", store::oid_hex(&blob)));
+        assert_eq!(res.status_code, 404);
+        // Tags are followed as before, to a commit or to what is none.
+        let tag = |target: &Oid| store::put_object(ObjectType::Tag, format!("object {}\ntype commit\ntag t\n\nm\n", store::oid_hex(target)).as_bytes());
+        assert_eq!(peel(tag(&tag(&c1))), Ok(c1));
+        assert!(peel(tag(&blob)).unwrap_err().contains("is a blob"));
+        // A tag stored before a push's tags were held to git's form,
+        // its object named after its type: it names none, and peels to
+        // nothing, as every reader of it finds.
+        let old = store::put_object(ObjectType::Tag, format!("type commit\nobject {}\ntag t\n\nm\n", store::oid_hex(&c1)).as_bytes());
+        assert_eq!(peel(old), Err(format!("the tag {} names no object on its first line", store::oid_hex(&old))));
+        assert_eq!(get(&format!("/api/uninflated/commit/{}", store::oid_hex(&old))).status_code, 404);
+
+        // A file past the single-response limit, by its stated size.
+        let large = store::oid_of(ObjectType::Blob, b"a large file no read inflates");
+        store::put_stored(large, as_stored(ObjectType::Blob, site::MAX_BODY as u32 + 1));
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"100644 large.bin\0");
+        tree.extend_from_slice(large.as_slice());
+        let tree = store::put_object(ObjectType::Tree, &tree);
+        let tip = store::put_object(ObjectType::Commit, format!("tree {}\n\nlarge\n", store::oid_hex(&tree)).as_bytes());
+        let res = get(&format!("/api/uninflated/blob/{}/large.bin", store::oid_hex(&tip)));
+        assert_eq!(res.status_code, 413);
     }
 
     #[test]

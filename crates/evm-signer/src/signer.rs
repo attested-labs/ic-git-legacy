@@ -604,25 +604,59 @@ impl Signer {
                 "no EVM RPC preset for chain id {chain_id}; provide rpc_urls"
             ));
         }
+        // Set on its own, kept across a change of RPC or chain.
+        let (fee_fallback, fee_bounds) = self.kept_fees();
         let cfg = EvmConfig {
             evm_rpc,
             key_name,
             chain_id,
             rpc_urls,
-            // Set on its own, kept across a change of RPC or chain.
-            fee_fallback: self.get_config().and_then(|c| c.fee_fallback),
-            fee_bounds: self.get_config().and_then(|c| c.fee_bounds),
+            fee_fallback,
+            fee_bounds,
         };
         set_json(self.host, CONFIG_KEY, &cfg);
         Ok(())
     }
 
-    pub fn get_config(&self) -> Option<EvmConfig> {
-        get_json(self.host, CONFIG_KEY)
+    /// The fee fallback and the fee bounds of the stored config, which
+    /// `set_config` keeps. From a config that does not decode as a whole
+    /// they are read each alone, and each that reads is kept: `set_config`
+    /// is how the operators replace such a config, and until 2026-12 it
+    /// then wrote one without them, the ceiling on what a send may be
+    /// signed at included, and said nothing.
+    fn kept_fees(&self) -> (Option<FeeFallback>, Option<FeeBounds>) {
+        match self.stored_config() {
+            Ok(cfg) => cfg.map_or((None, None), |c| (c.fee_fallback, c.fee_bounds)),
+            Err(_) => {
+                let whole: serde_json::Value = get_json(self.host, CONFIG_KEY).unwrap_or_default();
+                let part = |name: &str| whole.get(name).cloned();
+                (
+                    part("fee_fallback").and_then(|v| serde_json::from_value(v).ok()),
+                    part("fee_bounds").and_then(|v| serde_json::from_value(v).ok()),
+                )
+            }
+        }
     }
 
+    /// The config as stored, telling none set from one that does not
+    /// decode.
+    fn stored_config(&self) -> Result<Option<EvmConfig>, String> {
+        try_get_json(self.host, CONFIG_KEY)
+    }
+
+    pub fn get_config(&self) -> Option<EvmConfig> {
+        self.stored_config().ok().flatten()
+    }
+
+    /// The config, or why nothing is sent: none is set, or the stored one
+    /// does not decode. The second is said as what it is: "no EVM config"
+    /// sent the operators to set one, over fee bounds they had set.
     fn require_config(&self) -> Result<EvmConfig, String> {
-        self.get_config().ok_or_else(|| "no EVM config; call evm_set_config first".into())
+        match self.stored_config() {
+            Ok(Some(cfg)) => Ok(cfg),
+            Ok(None) => Err("no EVM config; call evm_set_config first".into()),
+            Err(e) => Err(format!("the EVM config does not read ({e}); evm_set_config writes it again, keeping the fee fallback and bounds it can read")),
+        }
     }
 }
 
@@ -1084,7 +1118,45 @@ impl Signer {
     }
 }
 
+/// The least fee cap a send on this chain can be signed at: the tip
+/// floor, which the cap read off the chain is never under (`fee_pair`),
+/// or the fallback's cap when that is lower.
+fn least_fee(cfg: &EvmConfig) -> u128 {
+    let floor = cfg.fee_bounds.as_ref().map_or(DEFAULT_TIP_FLOOR_WEI, |b| u128::from(b.tip_floor_wei));
+    cfg.fee_fallback.as_ref().map_or(floor, |f| floor.min(fallback_fees(f).0))
+}
+
 impl Signer {
+    /// Could `who` pay for a transaction of `gas_limit` gas at any fee it
+    /// may be signed at? Asked before the send lock is taken. The lock is
+    /// one for every sender and is held through the chain reads, a few
+    /// seconds, and what the transaction may cost is known only after
+    /// them. Until 2026-12 the balance was first looked at then: a caller
+    /// with no gas balance at all held the lock for those seconds at the
+    /// price of the reads, as often as it asked, and another repo's
+    /// deploy whose send began meanwhile failed (the review's low on the
+    /// send lock).
+    ///
+    /// Refused here: a balance under the hold at the least fee
+    /// (`least_fee`), for a payer with no open hold on the ledger. One
+    /// with a hold may get it back in this send (`recheck_stale_holds`),
+    /// and has paid for a transaction to have it. A balance between this
+    /// and what the chain's fee asks is still refused after the reads,
+    /// as before.
+    fn payer_may_send(&self, cfg: &EvmConfig, who: &Principal, ledger: &Principal, gas_limit: u64) -> Result<(), String> {
+        let fee = least_fee(cfg);
+        let least = self.gas.hold_amount(gas_limit, fee);
+        let available = self.gas.available(ledger, who)?;
+        if available >= least || self.gas.holds()?.iter().any(|h| h.ledger == *ledger && h.who == *who) {
+            return Ok(());
+        }
+        Err(format!(
+            "the gas balance holds {}, less than the {} this transaction costs at the least ({gas_limit} gas at {fee} wei,              the lowest fee a send is signed at); nothing was read or sent: deposit gas first",
+            ic_custody::gas::amount_text(ledger, available),
+            ic_custody::gas::amount_text(ledger, least)
+        ))
+    }
+
     /// Build, sign, and broadcast one EIP-1559 transaction from the canister EOA.
     /// `to = None` deploys `data` as init bytecode (CREATE). One at a time: a
     /// concurrent call fails fast rather than racing on the nonce, and so does
@@ -1106,7 +1178,6 @@ impl Signer {
         payer: Option<Principal>,
         turn: Turn,
     ) -> Result<TxOutcome, SendError> {
-        let _lock = self.lock(turn).map_err(SendError::before)?;
         // The asset the payer's gas is held in, read with `cfg` and before any
         // await: an operator changing the chain while this send waits must not
         // move its charge to another chain's asset. No such asset is a refusal
@@ -1115,13 +1186,23 @@ impl Signer {
             Some(who) => Some((who, self.gas.ledger_for_chain(cfg.chain_id).map_err(SendError::before)?)),
             None => None,
         };
+        // Before the lock: a payer whose balance pays for this at no fee
+        // there could be does not hold it through the chain reads.
+        if let Some((who, ledger)) = &payer {
+            self.payer_may_send(cfg, who, ledger, gas_limit).map_err(SendError::before)?;
+        }
+        let _lock = self.lock(turn).map_err(SendError::before)?;
         let meter = Meter::default();
         // The hold sign_tx takes, once it has: a definite failure gives it back.
         let hold: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
-        // A definite failure: no provider holds the transaction.
-        let fail = |message: String| {
+        // A definite failure: no provider holds the transaction. A hold the
+        // payer cannot give back (its stored state does not read) stays
+        // open, and the refusal says so.
+        let fail = |mut message: String| {
             if let Some(id) = hold.take() {
-                self.gas.release(id);
+                if let Err(e) = self.gas.release(id) {
+                    message = format!("{message}; and gas hold {id}, taken for it, was not given back: {e}");
+                }
             }
             SendError {
                 message,
@@ -1311,7 +1392,10 @@ impl Signer {
         meter: &Meter,
     ) {
         let before = self.host.now_ns().saturating_sub(STALE_HOLD_NS);
-        let stale: Vec<(String, SignedTx, u64)> = self.gas.stale_holds(ledger, who, before)
+        // Holds that cannot be read are not looked at: the reserve that
+        // follows refuses on the same read, and says why.
+        let Ok(holds) = self.gas.stale_holds(ledger, who, before) else { return };
+        let stale: Vec<(String, SignedTx, u64)> = holds
             .into_iter()
             .filter(|h| others || h.who == *who)
             .filter_map(|h| {
@@ -1332,7 +1416,10 @@ impl Signer {
         let mut unread = Vec::new();
         for ((tx, signed, id), found) in stale.into_iter().zip(receipts) {
             match found {
-                Ok(None) if used > signed.nonce => self.gas.release(id),
+                // One not given back stays open, for the next recheck.
+                Ok(None) if used > signed.nonce => {
+                    let _ = self.gas.release(id);
+                }
                 Err(_) if used > signed.nonce => unread.push((tx, signed)),
                 _ => {}
             }
@@ -1393,11 +1480,11 @@ impl Signer {
                 max_fee,
                 at_ns: self.host.now_ns(),
             });
-            let margin = self.unit_cost(cfg.chain_id, max_fee)
+            let margin = self.unit_cost(cfg.chain_id, max_fee)?
                 .saturating_mul(self.owner.float_txs().margin.unwrap_or(0) as u128);
             let need = self.gas.hold_amount(gas_limit, max_fee);
-            let payer_short = self.gas.available(&ledger, &who) < need;
-            let float_short = float_covers(balance, self.gas.held(&ledger).saturating_add(need), margin).is_err();
+            let payer_short = self.gas.available(&ledger, &who)? < need;
+            let float_short = float_covers(balance, self.gas.held(&ledger)?.saturating_add(need), margin).is_err();
             if payer_short || float_short {
                 self.recheck_stale_holds(cfg, &from_hex, &who, &ledger, float_short, meter).await;
             }
@@ -1405,7 +1492,7 @@ impl Signer {
             // reads an amount the chain's own fee would not have asked.
             let sized = |e: String| sized_from_fallback(e, unread.as_deref(), max_fee);
             hold.set(Some(self.gas.reserve(&who, ledger, gas_limit, max_fee).map_err(sized)?.id));
-            float_covers(balance, self.gas.held(&ledger), margin).map_err(sized)?;
+            float_covers(balance, self.gas.held(&ledger)?, margin).map_err(sized)?;
         }
         let tx = Tx {
             chain_id: cfg.chain_id,
@@ -1426,8 +1513,10 @@ impl Signer {
         // reply to the broadcast is never handled. One the float pays for
         // itself is noted as such: only its receipt measures what a
         // transaction costs.
+        // A hold that cannot be named is a refusal before the broadcast: a
+        // transaction sent without it would land with nothing to charge.
         if let Some(id) = hold.get() {
-            self.gas.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce });
+            self.gas.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce })?;
         }
         if payer.is_none() {
             self.note_own_send(cfg.chain_id, &tx_hash);
@@ -1983,14 +2072,24 @@ impl Signer {
     /// After an upgrade, which drops timers and any reply still awaited: a
     /// hold that never named its transaction was cut off before the signature
     /// came back, so nothing was broadcast and it goes back whole; every other
-    /// hold has its receipt polled for again.
-    pub fn resume_gas_holds(&'static self) {
-        for h in self.gas.holds() {
+    /// hold has its receipt polled for again. Holds the payer cannot read
+    /// are an error, returned and never a trap (this runs in post_upgrade):
+    /// none is given back or polled for until they read again. One that
+    /// cannot be given back stays open, and the rest are still gone
+    /// through; the first such error is the one returned.
+    pub fn resume_gas_holds(&'static self) -> Result<(), String> {
+        let mut out = Ok(());
+        for h in self.gas.holds()? {
             match h.tx_hash {
-                None => self.gas.release(h.id),
+                None => {
+                    if let Err(e) = self.gas.release(h.id) {
+                        out = out.and(Err(e));
+                    }
+                }
                 Some(tx) => self.schedule_receipt_poll(tx, 0),
             }
         }
+        out
     }
 
     /// The canister-level preconditions for any registry write: a chain config and
@@ -2252,7 +2351,7 @@ impl Signer {
         .await;
         let gas_used = gas_used_from(before, after, mined.gas_limit);
         let price = effective_price(mined.max_fee, mined.tip, block.base_fee_per_gas);
-        self.gas.settle(tx_hash, gas_used, price).map(|_| ()).ok_or_else(|| format!("no open gas hold names {tx_hash}"))
+        self.gas.settle(tx_hash, gas_used, price)?.map(|_| ()).ok_or_else(|| format!("no open gas hold names {tx_hash}"))
     }
 }
 
@@ -2291,9 +2390,15 @@ impl Signer {
         )
         .await?;
         // A found receipt settles what the transaction held of its payer's
-        // gas balance, if it held any; once, as the hold is taken.
+        // gas balance, if it held any; once, as the hold is taken. A hold
+        // the payer could not settle (its stored state does not read) stays
+        // open: the receipt is still noted below, and then this read is an
+        // error, so that whoever polls for it asks again.
+        let mut unsettled = None;
         if let Some(r) = &receipt {
-            self.gas.settle(&tx_hash, r.gas_used, r.effective_gas_price);
+            if let Err(e) = self.gas.settle(&tx_hash, r.gas_used, r.effective_gas_price) {
+                unsettled = Some(e);
+            }
             // Only the EOA's transactions the float paid for itself measure the
             // cost per transaction (gas::observe_cost): evm_receipt takes any
             // hash, and a tenant chooses what its own cost.
@@ -2315,6 +2420,9 @@ impl Signer {
         });
         if let Some(s) = &summary {
             self.mark_receipt(&tx_hash, &s.status);
+        }
+        if let Some(e) = unsettled {
+            return Err(format!("the receipt of {tx_hash} was read, but what it held of a gas balance was not settled: {e}"));
         }
         Ok(summary)
     }
@@ -2453,13 +2561,25 @@ mod tests {
     fn an_upgrade_gives_back_a_hold_that_was_never_signed() {
         let ck = ledger();
         let who = Principal::from_slice(&[7; 29]);
-        BOOK.credit(&ck, &who, 1_000_000);
+        BOOK.credit(&ck, &who, 1_000_000).unwrap();
         let h = BOOK.reserve(&who, ck, 21_000, 10, 0).unwrap();
-        assert_eq!(BOOK.account(&ck, &who).reserved, h.amount);
-        S.resume_gas_holds();
-        let a = BOOK.account(&ck, &who);
+        assert_eq!(BOOK.account(&ck, &who).unwrap().reserved, h.amount);
+        S.resume_gas_holds().unwrap();
+        let a = BOOK.account(&ck, &who).unwrap();
         assert_eq!((a.available, a.reserved), (1_000_000, 0));
-        assert!(BOOK.holds().iter().all(|x| x.id != h.id));
+        assert!(BOOK.holds().unwrap().iter().all(|x| x.id != h.id));
+    }
+
+    /// Holds that cannot be read are an error after an upgrade, not a trap
+    /// and not "no holds": nothing is given back, and nothing is written
+    /// over them.
+    #[test]
+    fn an_upgrade_that_cannot_read_the_holds_says_so_and_leaves_them() {
+        TestHost.set("gas:holds", b"not a list".to_vec());
+        let e = S.resume_gas_holds().unwrap_err();
+        assert!(e.contains("gas:holds") && e.contains("does not decode"), "{e}");
+        assert_eq!(TestHost.get("gas:holds"), Some(b"not a list".to_vec()));
+        assert!(S.gas.settle("0xfeed", 1, 1).is_err(), "a receipt settles nothing against them");
     }
 
     /// The cap is three base fees above the window plus the median tip, the
@@ -2907,16 +3027,16 @@ mod tests {
     #[test]
     fn a_hold_settled_without_its_receipt_is_charged_what_it_used() {
         let who = Principal::from_slice(&[9; 29]);
-        BOOK.credit(&ledger(), &who, 100_000_000_000_000_000);
+        BOOK.credit(&ledger(), &who, 100_000_000_000_000_000).unwrap();
         let h = BOOK.reserve(&who, ledger(), 3_000_000, 30_000_000_000, 0).unwrap();
         let signed = SignedTx { chain_id: 11155111, from: "0x3f17".into(), nonce: 9 };
-        BOOK.attach(h.id, "0xfeed", signed);
+        BOOK.attach(h.id, "0xfeed", signed).unwrap();
         let (gas, price) = (gas_used_from(Some(100_000), Some(1_600_000), 3_000_000), effective_price(30_000_000_000, 2_000_000_000, Some(8_000_000_000)));
-        let c = S.gas.settle("0xfeed", gas, price).unwrap();
+        let c = S.gas.settle("0xfeed", gas, price).unwrap().unwrap();
         assert_eq!((c.gas_used, c.effective_gas_price, c.cost), (1_500_000, 10_000_000_000, 15_000_000_000_000_000));
-        let a = BOOK.account(&ledger(), &who);
+        let a = BOOK.account(&ledger(), &who).unwrap();
         assert_eq!((a.reserved, a.available), (0, 100_000_000_000_000_000 - c.cost));
-        assert!(S.gas.settle("0xfeed", gas, price).is_none(), "once");
+        assert!(S.gas.settle("0xfeed", gas, price).unwrap().is_none(), "once");
     }
 
     /// Which broadcast failures leave the transaction possibly held by a
@@ -3086,6 +3206,87 @@ mod tests {
         assert_eq!(S.history(Some("many-a")).len(), MAX_LOG);
         assert!(get_json::<String>(&TestHost, &tx_key("0xaa0000")).is_none(), "a dropped record's hash is filed no longer");
         assert_eq!(get_json::<String>(&TestHost, &tx_key("0xAA0003")).as_deref(), Some("many-a"));
+    }
+
+    /// A stored config that does not decode is said to be that, not "no
+    /// config", and setting it again keeps the fee fallback and bounds
+    /// that still read.
+    #[test]
+    fn a_config_that_does_not_decode_keeps_its_fee_bounds_when_set_again() {
+        let bounds = FeeBounds { tip_floor_wei: 1_000_000, max_fee_gwei: 500, max_tip_gwei: 50 };
+        // As a build that renamed a field would leave it: no chain_id.
+        let stored = serde_json::json!({ "evm_rpc": "aaaaa-aa", "key_name": "key", "chain": 1, "fee_fallback": { "max_fee_gwei": "many" }, "fee_bounds": bounds });
+        TestHost.set(CONFIG_KEY, serde_json::to_vec(&stored).unwrap());
+        assert!(S.get_config().is_none());
+        let e = S.require_config().unwrap_err();
+        assert!(e.contains("does not read") && !e.contains("no EVM config"), "{e}");
+        assert!(S.set_fee_bounds(None).is_err(), "nothing is written over it by a setter of one field");
+
+        S.set_config("aaaaa-aa".into(), "key".into(), 11155111, vec![]).unwrap();
+        let cfg = S.require_config().unwrap();
+        assert_eq!(cfg.fee_bounds, Some(bounds), "the bounds that read are kept");
+        assert_eq!(cfg.fee_fallback, None, "a fallback that does not read is not");
+
+        // One that is no JSON at all can still be replaced.
+        TestHost.set(CONFIG_KEY, b"not a config".to_vec());
+        S.set_config("aaaaa-aa".into(), "key".into(), 11155111, vec![]).unwrap();
+        assert_eq!(S.require_config().unwrap().fee_bounds, None);
+        TestHost.remove(CONFIG_KEY);
+    }
+
+    /// A payer whose balance pays for a transaction at no fee it could be
+    /// signed at is refused before the send lock is taken, and before
+    /// anything is read: the lock is every sender's, and it was held
+    /// through the chain reads for a caller with nothing to pay with. One
+    /// with an open hold is let through, since the send may give it back.
+    #[test]
+    fn a_payer_with_too_little_for_any_fee_does_not_take_the_send_lock() {
+        use ic_custody::gas::hold_amount;
+        let cfg = |fee_fallback, fee_bounds| EvmConfig {
+            evm_rpc: "aaaaa-aa".into(),
+            key_name: "key".into(),
+            chain_id: 11155111,
+            rpc_urls: vec![],
+            fee_fallback,
+            fee_bounds,
+        };
+        let plain = cfg(None, None);
+        let who = |n: u8| Principal::from_slice(&[n; 20]);
+        let (none, some, held) = (who(1), who(2), who(3));
+        let gas = 1_000_000u64;
+        let least = hold_amount(gas, GWEI, 0);
+
+        let e = futures::executor::block_on(S.send_tx(&plain, None, 0, vec![], gas, Some(none), Turn::Next)).unwrap_err();
+        assert!(e.message.contains("less than the") && e.message.contains("nothing was read or sent"), "{}", e.message);
+        assert!(!e.maybe_sent && e.spent == 0 && e.tx.is_none());
+        assert!(!send_in_flight(), "the lock was not taken");
+        assert!(BOOK.holds().unwrap().is_empty());
+
+        BOOK.credit(&ledger(), &some, least - 1).unwrap();
+        assert!(S.payer_may_send(&plain, &some, &ledger(), gas).is_err());
+        // The least fee is the tip floor the operators set, or a fallback
+        // cap under it.
+        let floor = cfg(None, Some(FeeBounds { tip_floor_wei: 1_000_000, max_fee_gwei: 500, max_tip_gwei: 50 }));
+        assert_eq!(least_fee(&floor), 1_000_000);
+        assert!(S.payer_may_send(&floor, &some, &ledger(), gas).is_ok());
+        assert!(S.payer_may_send(&floor, &none, &ledger(), gas).is_err());
+        let fallback = cfg(Some(FeeFallback { max_fee_gwei: 50, tip_gwei: 2 }), None);
+        assert_eq!((least_fee(&plain), least_fee(&fallback)), (GWEI, GWEI));
+        BOOK.credit(&ledger(), &some, 1).unwrap();
+        assert!(S.payer_may_send(&plain, &some, &ledger(), gas).is_ok(), "the hold at the least fee, and no less");
+
+        // All of a balance in a hold: the send's recheck may give it back.
+        BOOK.credit(&ledger(), &held, least).unwrap();
+        BOOK.reserve(&held, ledger(), gas, GWEI, 0).unwrap();
+        assert_eq!(BOOK.account(&ledger(), &held).unwrap().available, 0);
+        assert!(S.payer_may_send(&plain, &held, &ledger(), gas).is_ok());
+        assert!(S.payer_may_send(&plain, &none, &ledger(), gas).is_err(), "another's hold is not theirs");
+
+        // Holds that do not read are a refusal, not no holds.
+        TestHost.set("gas:holds", b"not holds".to_vec());
+        let e = S.payer_may_send(&plain, &none, &ledger(), gas).unwrap_err();
+        assert!(!e.contains("less than the"), "{e}");
+        TestHost.remove("gas:holds");
     }
 
     /// An undecodable deploy log must stop a deploy BEFORE it broadcasts, and

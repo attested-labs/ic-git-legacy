@@ -4,7 +4,7 @@
 //! the transactions it paid for itself. A tenant's send is refused when the
 //! account would hold less than every open hold and the margin.
 
-use crate::host::{get_json, set_json};
+use crate::host::{get_json, set_json, try_get_json};
 use crate::Signer;
 use candid::CandidType;
 use serde::{Deserialize, Serialize};
@@ -90,9 +90,14 @@ impl Signer {
     /// records, the exempt repos' sends), once it is signed and before it is
     /// broadcast: only such a receipt measures what a transaction costs. The
     /// newest `COSTS_KEEP` not yet read are kept.
+    ///
+    /// A stored list that does not decode is left as it is, here and in
+    /// what reads a receipt (`observe_cost`): a sample is lost, and nothing
+    /// is written over what a later build may read.
     pub fn note_own_send(&self, chain_id: u64, tx_hash: &str) {
         let key = own_key(chain_id);
-        let mut list: Vec<String> = get_json(self.host, &key).unwrap_or_default();
+        let Ok(list) = try_get_json::<Vec<String>>(self.host, &key) else { return };
+        let mut list = list.unwrap_or_default();
         list.push(tx_hash.to_ascii_lowercase());
         if list.len() > COSTS_KEEP {
             let drop = list.len() - COSTS_KEEP;
@@ -104,7 +109,9 @@ impl Signer {
     /// Take `tx` off the float's own sends on `chain_id`: was it one?
     fn take_own_send(&self, chain_id: u64, tx: &str) -> bool {
         let key = own_key(chain_id);
-        let mut list: Vec<String> = get_json(self.host, &key).unwrap_or_default();
+        let Ok(Some(mut list)) = try_get_json::<Vec<String>>(self.host, &key) else {
+            return false;
+        };
         let Some(i) = list.iter().position(|t| t == tx) else {
             return false;
         };
@@ -125,11 +132,13 @@ impl Signer {
     /// well, for a reorg that mines a counted transaction again later.
     pub fn observe_cost(&self, chain_id: u64, tx_hash: &str, mined_at: (u128, u128), cost: u128) {
         let tx = tx_hash.to_ascii_lowercase();
+        // Read before the send is taken off the list: samples that do not
+        // decode are not written over, and the send stays to be counted.
+        let Ok(mut list) = self.costs(chain_id) else { return };
         if !self.take_own_send(chain_id, &tx) {
             return;
         }
         let key = costs_key(chain_id);
-        let mut list: Vec<CostSample> = get_json(self.host, &key).unwrap_or_default();
         if list.last().is_some_and(|s| s.mined_at >= mined_at) || list.iter().any(|s| s.tx == tx) {
             return;
         }
@@ -141,16 +150,26 @@ impl Signer {
         set_json(self.host, &key, &list);
     }
 
+    /// The chain's cost samples as stored. Ones that do not decode are an
+    /// error, not none: the float's margin, which every tenant's send is
+    /// held to, and the size of a refill are counted in them, and until
+    /// 2026-12 a list that did not read was taken for no samples yet, so
+    /// both were sized by the fallback without a word, and the next
+    /// receipt wrote a new list over the old (the rule the gas book and
+    /// the journals follow, ic_custody's `get_json`).
+    fn costs(&self, chain_id: u64) -> Result<Vec<CostSample>, String> {
+        Ok(try_get_json(self.host, &costs_key(chain_id))?.unwrap_or_default())
+    }
+
     /// The mean cost of the chain's recent transactions, if it has any.
-    pub fn measured_cost(&self, chain_id: u64) -> Option<u128> {
-        let list: Vec<CostSample> = get_json(self.host, &costs_key(chain_id)).unwrap_or_default();
-        mean(list.iter().map(|s| s.cost))
+    pub fn measured_cost(&self, chain_id: u64) -> Result<Option<u128>, String> {
+        Ok(mean(self.costs(chain_id)?.iter().map(|s| s.cost)))
     }
 
     /// The cost per transaction the float is sized by: the measured mean, or
     /// `FALLBACK_TX_GAS` at `max_fee` before there is one.
-    pub fn unit_cost(&self, chain_id: u64, max_fee: u128) -> u128 {
-        self.measured_cost(chain_id).unwrap_or_else(|| FALLBACK_TX_GAS.saturating_mul(max_fee))
+    pub fn unit_cost(&self, chain_id: u64, max_fee: u128) -> Result<u128, String> {
+        Ok(self.measured_cost(chain_id)?.unwrap_or_else(|| FALLBACK_TX_GAS.saturating_mul(max_fee)))
     }
 
     pub fn note_balance(&self, read: &BalanceRead) {
@@ -162,17 +181,17 @@ impl Signer {
     }
 
     pub fn float_view(&self, chain_id: u64, max_fee: u128) -> Result<GasFloat, String> {
-        let unit = self.unit_cost(chain_id, max_fee);
+        let unit = self.unit_cost(chain_id, max_fee)?;
         let p = self.owner.float_txs();
         let times = |n: Option<u32>| unit.saturating_mul(n.unwrap_or(0) as u128);
         Ok(GasFloat {
             balance: self.last_balance().filter(|b| b.chain_id == chain_id),
-            measured_cost: self.measured_cost(chain_id),
+            measured_cost: self.measured_cost(chain_id)?,
             unit_cost: unit,
             target: times(p.target),
             floor: times(p.floor),
             margin: times(p.margin),
-            held: self.gas.held(&self.gas.ledger_for_chain(chain_id)?),
+            held: self.gas.held(&self.gas.ledger_for_chain(chain_id)?)?,
         })
     }
 }
@@ -185,8 +204,8 @@ mod tests {
     #[test]
     fn the_cost_per_transaction_is_the_mean_of_recent_receipts() {
         let chain = 990_001;
-        assert_eq!(S.measured_cost(chain), None);
-        assert_eq!(S.unit_cost(chain, 7), FALLBACK_TX_GAS * 7, "before any receipt");
+        assert_eq!(S.measured_cost(chain).unwrap(), None);
+        assert_eq!(S.unit_cost(chain, 7).unwrap(), FALLBACK_TX_GAS * 7, "before any receipt");
         // Each one the float's own, signed again for the cases that read
         // one twice, so it is the window that passes those over.
         let seen = |tx: &str, mined_at: (u128, u128), cost: u128| {
@@ -195,19 +214,19 @@ mod tests {
         };
         seen("0xA", (10, 0), 100);
         seen("0xa", (10, 0), 999_999);
-        assert_eq!(S.measured_cost(chain), Some(100), "a receipt read twice counts once");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(100), "a receipt read twice counts once");
         seen("0xb", (10, 3), 300);
-        assert_eq!(S.unit_cost(chain, 7), 200);
+        assert_eq!(S.unit_cost(chain, 7).unwrap(), 200);
         seen("0xc", (10, 1), 5_000);
-        assert_eq!(S.measured_cost(chain), Some(200), "one read out of order is passed over");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(200), "one read out of order is passed over");
         seen("0xb", (12, 0), 300);
-        assert_eq!(S.measured_cost(chain), Some(200), "nor does a reorg count one twice");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(200), "nor does a reorg count one twice");
         for i in 0..COSTS_KEEP {
             seen(&format!("0x{i:x}f"), (20 + i as u128, 0), 1_000);
         }
-        assert_eq!(S.measured_cost(chain), Some(1_000), "only the last {COSTS_KEEP}");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(1_000), "only the last {COSTS_KEEP}");
         seen("0xA", (10, 0), 100);
-        assert_eq!(S.measured_cost(chain), Some(1_000), "nor one read again after it left the window");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(1_000), "nor one read again after it left the window");
         assert_eq!(mean(std::iter::empty()), None);
         assert_eq!(mean([u128::MAX, u128::MAX].into_iter()), Some(u128::MAX / 2), "saturates, never wraps");
     }
@@ -220,22 +239,47 @@ mod tests {
     fn a_receipt_the_float_did_not_pay_for_does_not_move_the_cost() {
         let chain = 990_002;
         S.observe_cost(chain, "0xd1", (10, 0), 10_000_000 * 50);
-        assert_eq!(S.measured_cost(chain), None, "a tenant's deploy that burned its whole gas limit");
+        assert_eq!(S.measured_cost(chain).unwrap(), None, "a tenant's deploy that burned its whole gas limit");
         S.note_own_send(chain, "0xD2");
         S.note_own_send(990_003, "0xd3");
         S.observe_cost(chain, "0xd3", (11, 0), 7);
-        assert_eq!(S.measured_cost(chain), None, "one signed for another chain");
+        assert_eq!(S.measured_cost(chain).unwrap(), None, "one signed for another chain");
         S.observe_cost(chain, "0xd2", (12, 0), 100_000 * 50);
-        assert_eq!(S.measured_cost(chain), Some(100_000 * 50), "one the float paid for itself");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(100_000 * 50), "one the float paid for itself");
         S.observe_cost(chain, "0xd1", (13, 0), 10_000_000 * 50);
-        assert_eq!(S.measured_cost(chain), Some(100_000 * 50), "the tenant's, read again later");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(100_000 * 50), "the tenant's, read again later");
         for i in 0..=COSTS_KEEP {
             S.note_own_send(chain, &format!("0x{i:x}e"));
         }
         S.observe_cost(chain, "0x0e", (14, 0), 1);
-        assert_eq!(S.measured_cost(chain), Some(100_000 * 50), "only the newest {COSTS_KEEP} unread are kept");
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(100_000 * 50), "only the newest {COSTS_KEEP} unread are kept");
         S.observe_cost(chain, "0x32e", (15, 0), 100_000 * 50);
-        assert_eq!(S.measured_cost(chain), Some(100_000 * 50));
+        assert_eq!(S.measured_cost(chain).unwrap(), Some(100_000 * 50));
+    }
+
+    /// Cost samples that do not decode are not "none yet": the float is
+    /// not sized by the fallback in their place, and neither they nor the
+    /// sends waiting to be counted are written over.
+    #[test]
+    fn cost_samples_that_do_not_decode_are_a_refusal_and_are_kept() {
+        use crate::host::{testing::TestHost, Host};
+        let chain = 990_005;
+        S.note_own_send(chain, "0xe1");
+        TestHost.set(&costs_key(chain), b"not samples".to_vec());
+        let e = S.measured_cost(chain).unwrap_err();
+        assert!(e.contains("did not decode"), "{e}");
+        assert!(S.unit_cost(chain, 7).is_err() && S.float_view(chain, 7).is_err());
+        S.observe_cost(chain, "0xe1", (10, 0), 100);
+        assert_eq!(TestHost.get(&costs_key(chain)), Some(b"not samples".to_vec()), "not written over");
+        TestHost.remove(&costs_key(chain));
+        S.observe_cost(chain, "0xe1", (10, 0), 100);
+        assert_eq!(S.measured_cost(chain), Ok(Some(100)), "and the send was still there to count");
+
+        TestHost.set(&own_key(chain), b"not sends".to_vec());
+        S.note_own_send(chain, "0xe2");
+        S.observe_cost(chain, "0xe2", (11, 0), 900);
+        assert_eq!(TestHost.get(&own_key(chain)), Some(b"not sends".to_vec()), "nor the sends");
+        assert_eq!(S.measured_cost(chain), Ok(Some(100)));
     }
 
     #[test]

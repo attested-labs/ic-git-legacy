@@ -125,17 +125,19 @@ pub fn set_ledger(p: Option<Principal>) {
 
 // --- balances ----------------------------------------------------------------------
 
-/// `who`'s balance on `ledger`; an empty one if they never held any.
-pub fn account_on(ledger: &Principal, who: &Principal) -> GasAccount {
+/// `who`'s balance on `ledger`; an empty one if they never held any, and
+/// a refusal if what is stored for them does not decode (the book's rule,
+/// as for every read below: what cannot be read is never read as empty).
+pub fn account_on(ledger: &Principal, who: &Principal) -> Result<GasAccount, String> {
     BOOK.account(ledger, who)
 }
 
 /// `who`'s balance on the ledger in force, or why there is none.
 pub fn account(who: &Principal) -> Result<GasAccount, String> {
-    Ok(account_on(&ledger()?, who))
+    account_on(&ledger()?, who)
 }
 
-pub(crate) fn credit(ledger: &Principal, who: &Principal, amount: u128) -> GasAccount {
+pub(crate) fn credit(ledger: &Principal, who: &Principal, amount: u128) -> Result<GasAccount, String> {
     BOOK.credit(ledger, who, amount)
 }
 
@@ -150,7 +152,7 @@ fn debit_for_withdrawal(ledger: &Principal, who: &Principal, amount: u128) -> Re
 }
 
 /// Give back a withdrawal the ledger refused: nothing left.
-fn undo_withdrawal(ledger: &Principal, who: &Principal, amount: u128) {
+fn undo_withdrawal(ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
     BOOK.undo_withdrawal(ledger, who, amount)
 }
 
@@ -160,7 +162,7 @@ pub(crate) fn save_totals(ledger: &Principal, t: &GasTotals) {
     BOOK.save_totals(ledger, t)
 }
 
-pub fn holds() -> Vec<GasHold> {
+pub fn holds() -> Result<Vec<GasHold>, String> {
     BOOK.holds()
 }
 
@@ -183,25 +185,25 @@ pub fn hold_amount(gas_limit: u64, max_fee: u128) -> u128 {
 /// The holds on `ledger` whose transaction is signed and named, made
 /// before `before_ns`: past their receipt polls (evm.rs). `who`'s come
 /// first, then the oldest.
-pub fn stale_holds(ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
+pub fn stale_holds(ledger: &Principal, who: &Principal, before_ns: u64) -> Result<Vec<GasHold>, String> {
     BOOK.stale_holds(ledger, who, before_ns)
 }
 
 /// Name the signed transaction a hold is for, and what it was signed as,
 /// before it is broadcast, so its receipt can find the hold.
-pub fn attach(hold_id: u64, tx_hash: &str, signed: SignedTx) {
+pub fn attach(hold_id: u64, tx_hash: &str, signed: SignedTx) -> Result<(), String> {
     BOOK.attach(hold_id, tx_hash, signed)
 }
 
 /// A send no provider can hold: its hold goes back whole.
-pub fn release(hold_id: u64) {
-    BOOK.release(hold_id);
+pub fn release(hold_id: u64) -> Result<(), String> {
+    BOOK.release(hold_id).map(|_| ())
 }
 
 /// The operators' release of a hold whose transaction never landed (it
 /// was dropped from every mempool), by the hold's id.
 pub fn release_hold(hold_id: u64) -> Result<GasHold, String> {
-    BOOK.release(hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))
+    BOOK.release(hold_id)?.ok_or_else(|| format!("no gas hold {hold_id}"))
 }
 
 /// The operators' settlement of a hold whose transaction landed but whose
@@ -214,23 +216,23 @@ pub fn settle_hold(hold_id: u64, gas_used: u128, effective_gas_price: u128) -> R
     BOOK.settle_hold(hold_id, gas_used, effective_gas_price)
 }
 
-pub fn totals(ledger: &Principal) -> GasTotals {
+pub fn totals(ledger: &Principal) -> Result<GasTotals, String> {
     BOOK.totals(ledger)
 }
 
 /// `who`'s most recent settled charges on the ledger in force, newest last.
 pub fn charges(who: &Principal) -> Result<Vec<GasCharge>, String> {
-    Ok(charges_on(&ledger()?, who))
+    charges_on(&ledger()?, who)
 }
 
-pub fn charges_on(ledger: &Principal, who: &Principal) -> Vec<GasCharge> {
+pub fn charges_on(ledger: &Principal, who: &Principal) -> Result<Vec<GasCharge>, String> {
     BOOK.charges(ledger, who)
 }
 
 /// Settle the transaction `tx_hash` on its receipt, if it holds any
 /// balance: charge what it cost and the markup, never more than its hold,
 /// and give the rest back. Once: a second receipt finds no hold.
-pub fn settle_tx(tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
+pub fn settle_tx(tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Result<Option<GasCharge>, String> {
     BOOK.settle_tx(tx_hash, gas_used, effective_gas_price)
 }
 
@@ -247,11 +249,11 @@ impl GasPayer for Payer {
         hold_amount(gas_limit, max_fee)
     }
 
-    fn available(&self, ledger: &Principal, who: &Principal) -> u128 {
-        account_on(ledger, who).available
+    fn available(&self, ledger: &Principal, who: &Principal) -> Result<u128, String> {
+        Ok(account_on(ledger, who)?.available)
     }
 
-    fn held(&self, ledger: &Principal) -> u128 {
+    fn held(&self, ledger: &Principal) -> Result<u128, String> {
         held_on(ledger)
     }
 
@@ -259,23 +261,23 @@ impl GasPayer for Payer {
         reserve(who, ledger, gas_limit, max_fee)
     }
 
-    fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) {
+    fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) -> Result<(), String> {
         attach(hold_id, tx_hash, signed)
     }
 
-    fn release(&self, hold_id: u64) {
+    fn release(&self, hold_id: u64) -> Result<(), String> {
         release(hold_id)
     }
 
-    fn holds(&self) -> Vec<GasHold> {
+    fn holds(&self) -> Result<Vec<GasHold>, String> {
         holds()
     }
 
-    fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
+    fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Result<Vec<GasHold>, String> {
         stale_holds(ledger, who, before_ns)
     }
 
-    fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
+    fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Result<Option<GasCharge>, String> {
         settle_tx(tx_hash, gas_used, effective_gas_price)
     }
 }
@@ -283,24 +285,27 @@ impl GasPayer for Payer {
 // --- what ic-git owes, and the surplus ---------------------------------------------------
 
 /// Every balance held on `ledger`, by principal.
-pub fn accounts_on(ledger: &Principal) -> Vec<(Principal, GasAccount)> {
+pub fn accounts_on(ledger: &Principal) -> Result<Vec<(Principal, GasAccount)>, String> {
     BOOK.accounts(ledger)
 }
 
 /// What of ic-git's balance on `ledger` is the tenants': every balance,
 /// available or held; every withdrawal debited and not yet known to be
 /// sent; and every deposit that may have been pulled and is not yet
-/// credited. It errs high, so that a refill never spends a tenant's.
-pub fn owed_on(ledger: &Principal) -> u128 {
-    let held = accounts_on(ledger)
+/// credited. It errs high, so that a refill never spends a tenant's. A
+/// balance or a list of transfers that cannot be read is an error, not a
+/// part left out: until 2026-12 it counted as nothing owed, and a refill
+/// could then have spent it.
+pub fn owed_on(ledger: &Principal) -> Result<u128, String> {
+    let held = accounts_on(ledger)?
         .iter()
         .fold(0u128, |s, (_, a)| s.saturating_add(a.available).saturating_add(a.reserved));
-    let pending = pending()
+    let pending = pending()?
         .iter()
         .filter(|p| p.ledger == *ledger && (p.direction == GasDirection::Withdrawal || p.uncertain || p.in_flight))
         .fold(0u128, |s, p| s.saturating_add(p.amount));
-    let failed = failed().iter().filter(|f| f.ledger == *ledger).fold(0u128, |s, f| s.saturating_add(f.amount));
-    held.saturating_add(pending).saturating_add(failed)
+    let failed = failed()?.iter().filter(|f| f.ledger == *ledger).fold(0u128, |s, f| s.saturating_add(f.amount));
+    Ok(held.saturating_add(pending).saturating_add(failed))
 }
 
 /// Credit the markup's surplus on the ledger in force back to the balances
@@ -314,7 +319,7 @@ pub fn credit_surplus() -> Result<u128, String> {
     if let Some(why) = crate::refill::busy(&ledger) {
         return Err(format!("{why}, so what refilling costs is not known yet; credit the surplus once it is"));
     }
-    Ok(BOOK.credit_surplus(&ledger))
+    BOOK.credit_surplus(&ledger)
 }
 
 // --- the float ---------------------------------------------------------------------
@@ -323,7 +328,7 @@ pub fn credit_surplus() -> Result<u128, String> {
 // below and the margin.
 
 /// What all open holds on `ledger` come to.
-pub fn held_on(ledger: &Principal) -> u128 {
+pub fn held_on(ledger: &Principal) -> Result<u128, String> {
     BOOK.held(ledger)
 }
 
@@ -441,11 +446,11 @@ const JOURNAL: Journal<PendingGasTransfer> = Journal::new(
     SETTLED_KEEP,
 );
 
-pub fn pending() -> Vec<PendingGasTransfer> {
+pub fn pending() -> Result<Vec<PendingGasTransfer>, String> {
     JOURNAL.pending()
 }
 
-pub fn failed() -> Vec<FailedGasTransfer> {
+pub fn failed() -> Result<Vec<FailedGasTransfer>, String> {
     JOURNAL.failed()
 }
 
@@ -500,7 +505,7 @@ fn not_while_reading() -> Result<(), String> {
 /// Start an attempt on transfer `id`, before its ledger call: one whose
 /// earlier attempt never handled its reply is uncertain from here on.
 fn begin_attempt(id: u64) -> Result<PendingGasTransfer, String> {
-    JOURNAL.begin_attempt(id).ok_or_else(|| format!("no pending gas transfer {id}"))
+    JOURNAL.begin_attempt(id)?.ok_or_else(|| format!("no pending gas transfer {id}"))
 }
 
 /// Settle failed transfer `id` (operators), once its ledger shows whether
@@ -509,33 +514,46 @@ fn begin_attempt(id: u64) -> Result<PendingGasTransfer, String> {
 /// withdrawal that did not is given back; a deposit that did not, or a
 /// withdrawal that did, only leaves the list, its balance already right.
 /// Either way it is settled from then on, so `finish_gas_transfer(id)`
-/// reports the balance. Returns the account it is for.
+/// reports the balance. Returns the account it is for. The balance and the
+/// settled ids it writes are read before the transfer leaves the failed
+/// list: if either cannot be read it stays there, and nothing is booked.
 pub fn resolve_failed(id: u64, happened: bool) -> Result<GasAccount, String> {
-    let f = JOURNAL.take_failed(id).ok_or_else(|| format!("no failed gas transfer {id}"))?;
+    let f = JOURNAL.failed()?.into_iter().find(|f| f.id == id).ok_or_else(|| format!("no failed gas transfer {id}"))?;
+    account_on(&f.ledger, &f.who)?;
+    JOURNAL.settled(id)?;
+    JOURNAL.take_failed(id)?;
     match (f.direction, happened) {
         (GasDirection::Deposit, true) => {
-            credit(&f.ledger, &f.who, f.amount);
+            credit(&f.ledger, &f.who, f.amount)?;
         }
-        (GasDirection::Withdrawal, false) => undo_withdrawal(&f.ledger, &f.who, f.amount),
+        (GasDirection::Withdrawal, false) => undo_withdrawal(&f.ledger, &f.who, f.amount)?,
         _ => {}
     }
-    JOURNAL.record_settled(Settled { id: f.id, who: f.who, ledger: f.ledger });
-    Ok(account_on(&f.ledger, &f.who))
+    JOURNAL.record_settled(Settled { id: f.id, who: f.who, ledger: f.ledger })?;
+    account_on(&f.ledger, &f.who)
 }
 
 // --- outcomes -------------------------------------------------------------------------
 
-/// Settle transfer `id` on its outcome; returns the balance it leaves.
+/// Settle transfer `id` on its outcome; returns the balance it leaves. The
+/// balance the outcome books to is read before the transfer leaves the
+/// pending list: one that cannot be read leaves it pending, marked as out
+/// (`in_flight`), so `finish_gas_transfer(id)` settles it by a replay once
+/// the balance reads again. A transfer taken first would have been dropped
+/// with its deposit not credited, or its refused withdrawal not given back.
 fn settle(id: u64, moved: Moved) -> Result<u128, String> {
-    match JOURNAL.resolve(id, moved) {
+    if let Some(p) = JOURNAL.get(id)? {
+        account_on(&p.ledger, &p.who).map_err(|e| format!("{e}; gas transfer {id} stays pending, finish_gas_transfer({id}) once that is put right"))?;
+    }
+    match JOURNAL.resolve(id, moved)? {
         Resolution::Happened(p) => Ok(match p.direction {
-            GasDirection::Deposit => credit(&p.ledger, &p.who, p.amount).available,
+            GasDirection::Deposit => credit(&p.ledger, &p.who, p.amount)?.available,
             GasDirection::Withdrawal => {
                 count_withdrawn(&p.ledger, p.amount);
-                account_on(&p.ledger, &p.who).available
+                account_on(&p.ledger, &p.who)?.available
             }
         }),
-        Resolution::AlreadySettled(s) => Ok(account_on(&s.ledger, &s.who).available),
+        Resolution::AlreadySettled(s) => Ok(account_on(&s.ledger, &s.who)?.available),
         Resolution::Missing => Err(format!("no pending gas transfer {id}")),
         Resolution::RefusedUncertain(e) => Err(format!(
             "{e}; an earlier attempt's outcome is unknown, so this refusal does not show that \
@@ -544,7 +562,7 @@ fn settle(id: u64, moved: Moved) -> Result<u128, String> {
         )),
         Resolution::Refused(p, e) => {
             if let Some(p) = p.filter(|p| p.direction == GasDirection::Withdrawal) {
-                undo_withdrawal(&p.ledger, &p.who, p.amount);
+                undo_withdrawal(&p.ledger, &p.who, p.amount)?;
             }
             Err(e)
         }
@@ -630,7 +648,7 @@ pub async fn deposit(who: Principal, amount: u128) -> Result<u128, String> {
     if amount < least {
         return Err(format!("deposit at least {} ({MIN_DEPOSIT_FEES} ledger fees)", amount_text(&ledger, least)));
     }
-    let id = JOURNAL.next_id();
+    let id = JOURNAL.next_id()?;
     JOURNAL.add(PendingGasTransfer {
         id,
         direction: GasDirection::Deposit,
@@ -642,7 +660,7 @@ pub async fn deposit(who: Principal, amount: u128) -> Result<u128, String> {
         last_error: None,
         uncertain: false,
         in_flight: false,
-    });
+    })?;
     advance(id).await
 }
 
@@ -660,10 +678,13 @@ pub async fn withdraw(who: Principal, amount: u128) -> Result<u128, String> {
     // After the last await before the ledger call, so the call is out
     // before a balance read begins or not sent during one.
     not_while_reading()?;
+    // The journal is read before the debit: one that cannot record the
+    // transfer refuses it with the balance untouched.
+    JOURNAL.pending()?;
+    let id = JOURNAL.next_id()?;
     // Debited before anything moves: the balance cannot be spent twice
     // while the transfer is out.
     debit_for_withdrawal(&ledger, &who, amount)?;
-    let id = JOURNAL.next_id();
     JOURNAL.add(PendingGasTransfer {
         id,
         direction: GasDirection::Withdrawal,
@@ -675,14 +696,14 @@ pub async fn withdraw(who: Principal, amount: u128) -> Result<u128, String> {
         last_error: None,
         uncertain: false,
         in_flight: false,
-    });
+    })?;
     advance(id).await
 }
 
 /// Replay pending transfer `id` whose outcome was unknown. For the one it
 /// is for, or an operator. Returns that principal's balance available.
 pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u128, String> {
-    match JOURNAL.get(id) {
+    match JOURNAL.get(id)? {
         Some(p) if p.who == caller || operator => {
             if p.direction == GasDirection::Withdrawal {
                 not_while_reading()?;
@@ -690,17 +711,18 @@ pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u128, 
             advance(id).await
         }
         Some(_) => Err("only the one this gas transfer is for, or an operator, may finish it".into()),
-        None => match JOURNAL.settled(id) {
-            Some(s) if s.who == caller || operator => Ok(account_on(&s.ledger, &s.who).available),
+        None => match JOURNAL.settled(id)? {
+            Some(s) if s.who == caller || operator => Ok(account_on(&s.ledger, &s.who)?.available),
             _ => Err(format!("no pending gas transfer {id}")),
         },
     }
 }
 
 /// Is transfer `id` one for `who`, pending or settled? What
-/// `finish_gas_transfer` asks of a caller who is no operator.
+/// `finish_gas_transfer` asks of a caller who is no operator. No one is
+/// party to a transfer in a list that cannot be read.
 pub fn is_party(id: u64, who: &Principal) -> bool {
-    JOURNAL.get(id).is_some_and(|p| p.who == *who) || JOURNAL.settled(id).is_some_and(|s| s.who == *who)
+    JOURNAL.get(id).is_ok_and(|p| p.is_some_and(|p| p.who == *who)) || JOURNAL.settled(id).is_ok_and(|s| s.is_some_and(|s| s.who == *who))
 }
 
 #[cfg(test)]
@@ -725,7 +747,7 @@ mod tests {
     }
 
     fn pend(id: u64, direction: GasDirection, who: Principal, amount: u128) {
-        JOURNAL.add(PendingGasTransfer { id, direction, who, amount, fee: 7, ledger: ck(), at_ns: 0, last_error: None, uncertain: false, in_flight: false });
+        JOURNAL.add(PendingGasTransfer { id, direction, who, amount, fee: 7, ledger: ck(), at_ns: 0, last_error: None, uncertain: false, in_flight: false }).unwrap();
     }
 
     /// Pinned by what the ledgers answer on mainnet (icrc1_symbol).
@@ -762,10 +784,10 @@ mod tests {
     fn a_balance_is_per_ledger_and_holds_more_than_u64() {
         let who = p(11);
         let big = u64::MAX as u128 * 3;
-        credit(&ck(), &who, big);
-        assert_eq!(account_on(&ck(), &who).available, big);
-        assert_eq!(account_on(&p(91), &who).available, 0);
-        assert_eq!(account_on(&p(91), &who).ledger, p(91));
+        credit(&ck(), &who, big).unwrap();
+        assert_eq!(account_on(&ck(), &who).unwrap().available, big);
+        assert_eq!(account_on(&p(91), &who).unwrap().available, 0);
+        assert_eq!(account_on(&p(91), &who).unwrap().ledger, p(91));
     }
 
     #[test]
@@ -774,7 +796,7 @@ mod tests {
         pend(100, GasDirection::Deposit, who, 5_000);
         assert_eq!(settle(100, block()), Ok(5_000));
         assert_eq!(settle(100, block()), Ok(5_000), "a second settlement credits nothing");
-        assert_eq!(account_on(&ck(), &who).deposited, 5_000);
+        assert_eq!(account_on(&ck(), &who).unwrap().deposited, 5_000);
         assert!(is_party(100, &who));
         assert!(!is_party(100, &p(13)));
         assert!(futures::executor::block_on(finish(p(13), false, 100)).is_err());
@@ -784,16 +806,16 @@ mod tests {
     #[test]
     fn a_refused_withdrawal_gives_the_amount_back_and_a_sent_one_keeps_it_out() {
         let who = p(14);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         debit_for_withdrawal(&ck(), &who, 600).unwrap();
         pend(200, GasDirection::Withdrawal, who, 600);
         assert!(settle(200, Moved::Refused("BadFee".into())).is_err());
-        let a = account_on(&ck(), &who);
+        let a = account_on(&ck(), &who).unwrap();
         assert_eq!((a.available, a.withdrawn), (1_000, 0));
         debit_for_withdrawal(&ck(), &who, 600).unwrap();
         pend(201, GasDirection::Withdrawal, who, 600);
         assert_eq!(settle(201, block()), Ok(400));
-        let a = account_on(&ck(), &who);
+        let a = account_on(&ck(), &who).unwrap();
         assert_eq!((a.available, a.withdrawn), (400, 600));
         assert!(debit_for_withdrawal(&ck(), &who, 401).unwrap_err().contains("less than"));
     }
@@ -803,11 +825,11 @@ mod tests {
         let who = p(15);
         pend(300, GasDirection::Deposit, who, 9);
         assert!(settle(300, Moved::Unknown("timeout".into())).unwrap_err().contains("finish_gas_transfer(300)"));
-        assert_eq!(JOURNAL.get(300).unwrap().last_error.as_deref(), Some("timeout"));
+        assert_eq!(JOURNAL.get(300).unwrap().unwrap().last_error.as_deref(), Some("timeout"));
         assert!(settle(300, Moved::Lost("too old".into())).unwrap_err().contains("failed_gas_transfers"));
-        assert!(JOURNAL.get(300).is_none());
-        assert!(failed().iter().any(|f| f.id == 300 && f.who == who));
-        assert_eq!(account_on(&ck(), &who).available, 0);
+        assert!(JOURNAL.get(300).unwrap().is_none());
+        assert!(failed().unwrap().iter().any(|f| f.id == 300 && f.who == who));
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 0);
     }
 
     /// After an unknown outcome, a refused replay gives nothing back: the
@@ -815,24 +837,24 @@ mod tests {
     #[test]
     fn a_refusal_after_an_unknown_outcome_settles_nothing() {
         let who = p(17);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         debit_for_withdrawal(&ck(), &who, 600).unwrap();
         pend(500, GasDirection::Withdrawal, who, 600);
         settle(500, Moved::Unknown("reply lost".into())).unwrap_err();
         let e = settle(500, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
-        let still = JOURNAL.get(500).unwrap();
+        let still = JOURNAL.get(500).unwrap().unwrap();
         assert!(still.uncertain);
         assert_eq!(still.last_error.as_deref(), Some("TemporarilyUnavailable"));
-        assert_eq!(account_on(&ck(), &who).available, 400, "nothing given back");
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 400, "nothing given back");
         // The replay that finds the first transfer settles it.
         assert_eq!(settle(500, block()), Ok(400));
-        assert!(JOURNAL.get(500).is_none());
+        assert!(JOURNAL.get(500).unwrap().is_none());
         // A deposit likewise: a refusal after an unknown credits nothing and drops nothing.
         pend(501, GasDirection::Deposit, who, 50);
         settle(501, Moved::Unknown("reply lost".into())).unwrap_err();
         settle(501, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
-        assert!(JOURNAL.get(501).is_some());
+        assert!(JOURNAL.get(501).unwrap().is_some());
         assert_eq!(settle(501, block()), Ok(450));
     }
 
@@ -843,13 +865,13 @@ mod tests {
     #[test]
     fn only_a_settled_withdrawal_counts_by_its_amount_on_its_ledger() {
         let who = p(44);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         let w = withdrawn(&ck());
         // A deposit with no allowance: added, attempted, refused.
         pend(610, GasDirection::Deposit, who, 100);
         begin_attempt(610).unwrap();
         settle(610, Moved::Refused("InsufficientAllowance".into())).unwrap_err();
-        assert!(JOURNAL.get(610).is_none());
+        assert!(JOURNAL.get(610).unwrap().is_none());
         // A deposit that lands.
         pend(611, GasDirection::Deposit, who, 100);
         begin_attempt(611).unwrap();
@@ -875,9 +897,9 @@ mod tests {
         assert_eq!(withdrawn(&ck()), w + 100);
         // One on another ledger counts there, not here.
         let other = p(90);
-        credit(&other, &who, 500);
+        credit(&other, &who, 500).unwrap();
         debit_for_withdrawal(&other, &who, 500).unwrap();
-        JOURNAL.add(PendingGasTransfer { id: 615, direction: GasDirection::Withdrawal, who, amount: 500, fee: 7, ledger: other, at_ns: 0, last_error: None, uncertain: false, in_flight: false });
+        JOURNAL.add(PendingGasTransfer { id: 615, direction: GasDirection::Withdrawal, who, amount: 500, fee: 7, ledger: other, at_ns: 0, last_error: None, uncertain: false, in_flight: false }).unwrap();
         settle(615, block()).unwrap();
         assert_eq!((withdrawn(&ck()), withdrawn(&other)), (w + 100, 500));
     }
@@ -887,13 +909,13 @@ mod tests {
     #[test]
     fn no_withdrawal_goes_out_while_the_balance_is_read() {
         let who = p(46);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         debit_for_withdrawal(&ck(), &who, 100).unwrap();
         pend(620, GasDirection::Withdrawal, who, 100);
         let reading = start_reading();
         let e = futures::executor::block_on(finish(who, false, 620)).unwrap_err();
         assert!(e.contains("reading its gas ledger balance"), "{e}");
-        let still = JOURNAL.get(620).unwrap();
+        let still = JOURNAL.get(620).unwrap().unwrap();
         assert!(!still.in_flight && !still.uncertain, "no attempt was made");
         assert!(not_while_reading().is_err());
         drop(reading);
@@ -906,7 +928,7 @@ mod tests {
     #[test]
     fn an_attempt_cut_off_before_its_reply_leaves_the_transfer_uncertain() {
         let who = p(18);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         debit_for_withdrawal(&ck(), &who, 600).unwrap();
         pend(600, GasDirection::Withdrawal, who, 600);
         let first = begin_attempt(600).unwrap();
@@ -916,15 +938,15 @@ mod tests {
         assert!(next.uncertain, "{next:?}");
         let e = settle(600, Moved::Refused("BadFee".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
-        assert_eq!(account_on(&ck(), &who).available, 400, "the withdrawal is not given back");
-        assert!(!JOURNAL.get(600).unwrap().in_flight, "its reply was handled");
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 400, "the withdrawal is not given back");
+        assert!(!JOURNAL.get(600).unwrap().unwrap().in_flight, "its reply was handled");
         // A first attempt refused outright is given back, as before.
         debit_for_withdrawal(&ck(), &who, 100).unwrap();
         pend(601, GasDirection::Withdrawal, who, 100);
         begin_attempt(601).unwrap();
         settle(601, Moved::Refused("BadFee".into())).unwrap_err();
-        assert!(JOURNAL.get(601).is_none());
-        assert_eq!(account_on(&ck(), &who).available, 400);
+        assert!(JOURNAL.get(601).unwrap().is_none());
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 400);
     }
 
     /// The ledger a send holds gas in is the one for the chain it signs
@@ -943,19 +965,19 @@ mod tests {
     #[test]
     fn what_is_owed_counts_every_balance_and_every_doubtful_transfer() {
         let l = p(140);
-        credit(&l, &p(41), 1_000);
-        credit(&l, &p(42), 500);
+        credit(&l, &p(41), 1_000).unwrap();
+        credit(&l, &p(42), 500).unwrap();
         let h = reserve(&p(42), l, 100, 1).unwrap();
-        assert_eq!(owed_on(&l), 1_500, "a hold is still owed");
+        assert_eq!(owed_on(&l).unwrap(), 1_500, "a hold is still owed");
         let mk = |id, direction, uncertain| PendingGasTransfer { id, direction, who: p(43), amount: 70, fee: 1, ledger: l, at_ns: 0, last_error: None, uncertain, in_flight: false };
-        JOURNAL.add(mk(9_140_001, GasDirection::Withdrawal, false));
-        JOURNAL.add(mk(9_140_002, GasDirection::Deposit, false));
-        JOURNAL.add(mk(9_140_003, GasDirection::Deposit, true));
-        assert_eq!(owed_on(&l), 1_500 + 70 + 70, "a deposit not yet pulled is not");
+        JOURNAL.add(mk(9_140_001, GasDirection::Withdrawal, false)).unwrap();
+        JOURNAL.add(mk(9_140_002, GasDirection::Deposit, false)).unwrap();
+        JOURNAL.add(mk(9_140_003, GasDirection::Deposit, true)).unwrap();
+        assert_eq!(owed_on(&l).unwrap(), 1_500 + 70 + 70, "a deposit not yet pulled is not");
         for id in [9_140_001, 9_140_002, 9_140_003] {
-            JOURNAL.take(id);
+            JOURNAL.take(id).unwrap();
         }
-        release(h.id);
+        release(h.id).unwrap();
     }
 
     #[test]
@@ -974,48 +996,48 @@ mod tests {
     fn a_transaction_reserves_its_most_and_is_charged_what_it_used() {
         let l = p(130);
         let who = p(30);
-        credit(&l, &who, 10_000_000);
+        credit(&l, &who, 10_000_000).unwrap();
         let h = reserve(&who, l, 100_000, 50).unwrap();
         // The rate the hold took, as the pricing table may change under a
         // test running beside this one.
         let bps = h.markup_bps;
         let most = 5_000_000 + markup_of(5_000_000, bps);
         assert_eq!(h.amount, most);
-        let a = account_on(&l, &who);
+        let a = account_on(&l, &who).unwrap();
         assert_eq!((a.available, a.reserved), (10_000_000 - most, most));
-        attach(h.id, "0xABCD", signed_as(1));
-        let c = settle_tx("0xabcd", 60_000, 40).unwrap();
+        attach(h.id, "0xABCD", signed_as(1)).unwrap();
+        let c = settle_tx("0xabcd", 60_000, 40).unwrap().unwrap();
         assert_eq!((c.cost, c.markup), (2_400_000, markup_of(2_400_000, bps)));
-        let a = account_on(&l, &who);
+        let a = account_on(&l, &who).unwrap();
         assert_eq!(a.reserved, 0);
         assert_eq!(a.available, 10_000_000 - c.cost - c.markup);
         assert_eq!((a.spent, a.markup), (c.cost, c.markup));
-        assert!(settle_tx("0xabcd", 60_000, 40).is_none(), "settled once");
-        assert_eq!(charges_on(&l, &who), vec![c.clone()]);
-        assert_eq!(totals(&l).spent, c.cost);
+        assert!(settle_tx("0xabcd", 60_000, 40).unwrap().is_none(), "settled once");
+        assert_eq!(charges_on(&l, &who).unwrap(), vec![c.clone()]);
+        assert_eq!(totals(&l).unwrap().spent, c.cost);
     }
 
     #[test]
     fn a_short_balance_reserves_nothing_and_a_release_gives_it_all_back() {
         let l = p(131);
         let who = p(31);
-        credit(&l, &who, 1_000);
+        credit(&l, &who, 1_000).unwrap();
         let e = reserve(&who, l, 21_000, 1).unwrap_err();
         assert!(e.contains("deposit with deposit_gas"), "{e}");
-        assert_eq!(account_on(&l, &who).reserved, 0);
-        assert!(holds().iter().all(|h| h.who != who));
-        credit(&l, &who, 100_000);
+        assert_eq!(account_on(&l, &who).unwrap().reserved, 0);
+        assert!(holds().unwrap().iter().all(|h| h.who != who));
+        credit(&l, &who, 100_000).unwrap();
         let h = reserve(&who, l, 21_000, 1).unwrap();
-        release(h.id);
-        let a = account_on(&l, &who);
+        release(h.id).unwrap();
+        let a = account_on(&l, &who).unwrap();
         assert_eq!((a.available, a.reserved), (101_000, 0));
         // The operators' release, for a transaction that never landed.
         let h = reserve(&who, l, 21_000, 1).unwrap();
-        attach(h.id, "0x01", signed_as(1));
+        attach(h.id, "0x01", signed_as(1)).unwrap();
         assert_eq!(release_hold(h.id).unwrap().id, h.id);
         assert!(release_hold(h.id).is_err());
-        assert!(settle_tx("0x01", 1, 1).is_none(), "nothing left to settle");
-        assert_eq!(account_on(&l, &who).available, 101_000);
+        assert!(settle_tx("0x01", 1, 1).unwrap().is_none(), "nothing left to settle");
+        assert_eq!(account_on(&l, &who).unwrap().available, 101_000);
     }
 
     /// A hold is looked at again past its receipt polls only: one that
@@ -1026,13 +1048,13 @@ mod tests {
     fn the_stale_holds_are_the_payers_first_then_the_oldest() {
         let l = p(135);
         let (me, other) = (p(35), p(36));
-        credit(&l, &me, 1_000_000);
-        credit(&l, &other, 1_000_000);
+        credit(&l, &me, 1_000_000).unwrap();
+        credit(&l, &other, 1_000_000).unwrap();
         let held = |who: &Principal, ns: u64, tx: Option<&str>| {
             crate::clock::set_test_now(ns);
             let h = reserve(who, l, 1_000, 1).unwrap();
             if let Some(tx) = tx {
-                attach(h.id, tx, signed_as(ns));
+                attach(h.id, tx, signed_as(ns)).unwrap();
             }
             h.id
         };
@@ -1042,10 +1064,10 @@ mod tests {
         let o2 = held(&other, 3_000, Some("0x03"));
         held(&me, 9_000, Some("0x04"));
         let ids = |v: Vec<GasHold>| v.into_iter().map(|h| h.id).collect::<Vec<_>>();
-        assert_eq!(ids(stale_holds(&l, &me, 5_000)), vec![m1, o1, o2], "unsigned and fresh ones left out");
-        assert_eq!(ids(stale_holds(&l, &other, 5_000)), vec![o1, o2, m1]);
-        assert!(stale_holds(&p(136), &me, 5_000).is_empty(), "another ledger's");
-        let h = holds().into_iter().find(|h| h.id == m1).unwrap();
+        assert_eq!(ids(stale_holds(&l, &me, 5_000).unwrap()), vec![m1, o1, o2], "unsigned and fresh ones left out");
+        assert_eq!(ids(stale_holds(&l, &other, 5_000).unwrap()), vec![o1, o2, m1]);
+        assert!(stale_holds(&p(136), &me, 5_000).unwrap().is_empty(), "another ledger's");
+        let h = holds().unwrap().into_iter().find(|h| h.id == m1).unwrap();
         assert_eq!(h.signed, Some(signed_as(2_000)), "what it was signed as, kept with its hash");
     }
 
@@ -1056,7 +1078,7 @@ mod tests {
     #[test]
     fn the_operators_settle_a_failed_transfer_by_what_the_ledger_shows() {
         let who = p(37);
-        credit(&ck(), &who, 1_000);
+        credit(&ck(), &who, 1_000).unwrap();
         let lose = |id: u64, direction: GasDirection, amount: u128| {
             if direction == GasDirection::Withdrawal {
                 debit_for_withdrawal(&ck(), &who, amount).unwrap();
@@ -1068,15 +1090,15 @@ mod tests {
         lose(702, GasDirection::Deposit, 200);
         lose(703, GasDirection::Withdrawal, 300);
         lose(704, GasDirection::Withdrawal, 400);
-        assert_eq!(failed().len(), 4);
-        assert_eq!(account_on(&ck(), &who).available, 300);
-        let owed = owed_on(&ck());
+        assert_eq!(failed().unwrap().len(), 4);
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 300);
+        let owed = owed_on(&ck()).unwrap();
         assert_eq!(resolve_failed(701, true).unwrap().available, 400, "a deposit that happened is credited");
         assert_eq!(resolve_failed(702, false).unwrap().available, 400, "one that did not credits nothing");
         assert_eq!(resolve_failed(703, false).unwrap().available, 700, "a withdrawal that did not is given back");
         assert_eq!(resolve_failed(704, true).unwrap().available, 700, "one that did stays out");
-        assert!(failed().is_empty());
-        assert_eq!(owed_on(&ck()), owed - 200 - 400, "owed no more: what never came in, and what went out");
+        assert!(failed().unwrap().is_empty());
+        assert_eq!(owed_on(&ck()).unwrap(), owed - 200 - 400, "owed no more: what never came in, and what went out");
         assert!(resolve_failed(701, true).unwrap_err().contains("no failed gas transfer 701"), "once");
         assert_eq!(futures::executor::block_on(finish(who, false, 703)), Ok(700));
     }
@@ -1088,12 +1110,12 @@ mod tests {
     fn no_settlement_charges_more_than_its_hold() {
         let l = p(132);
         let who = p(32);
-        credit(&l, &who, 1_000_000);
+        credit(&l, &who, 1_000_000).unwrap();
         let h = reserve(&who, l, 21_000, 10).unwrap();
-        attach(h.id, "0x02", signed_as(2));
-        let c = settle_tx("0x02", 21_000, u128::MAX).unwrap();
+        attach(h.id, "0x02", signed_as(2)).unwrap();
+        let c = settle_tx("0x02", 21_000, u128::MAX).unwrap().unwrap();
         assert_eq!(c.cost + c.markup, h.amount);
-        let a = account_on(&l, &who);
+        let a = account_on(&l, &who).unwrap();
         assert_eq!((a.available, a.reserved), (1_000_000 - h.amount, 0));
     }
 
@@ -1106,24 +1128,24 @@ mod tests {
     fn the_operators_settle_a_hold_whose_receipt_cannot_be_read() {
         let l = p(133);
         let who = p(33);
-        credit(&l, &who, 10_000_000);
+        credit(&l, &who, 10_000_000).unwrap();
         let h = reserve(&who, l, 100_000, 50).unwrap();
         let bps = h.markup_bps;
         let e = settle_hold(h.id, 60_000, 40).unwrap_err();
         assert!(e.contains("names no transaction"), "nothing was sent: {e}");
-        attach(h.id, "0xBEEF", signed_as(5));
+        attach(h.id, "0xBEEF", signed_as(5)).unwrap();
         let c = settle_hold(h.id, 60_000, 40).unwrap();
         assert_eq!((c.tx_hash.as_str(), c.cost, c.markup), ("0xbeef", 2_400_000, markup_of(2_400_000, bps)));
-        let a = account_on(&l, &who);
+        let a = account_on(&l, &who).unwrap();
         assert_eq!((a.available, a.reserved), (10_000_000 - c.cost - c.markup, 0));
         assert_eq!((a.spent, a.markup), (c.cost, c.markup));
         assert!(settle_hold(h.id, 60_000, 40).unwrap_err().contains(&format!("no gas hold {}", h.id)), "once");
-        assert!(settle_tx("0xbeef", 60_000, 40).is_none(), "a receipt read later finds nothing to settle");
-        assert_eq!(charges_on(&l, &who), vec![c.clone()]);
-        assert_eq!(totals(&l).spent, c.cost);
+        assert!(settle_tx("0xbeef", 60_000, 40).unwrap().is_none(), "a receipt read later finds nothing to settle");
+        assert_eq!(charges_on(&l, &who).unwrap(), vec![c.clone()]);
+        assert_eq!(totals(&l).unwrap().spent, c.cost);
         // Never more than the hold, as for a receipt.
         let h = reserve(&who, l, 21_000, 10).unwrap();
-        attach(h.id, "0xBEF0", signed_as(6));
+        attach(h.id, "0xBEF0", signed_as(6)).unwrap();
         let c = settle_hold(h.id, 21_000, u128::MAX).unwrap();
         assert_eq!(c.cost + c.markup, h.amount);
     }
@@ -1142,8 +1164,77 @@ mod tests {
     fn a_balance_round_trips_through_storage() {
         let a = GasAccount { ledger: ck(), available: u128::MAX, deposited: 1, withdrawn: 2, created_ns: 3, reserved: 4, spent: 5, markup: 6, credited: 7 };
         crate::kv::set_json(&format!("gas:account:{CKSEPOLIAETH_LEDGER}:{}", p(16).to_text()), &a);
-        assert_eq!(account_on(&ck(), &p(16)), a);
+        assert_eq!(account_on(&ck(), &p(16)).unwrap(), a);
         let bytes = candid::encode_one(&a).unwrap();
         assert_eq!(candid::decode_one::<GasAccount>(&bytes).unwrap(), a);
+    }
+
+    /// A balance that does not decode (until 2026-12 read as an empty one)
+    /// refuses the outcome that would book to it, and the transfer stays
+    /// where it is: a deposit that happened is not dropped uncredited, nor
+    /// a refused withdrawal dropped without its amount given back.
+    #[test]
+    fn a_transfer_is_not_settled_onto_a_balance_that_does_not_decode() {
+        let who = p(160);
+        credit(&ck(), &who, 1_000).unwrap();
+        debit_for_withdrawal(&ck(), &who, 600).unwrap();
+        pend(9_160_001, GasDirection::Deposit, who, 50);
+        pend(9_160_002, GasDirection::Withdrawal, who, 600);
+        pend(9_160_003, GasDirection::Deposit, who, 70);
+        settle(9_160_003, Moved::Lost("too old".into())).unwrap_err();
+        let key = format!("gas:account:{}:{}", ck().to_text(), who.to_text());
+        let good = crate::kv::get_bytes(&key).unwrap();
+        crate::kv::set_bytes(&key, b"{".to_vec());
+        let e = settle(9_160_001, block()).unwrap_err();
+        assert!(e.contains(&key) && e.contains("does not decode") && e.contains("finish_gas_transfer(9160001)"), "{e}");
+        settle(9_160_002, Moved::Refused("BadFee".into())).unwrap_err();
+        assert!(resolve_failed(9_160_003, true).unwrap_err().contains(&key));
+        assert!(account_on(&ck(), &who).is_err() && Payer.available(&ck(), &who).is_err());
+        assert!(owed_on(&ck()).is_err(), "what is owed is not counted without it");
+        assert!(covers(&ck(), &who, 1).is_err() && reserve(&who, ck(), 1, 1).is_err());
+        assert_eq!(crate::kv::get_bytes(&key), Some(b"{".to_vec()), "nothing was written over it");
+        assert!(JOURNAL.get(9_160_001).unwrap().is_some() && JOURNAL.get(9_160_002).unwrap().is_some(), "both still pending");
+        assert!(failed().unwrap().iter().any(|f| f.id == 9_160_003), "and the failed one still listed");
+        // Put right, each is settled as its outcome says.
+        crate::kv::set_bytes(&key, good);
+        assert_eq!(settle(9_160_001, block()), Ok(450));
+        settle(9_160_002, Moved::Refused("BadFee".into())).unwrap_err();
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 1_050, "the refused withdrawal is given back");
+        assert_eq!(resolve_failed(9_160_003, true).unwrap().available, 1_120);
+    }
+
+    /// The transfers in flight that do not decode are a refusal wherever
+    /// they are read, never an empty list, and nothing is written over
+    /// them.
+    #[test]
+    fn transfers_that_do_not_decode_are_a_refusal_and_never_written_over() {
+        let who = p(161);
+        credit(&ck(), &who, 1_000).unwrap();
+        pend(9_161_001, GasDirection::Deposit, who, 50);
+        assert!(is_party(9_161_001, &who));
+        let good = crate::kv::get_bytes(PENDING_KEY).unwrap();
+        crate::kv::set_bytes(PENDING_KEY, b"[{\"id\":".to_vec());
+        let e = pending().unwrap_err();
+        assert!(e.contains("\"gas:pending\"") && e.contains("does not decode"), "{e}");
+        assert!(owed_on(&ck()).is_err());
+        assert!(settle(9_161_001, block()).is_err());
+        assert!(begin_attempt(9_161_001).unwrap_err().contains("gas:pending"));
+        assert!(!is_party(9_161_001, &who));
+        assert!(futures::executor::block_on(finish(who, true, 9_161_001)).unwrap_err().contains("gas:pending"));
+        assert_eq!(crate::kv::get_bytes(PENDING_KEY), Some(b"[{\"id\":".to_vec()));
+        assert_eq!(account_on(&ck(), &who).unwrap().available, 1_000, "nothing was credited on it");
+        crate::kv::set_bytes(PENDING_KEY, good);
+        assert_eq!(settle(9_161_001, block()), Ok(1_050));
+        // The failed list and the holds likewise.
+        crate::kv::set_bytes(FAILED_KEY, b"x".to_vec());
+        assert!(failed().is_err() && owed_on(&ck()).is_err() && resolve_failed(1, true).is_err());
+        crate::kv::remove(FAILED_KEY);
+        crate::kv::set_bytes("gas:holds", b"x".to_vec());
+        let e = holds().unwrap_err();
+        assert!(e.contains("\"gas:holds\""), "{e}");
+        assert!(held_on(&ck()).is_err() && Payer.held(&ck()).is_err() && Payer.holds().is_err());
+        assert!(reserve(&who, ck(), 1, 1).is_err() && release(1).is_err() && release_hold(1).is_err());
+        assert!(settle_tx("0x1", 1, 1).is_err() && settle_hold(1, 1, 1).is_err());
+        assert_eq!(crate::kv::get_bytes("gas:holds"), Some(b"x".to_vec()));
     }
 }

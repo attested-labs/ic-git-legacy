@@ -24,7 +24,7 @@ use ic_git_types::authority_side::PushCharge;
 use ic_git_types::git_side::{Cover, Standing, MAX_CHARGED_BYTES, MAX_CHARGED_READ};
 use ic_git_types::oid::{parse_oid, Oid};
 use ic_git_types::wire::MAX_JOB_BYTES;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use candid::{CandidType, Principal};
 use ic_dev_kit_rs::auth;
 use serde::{Deserialize, Serialize};
@@ -239,9 +239,9 @@ fn account(p: &Principal) -> Account {
 /// the cover spent though the balance is not, and refusing every push
 /// until the rounded balance next moved. A credit is a deposit of at
 /// least MIN_DEPOSIT, or a refund of a charge: either pays for the write
-/// many times over.
-fn save_account(p: &Principal, a: &Account) {
-    let was = account(p).balance;
+/// many times over. `was` is the balance the account was read with, by
+/// the caller that then changed it: nothing waits between the two.
+fn save_account(p: &Principal, was: u64, a: &Account) {
     crate::records::account_set(&p.to_text(), a);
     if Cover::rounded(was) != Cover::rounded(a.balance) || a.balance > was {
         crate::mirrors::mark_cover(p);
@@ -289,8 +289,13 @@ pub fn cover_of(p: &Principal) -> Cover {
 /// who pays is charged it. A git side that never answered a cover names
 /// nobody because it keeps no payers: its policy is not wrong for that.
 pub fn payer_named(repo: &str, named: Option<Principal>) {
-    let Some(m) = meta(repo) else { return };
-    let pays = payer(&m);
+    if let Some(m) = meta(repo) {
+        payer_named_in(repo, &m, named);
+    }
+}
+
+fn payer_named_in(repo: &str, m: &RepoMeta, named: Option<Principal>) {
+    let pays = payer(m);
     if pays == named || (named.is_none() && !crate::mirrors::covers_answered()) {
         return;
     }
@@ -329,27 +334,33 @@ pub fn check_deposit(attached: u128) -> Result<(), String> {
 /// Add cycles to a principal's balance.
 pub fn credit(p: &Principal, amount: u64) -> Account {
     let mut a = account(p);
+    let was = a.balance;
     if a.created_ns == 0 {
         a.created_ns = now_ns();
     }
     a.balance = a.balance.saturating_add(amount);
     a.deposited = a.deposited.saturating_add(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
     a
 }
 
 /// Take cycles from a principal's balance, refusing to overdraw.
 pub fn debit(p: &Principal, amount: u64, what: &str) -> Result<(), String> {
-    let mut a = account(p);
-    if a.balance < amount {
+    debit_account(p, account(p), amount, what)
+}
+
+/// `debit`, from the account as its caller just read it, for one that
+/// read the balance to decide what to take.
+fn debit_account(p: &Principal, mut a: Account, amount: u64, what: &str) -> Result<(), String> {
+    let was = a.balance;
+    if was < amount {
         return Err(format!(
-            "insufficient balance for {what}: need {amount} cycles, have {}",
-            a.balance
+            "insufficient balance for {what}: need {amount} cycles, have {was}"
         ));
     }
     a.balance -= amount;
     a.spent = a.spent.saturating_add(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
     Ok(())
 }
 
@@ -439,6 +450,29 @@ pub struct RepoMeta {
     pub pending_owner: Option<Principal>,
 }
 
+impl RepoMeta {
+    /// A repo as it is created: `owner`'s (or no one's, as a repo from
+    /// before tenancy), holding `label`, with nothing stored and rent
+    /// settled up to `now`, and every rule at its default.
+    pub fn new(owner: Option<Principal>, label: Option<String>, now: u64) -> RepoMeta {
+        RepoMeta {
+            owner,
+            members: Vec::new(),
+            storage_bytes: 0,
+            rent_paid_to_ns: now,
+            delinquent: false,
+            required_votes: 0,
+            app_canister: None,
+            created_ns: now,
+            require_signed_push: false,
+            governed: false,
+            proposals: Vec::new(),
+            label,
+            pending_owner: None,
+        }
+    }
+}
+
 pub fn meta(repo: &str) -> Option<RepoMeta> {
     crate::records::repo_meta_get(repo)
 }
@@ -448,14 +482,20 @@ pub fn meta(repo: &str) -> Option<RepoMeta> {
 /// `mirrors::flush` next; a flow that cannot (post_upgrade) leaves the
 /// marks to `mirrors::resume`.
 fn save_meta(repo: &str, m: &RepoMeta) {
-    let prev = meta(repo);
+    save_meta_over(repo, meta(repo).as_ref(), m);
+}
+
+/// `save_meta`, over the record as stored: `prev`, which the caller read
+/// in this message and nothing has written since.
+fn save_meta_over(repo: &str, prev: Option<&RepoMeta>, m: &RepoMeta) {
     crate::records::repo_meta_set(repo, m);
     // A repo's label is its own from its first record on (`label_holder`).
-    if let (None, Some(label)) = (&prev, &m.label) {
+    if let (None, Some(label)) = (prev, &m.label) {
         crate::kv::set_json(&label_key(label), &repo);
     }
+    index_people_and_app(repo, prev, m);
     let (push, votes, approvers) = mirrored(m);
-    let was = prev.as_ref().map(mirrored);
+    let was = prev.map(mirrored);
     if was.as_ref().map(|w| &w.0) != Some(&push) {
         crate::mirrors::mark(repo, Mirror::PushPolicy);
         // A new payer: the git side may never have heard what they cover.
@@ -468,6 +508,19 @@ fn save_meta(repo: &str, m: &RepoMeta) {
         crate::mirrors::mark(repo, Mirror::Approved);
         note_approved_set(repo, m);
     }
+}
+
+/// Save a record that differs from the stored one only in what it counts:
+/// the bytes stored and the rent clock. No mirror and no index reads
+/// either, so `save_meta` would read the stored record back and build
+/// what is mirrored of each to find them equal: this writes the record
+/// and nothing else. A push's charge and the rent tick save this way.
+fn save_counts(repo: &str, m: &RepoMeta) {
+    debug_assert!(
+        meta(repo).is_some_and(|was| mirrored(&was) == mirrored(m) && people(&was) == people(m) && was.app_canister == m.app_canister && was.label == m.label),
+        "save_counts of {repo} with more than its counts changed"
+    );
+    crate::records::repo_meta_set(repo, m);
 }
 
 // --- the git side's mirrors (mirror.rs) -----------------------------------------
@@ -513,8 +566,8 @@ pub fn payers() -> Vec<Principal> {
 /// repos they own are exempt from then on, or no longer, so their push
 /// policies name a payer no longer, or again. The retry writes them.
 pub fn operator_changed(p: &Principal) {
-    for (repo, m) in crate::records::repo_meta_all::<RepoMeta>() {
-        if m.owner.as_ref() == Some(p) {
+    for repo in repos_of(p) {
+        if meta(&repo).is_some_and(|m| m.owner.as_ref() == Some(p)) {
             crate::mirrors::mark(&repo, Mirror::PushPolicy);
         }
     }
@@ -700,12 +753,43 @@ pub fn deploy_started(repo: &str, commit_hex: &str) {
     }
 }
 
+/// A ballot was cast on the commit under `key`, and its ballots now
+/// reach the threshold or do not: it enters the approved set, stays in it
+/// as it entered, or leaves it. No other commit's standing moves by a
+/// ballot, so none is counted again; until 2026-12 each ballot read and
+/// tallied the ballots of every counted commit, up to two hundred lists.
+/// `cut`: the list of counted commits was cut to make room (`count_in`
+/// with standings), and a commit cut from it leaves the set, so the set
+/// is counted whole.
+fn note_ballot(repo: &str, m: &RepoMeta, key: &str, reached: bool, cut: bool) {
+    if cut {
+        return note_approved_set(repo, m);
+    }
+    // A repo with no record yet has one made from its ballots, this one
+    // among them.
+    let Some(mut set) = entered(repo, m) else {
+        crate::kv::remove(&entered_key(repo));
+        return;
+    };
+    let was = set.contains_key(key);
+    match reached {
+        true if !was => {
+            set.insert(key.to_string(), Entered { at_ns: now_ns(), deployed: None });
+        }
+        false if was => {
+            set.remove(key);
+        }
+        _ => return,
+    }
+    crate::kv::set_json(&entered_key(repo), &set);
+}
+
 // --- the commits whose ballots are counted ----------------------------------------
 //
 // Ballots are kept for as long as the repo is: who approved what is the
-// record. What they are counted for is the approved set, and every ballot
-// and every change of threshold or voters counts it again and sends it
-// whole. Until 2026-11 that was over every commit the repo had ever taken
+// record (but `kept_ballots`). What they are counted for is the approved
+// set, which a ballot moves its own commit in (`note_ballot`) and every
+// change of threshold or voters counts again, and which is sent whole. Until 2026-11 that was over every commit the repo had ever taken
 // a ballot on, so the work of one ballot grew with the repo's whole past,
 // and past some size would not fit in a message.
 //
@@ -807,8 +891,15 @@ pub fn push_policy_of(repo: &str) -> Option<crate::to_git::PushPolicy> {
 /// The repo's approved commits as the git side mirrors them (`None` inside
 /// when it requires no votes); `None` for a repo this side has no record
 /// of.
+///
+/// Read off the record of the set (`entered`), which every change of it
+/// writes: a ballot (`note_ballot`), and a change of the threshold or the
+/// voters (`note_approved_set`). So what the git side is sent is what a
+/// deploy is held to (`deploy_in_order`), one record. Until 2026-12 the
+/// set was counted again here from every counted commit's ballots, a
+/// second time in the message of each ballot.
 pub fn approved_of(repo: &str) -> Option<Option<Vec<String>>> {
-    meta(repo).map(|m| approved_keys(repo, &m))
+    meta(repo).map(|m| entered(repo, &m).map(|set| set.into_keys().collect()))
 }
 
 /// Does the repo exist? Every repo has metadata: the authority creates
@@ -831,21 +922,7 @@ fn existing(repo: &str) -> Result<RepoMeta, String> {
 pub fn test_repo(name: &str) {
     let label = ic_git_git::store::check_new_repo(name).ok();
     ic_git_git::store::create_repo(name).unwrap();
-    save_meta(name, &RepoMeta {
-        owner: None,
-        members: Vec::new(),
-        storage_bytes: 0,
-        rent_paid_to_ns: now_ns(),
-        delinquent: false,
-        required_votes: 0,
-        app_canister: None,
-        created_ns: 0,
-        require_signed_push: false,
-        governed: false,
-        proposals: Vec::new(),
-        label,
-        pending_owner: None,
-    });
+    save_meta(name, &RepoMeta { created_ns: 0, ..RepoMeta::new(None, label, now_ns()) });
     // Its mirrors, as create_repo's flush leaves them.
     futures::executor::block_on(crate::mirrors::flush(name));
 }
@@ -919,9 +996,10 @@ pub fn is_exempt(repo: &str) -> bool {
 /// `credit`, this does not count as a deposit.
 pub fn refund(p: &Principal, amount: u64) {
     let mut a = account(p);
+    let was = a.balance;
     a.balance = a.balance.saturating_add(amount);
     a.spent = a.spent.saturating_sub(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
 }
 
 // --- permissions -----------------------------------------------------------------
@@ -1028,6 +1106,76 @@ fn index_labels_once() {
         }
     }
     crate::kv::set_json(LABELS_INDEXED, &true);
+}
+
+/// Two more indexes of the repos' records, kept as each is saved
+/// (`save_meta`): the repos a principal owns or is a member of
+/// (`tenancy:of:<principal>:<repo>`), and the repo an app canister is
+/// (`tenancy:app:<canister>`). Until 2026-12 `my_repos`, the check before
+/// every install into a canister that is not the repo's own
+/// (`may_install`) and a change of operators each decoded every repo's
+/// record, in one message: a query that stops answering, and an install
+/// that stops fitting, at some number of repos nothing bounds. A repo's
+/// record is never removed, so neither is a repo from its people's
+/// entries except as they leave it.
+const PEOPLE: &str = "tenancy:of:";
+const APPS: &str = "tenancy:app:";
+/// Set once the repos made before these indexes are in them.
+const PEOPLE_INDEXED: &str = "tenancy:people-apps-indexed";
+
+fn person_key(who: &Principal, repo: &str) -> String {
+    format!("{PEOPLE}{who}:{repo}")
+}
+
+fn app_key(canister: &Principal) -> String {
+    format!("{APPS}{canister}")
+}
+
+/// The principals a repo is listed under: its owner and its members.
+fn people(m: &RepoMeta) -> BTreeSet<Principal> {
+    m.owner.iter().copied().chain(m.members.iter().map(|x| x.principal)).collect()
+}
+
+/// A record of `repo` is saved, `prev` the one before it: the indexes
+/// follow what changed.
+fn index_people_and_app(repo: &str, prev: Option<&RepoMeta>, m: &RepoMeta) {
+    let (was, now) = (prev.map(people).unwrap_or_default(), people(m));
+    for gone in was.difference(&now) {
+        crate::kv::remove(&person_key(gone, repo));
+    }
+    for new in now.difference(&was) {
+        crate::kv::set_json(&person_key(new, repo), &true);
+    }
+    let was_app = prev.and_then(|p| p.app_canister);
+    if was_app != m.app_canister {
+        if let Some(old) = was_app.filter(|old| crate::kv::get_json::<String>(&app_key(old)).as_deref() == Some(repo)) {
+            crate::kv::remove(&app_key(&old));
+        }
+        if let Some(app) = m.app_canister {
+            crate::kv::set_json(&app_key(&app), &repo);
+        }
+    }
+}
+
+/// Index the repos made before the indexes: the one walk of every repo
+/// they replace. Made in the upgrade that brings them (the canister's
+/// post_upgrade) and by an update that reads one, never left to a query,
+/// whose writes are not kept: `repos_of`, which queries call, walks the
+/// records itself until this has run.
+pub fn index_people_once() {
+    if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_some() {
+        return;
+    }
+    for (name, m) in crate::records::repo_meta_all::<RepoMeta>() {
+        index_people_and_app(&name, None, &m);
+    }
+    crate::kv::set_json(PEOPLE_INDEXED, &true);
+}
+
+/// The repo whose app canister `canister` is, by the index.
+fn app_holder(canister: &Principal) -> Option<String> {
+    index_people_once();
+    crate::kv::get_json(&app_key(canister))
 }
 
 fn reservation(name: &str) -> Option<Reservation> {
@@ -1141,24 +1289,7 @@ async fn settle(name: &str) -> Result<(), String> {
         match reply {
             Ok(Ok(())) => {
                 crate::kv::remove(&reservation_key(name));
-                save_meta(
-                    name,
-                    &RepoMeta {
-                        owner: Some(r.owner),
-                        members: Vec::new(),
-                        storage_bytes: 0,
-                        rent_paid_to_ns: now_ns(),
-                        delinquent: false,
-                        required_votes: 0,
-                        app_canister: None,
-                        created_ns: now_ns(),
-                        require_signed_push: false,
-                        governed: false,
-                        proposals: Vec::new(),
-                        label: Some(r.label),
-                        pending_owner: None,
-                    },
-                );
+                save_meta(name, &RepoMeta::new(Some(r.owner), Some(r.label), now_ns()));
                 crate::mirrors::flush(name).await;
                 return Ok(());
             }
@@ -1496,6 +1627,7 @@ impl PolicyChange {
             PolicyChange::Transfer { new_owner } => offer_in(m, *new_owner),
             PolicyChange::WasmDeploy { target, source_path } => {
                 Principal::from_text(target).map_err(|e| format!("bad target principal: {e}"))?;
+                ic_git_types::deploy::check_config_path("source_path", source_path)?;
                 crate::deploy::SourceKind::for_repo(m.governed, source_path).map(|_| ())
             }
             PolicyChange::DeployMode { mode } => {
@@ -1910,11 +2042,11 @@ pub fn proposals(repo: &str) -> Vec<Proposal> {
 
 /// Repos a principal owns or is a member of.
 pub fn repos_of(p: &Principal) -> Vec<String> {
-    crate::records::repo_meta_all::<RepoMeta>()
-        .into_iter()
-        .filter(|(_, m)| is_owner(m, p) || m.members.iter().any(|x| &x.principal == p))
-        .map(|(name, _)| name)
-        .collect()
+    if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() {
+        return crate::records::repo_meta_all::<RepoMeta>().into_iter().filter(|(_, m)| people(m).contains(p)).map(|(name, _)| name).collect();
+    }
+    let prefix = format!("{PEOPLE}{p}:");
+    crate::kv::keys_with_prefix(&prefix).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect()
 }
 
 // --- votes ----------------------------------------------------------------------
@@ -1936,6 +2068,17 @@ pub enum Vote {
     Approve,
     Reject,
     Object,
+}
+
+impl Vote {
+    /// The vote as the feed and the JSON API say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vote::Approve => "approve",
+            Vote::Reject => "reject",
+            Vote::Object => "object",
+        }
+    }
 }
 
 impl From<Vote> for Decision {
@@ -2026,8 +2169,39 @@ impl Store for VoteStore<'_> {
     }
 
     fn save(&mut self, subject: &Subject, ballots: Vec<Approval>) {
-        crate::records::votes_set(self.repo, &subject.key(), &ballots);
+        crate::records::votes_set(self.repo, &subject.key(), &kept_ballots(self.repo, ballots));
     }
+}
+
+/// The most ballots kept under one subject. Each approver has one, the
+/// latest, and a repo has at most `MAX_MEMBERS` voters and its owner, so
+/// a list past this is mostly of principals who vote no longer.
+pub const MAX_BALLOTS: usize = 4 * (MAX_MEMBERS + 1);
+
+/// The ballots to store under a subject: all of them, up to
+/// `MAX_BALLOTS`; past that, the oldest of those whose approver is not
+/// one now (the owner and the voters) are dropped, and no ballot of one
+/// who is. A ballot stays on record when its voter is removed, and until
+/// 2026-12 with no end: an owner who changed voter principals over and
+/// over grew one stored list by a ballot each time, up to a kilobyte
+/// with its reason, read whole at every later ballot on the commit and
+/// by `get_votes`, in storage no rent is charged for.
+fn kept_ballots(repo: &str, mut ballots: Vec<Approval>) -> Vec<Approval> {
+    if ballots.len() <= MAX_BALLOTS {
+        return ballots;
+    }
+    let now: Vec<Approver> = meta(repo).map(|m| mirrored(&m).2.into_iter().map(Approver::from).collect()).unwrap_or_default();
+    let mut gone: Vec<u64> = ballots.iter().filter(|b| !now.contains(&b.approver)).map(|b| b.at_ns).collect();
+    gone.sort_unstable();
+    let mut drop = ballots.len() - MAX_BALLOTS;
+    // The oldest `drop` of them, each at most once where times are equal.
+    let Some(&cut) = gone.get(drop.saturating_sub(1)) else { return ballots };
+    ballots.retain(|b| {
+        let out = drop > 0 && b.at_ns <= cut && !now.contains(&b.approver);
+        drop -= usize::from(out);
+        !out
+    });
+    ballots
 }
 
 pub fn votes(repo: &str, commit_hex: &str) -> Vec<Ballot> {
@@ -2152,11 +2326,11 @@ pub async fn cast_ballot(
     let was_reached = ungated(count(repo, &policy(&m), &oid), &m).reached;
     let mut approval = Approval::new(Approver::from(*who), decision.into(), now_ns());
     approval.reason = ballot_reason(decision, reason)?;
-    let tally = ic_multisig::record(&mut VoteStore { repo }, &policy(&m), &subject(&oid), approval)
-        .map(|t| ungated(t, &m))
-        .map_err(|e| e.to_string())?;
+    let tally = ic_multisig::record(&mut VoteStore { repo }, &policy(&m), &subject(&oid), approval).map_err(|e| e.to_string())?;
+    let reached = tally.reached;
+    let tally = ungated(tally, &m);
     count_in(repo, &m, &key, now_ns(), standings.as_ref());
-    note_approved_set(repo, &m);
+    note_ballot(repo, &m, &key, reached, standings.is_some());
     // The write asks the git side to retry the served commit's deploy
     // (mirrors::mark_ballot): the site and the app follow the approvals
     // there (phase 3, step 9).
@@ -2177,9 +2351,12 @@ pub async fn vote(
 }
 
 /// May the deploy queue run this commit? Yes when the repo requires no votes
-/// (the default) or enough voters have approved.
+/// (the default) or enough voters have approved. No for a repo with no
+/// record: nothing says it requires no votes. Until 2026-12 that was a yes
+/// (audit 2026-12-21, a low), which only each caller's own check that the
+/// repo exists kept from being an approval of anything.
 pub fn approved(repo: &str, commit_hex: &str) -> bool {
-    let Some(m) = meta(repo) else { return true };
+    let Some(m) = meta(repo) else { return false };
     if m.required_votes == 0 {
         return true;
     }
@@ -2216,6 +2393,22 @@ pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
 /// what is left of it is refused, and a refused push pays no more of it
 /// than is left.
 pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
+    charge_in(repo, meta(repo), c)
+}
+
+/// A push's charge as the git side sends it: the payer it names is held
+/// to who pays (`payer_named`), and the push is charged (`charge`), on
+/// one read of the repo's record.
+pub fn charge_named(repo: &str, c: PushCharge) -> Result<(), String> {
+    let m = meta(repo);
+    if let Some(m) = &m {
+        payer_named_in(repo, m, c.payer);
+    }
+    charge_in(repo, m, c)
+}
+
+/// `charge`, of the repo whose record the caller just read.
+fn charge_in(repo: &str, m: Option<RepoMeta>, c: PushCharge) -> Result<(), String> {
     use PushFeeRefused::{Allowance, Balance};
     if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ || c.job > MAX_JOB_BYTES as u64 {
         return Err(format!(
@@ -2223,7 +2416,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
             c.bytes, c.read, c.job
         ));
     }
-    let mut m = existing(repo)?;
+    let mut m = m.ok_or_else(|| format!("no such repo: {repo}"))?;
     let p = pricing();
     // The job's bytes are charged and not stored: only `bytes` counts
     // toward the repo's rent below.
@@ -2235,7 +2428,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         if !c.refused && m.owner.is_some() {
             first_bytes(&mut m);
             m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
-            save_meta(repo, &m);
+            save_counts(repo, &m);
         }
         count_charged(c.payer, fee);
         return Ok(());
@@ -2245,10 +2438,11 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         // Taken whatever the repo owes in rent: the work is done.
         let (hourly, now) = (push_fees_per_hour(&p), now_ns());
         let left = push_allowance(&owner, hourly, now);
-        let balance = balance(&owner);
+        let account = account(&owner);
+        let balance = account.balance;
         let take = fee.min(balance).min(left);
         if take > 0 {
-            debit(&owner, take, "a refused push")?;
+            debit_account(&owner, account, take, "a refused push")?;
             set_push_allowance(&owner, left - take, now);
             crate::funding::earn(take);
         }
@@ -2274,7 +2468,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         }
         first_bytes(&mut m);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
-        save_meta(repo, &m);
+        save_counts(repo, &m);
     }
     count_charged(c.payer, fee);
     Ok(())
@@ -2442,12 +2636,13 @@ pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 pub fn charge_carried(payer: Option<Principal>, bytes: u64, what: &str) -> Result<(), String> {
     let Some(owner) = payer else { return Ok(()) };
     let fee = pricing().push_per_byte.saturating_mul(bytes);
-    let have = balance(&owner);
+    let account = account(&owner);
+    let have = account.balance;
     if have >= fee {
-        return debit(&owner, fee, what);
+        return debit_account(&owner, account, fee, what);
     }
     if have > 0 {
-        let _ = debit(&owner, have, what);
+        let _ = debit_account(&owner, account, have, what);
     }
     Err(format!("insufficient balance for {what}: the {bytes} bytes carried from the git side cost {fee} cycles, and the {have} the balance had were taken"))
 }
@@ -2651,6 +2846,12 @@ fn domains_turn(repo: &str) -> Result<crate::turn::Keyed, String> {
 ///   that learns such names from their hosts (docs/EXTENSION.md, zones)
 ///   is shown none its holder did not name. Until 2026-12 any site named
 ///   one with its proof.
+/// - A domain above a name a site holds (`example.com` above
+///   `app.example.com`) is named only by a site of that holder's account.
+///   Otherwise whoever took the domain's DNS over would name it, nobody's
+///   as it was, and by the rule above hold every name under it from then
+///   on: the holder of `app.example.com` could name no other, nor its own
+///   apex. Until 2026-12 the proof alone named it.
 ///
 /// An operator's call may do either, as an operator may take a domain off
 /// any site: the proof is still asked. A repo with no owner (an exempt
@@ -2670,6 +2871,21 @@ fn may_name(repo: &str, m: &RepoMeta, operator: bool, d: &str, at: &ic_git_types
         return Err(format!(
             "{d:?} is under {:?}, which {} holds, a site of another account: a name under a held domain is named only by its holder's account, or by an operator",
             above.domain, above.repo
+        ));
+    }
+    // A git canister of before 2026-12 names none (`None`), and the rule
+    // waits for one that does.
+    if let Some(below) = at.below.iter().flatten().find(|b| !same_account(&b.repo)) {
+        return Err(format!(
+            "{d:?} is above {:?}, which {} holds, a site of another account: a domain above a held name is named only by that holder's account, or by an operator",
+            below.domain, below.repo
+        ));
+    }
+    // A full list may leave a site out, another account's among them.
+    if at.below.as_ref().is_some_and(|b| b.len() >= ic_git_types::git_side::MAX_DOMAINS_BELOW) {
+        return Err(format!(
+            "{d:?} is above the names of {} sites or more, too many to be shown to be all of one account: an operator names it",
+            ic_git_types::git_side::MAX_DOMAINS_BELOW
         ));
     }
     Ok(())
@@ -2906,7 +3122,7 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             // operator pays from then on, not back to the repo's creation.
             if m.rent_paid_to_ns < now {
                 m.rent_paid_to_ns = now;
-                save_meta(&name, &m);
+                save_counts(&name, &m);
             }
             continue;
         }
@@ -2914,26 +3130,37 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             continue;
         }
         let owner = m.owner.expect("non-exempt repo has an owner");
+        // The page's record is the stored one: nothing here waits, and
+        // only this loop writes it. Its push policy says whether the repo
+        // is behind, so a record that changes that is saved over this
+        // one; any other changed its clock alone.
+        let was = m.clone();
+        let save = |m: &RepoMeta| {
+            if m.delinquent == was.delinquent {
+                save_counts(&name, m);
+            } else {
+                save_meta_over(&name, Some(&was), m);
+            }
+        };
         let due = rent_due(&p, m.storage_bytes, m.rent_paid_to_ns, now);
         if due > 0 {
-            match debit(&owner, due, "rent") {
-                Ok(()) => {
-                    collected = collected.saturating_add(due);
-                    m.delinquent = false;
+            let account = account(&owner);
+            let have = account.balance;
+            if have >= due {
+                let _ = debit_account(&owner, account, due, "rent");
+                collected = collected.saturating_add(due);
+                m.delinquent = false;
+            } else {
+                if have > 0 {
+                    let _ = debit_account(&owner, account, have, "rent (partial)");
+                    collected = collected.saturating_add(have);
                 }
-                Err(_) => {
-                    let have = balance(&owner);
-                    if have > 0 {
-                        let _ = debit(&owner, have, "rent (partial)");
-                        collected = collected.saturating_add(have);
-                    }
-                    m.delinquent = true;
-                    // The clock stops where the payment does.
-                    m.rent_paid_to_ns = rent_paid_to(m.rent_paid_to_ns, now, due, have);
-                    charged += 1;
-                    save_meta(&name, &m);
-                    continue;
-                }
+                m.delinquent = true;
+                // The clock stops where the payment does.
+                m.rent_paid_to_ns = rent_paid_to(m.rent_paid_to_ns, now, due, have);
+                charged += 1;
+                save(&m);
+                continue;
             }
             charged += 1;
         } else {
@@ -2942,7 +3169,7 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             m.delinquent = false;
         }
         m.rent_paid_to_ns = now;
-        save_meta(&name, &m);
+        save(&m);
     }
     // Rent is for the bytes the git canister holds: it funds the git
     // canister.
@@ -3016,8 +3243,10 @@ pub fn may_install(repo: &str, target: &Principal, controllers: &[Principal]) ->
     if m.app_canister.as_ref() == Some(target) {
         return Ok(());
     }
-    let holds = |(_, other): &(String, RepoMeta)| other.app_canister.as_ref() == Some(target);
-    if let Some((holder, _)) = crate::records::repo_meta_all::<RepoMeta>().into_iter().find(holds) {
+    // By the index, and by the record it names: an entry is no holder
+    // unless the repo's record says so now.
+    let holds = |holder: &String| meta(holder).is_some_and(|other| other.app_canister.as_ref() == Some(target));
+    if let Some(holder) = app_holder(target).filter(holds) {
         return Err(format!("refused: {target} is {holder}'s app canister, and only {holder}'s deploy installs into it, not {repo}'s"));
     }
     match m.owner {
@@ -3192,6 +3421,40 @@ mod tests {
         // What follows the owner does: the new owner's other canisters
         // and no longer the old one's; the repo's own app canister still.
         assert!(may_install("t-attacker", &alices_own, &[alice, me]).is_ok());
+
+        // The indexes these read are what a walk of every record finds,
+        // as people join and leave, and for repos made before them.
+        let walked = |who: &Principal| -> Vec<String> {
+            crate::records::repo_meta_all::<RepoMeta>().into_iter().filter(|(_, m)| people(m).contains(who)).map(|(name, _)| name).collect()
+        };
+        let same = |what: &str| {
+            for who in [&alice, &mallory, &me] {
+                assert_eq!(repos_of(who), walked(who), "{what}: {who}");
+            }
+        };
+        same("after a transfer");
+        assert!(repos_of(&alice).contains(&"t-victim".to_string()) && repos_of(&me).is_empty());
+        add_member("t-victim", &alice, false, me, Role::Writer).unwrap();
+        same("a member added");
+        assert_eq!(repos_of(&me), ["t-victim"]);
+        remove_member("t-victim", &alice, false, me).unwrap();
+        same("and removed");
+        assert!(repos_of(&me).is_empty());
+        for key in crate::kv::keys_with_prefix(PEOPLE).into_iter().chain(crate::kv::keys_with_prefix(APPS)) {
+            crate::kv::remove(&key);
+        }
+        crate::kv::remove(PEOPLE_INDEXED);
+        // Not indexed, a read walks the records and writes nothing, as a
+        // query must; the upgrade indexes.
+        same("before they are indexed");
+        assert!(crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() && crate::kv::keys_with_prefix(PEOPLE).is_empty());
+        index_people_once();
+        assert!(!crate::kv::keys_with_prefix(PEOPLE).is_empty());
+        same("indexed again from the records");
+        assert_eq!(app_holder(&alices_app).as_deref(), Some("t-victim"));
+        // An entry whose repo no longer names the canister holds nothing.
+        crate::kv::set_json(&app_key(&p(78)), &"t-victim");
+        assert!(may_install("t-attacker", &p(78), &[alice, me]).is_ok());
         assert!(may_install("t-attacker", &p(78), &[mallory, me]).is_err());
         assert!(may_install("t-attacker", &mallorys_app, &[mallory, me]).is_ok());
 
@@ -3681,7 +3944,10 @@ mod tests {
         store::create_repo("t-unknown").unwrap();
         assert!(!repo_exists("t-unknown"));
         assert!(charge_push("t-unknown", 1).unwrap_err().contains("no such repo"));
+        // Nor is any commit of it approved: no record says it needs no votes.
+        assert!(!approved("t-unknown", &"ab".repeat(20)));
         test_repo("t-legacy");
+        assert!(approved("t-legacy", &"ab".repeat(20)), "a repo on record that requires no votes");
         let m = meta("t-legacy").unwrap();
         assert_eq!((m.owner, m.label.as_deref()), (None, Some("t-legacy")));
 
@@ -3934,6 +4200,33 @@ mod tests {
         assert!(s.values().all(|e| e.at_ns == 1_800_000_007_000_000_000 && e.deployed.is_none()));
         deploy_started("t-order", &c3);
         assert!(in_order(&c1).is_ok());
+        // What the git side is sent is the record, and the record is what
+        // a count of every counted commit's ballots comes to.
+        let sent = || approved_of("t-order").unwrap().unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();
+        let recount = || approved_keys("t-order", &meta("t-order").unwrap()).unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(sent(), recount());
+        assert_eq!(sent().len(), 3);
+        // A ballot that takes one commit under the threshold takes that
+        // one out, and one that puts it back puts it in.
+        vote("t-order", &alice, &c2, false).unwrap();
+        assert_eq!(sent(), recount());
+        vote("t-order", &v, &c2, false).unwrap();
+        assert_eq!(sent(), recount());
+        assert!(sent().len() == 2 && !sent().contains(&subject(&parse_oid(&c2).unwrap()).key()));
+        vote("t-order", &alice, &c2, true).unwrap();
+        assert_eq!(sent(), recount());
+        assert_eq!(sent().len(), 3);
+
+        // Ballots of principals who vote no longer are kept, to a number:
+        // past it the oldest of them go, and none of a voter's.
+        let stored = |n: usize| -> Vec<Approval> {
+            (0..n).map(|i| Approval::new(Approver::from(Principal::from_slice(&[9, 9, (i >> 8) as u8, i as u8])), ic_multisig::Decision::Approve, i as u64)).chain([Approval::new(Approver::from(alice), ic_multisig::Decision::Approve, 0)]).collect()
+        };
+        assert_eq!(kept_ballots("t-order", stored(MAX_BALLOTS - 1)).len(), MAX_BALLOTS);
+        let kept = kept_ballots("t-order", stored(MAX_BALLOTS + 9));
+        assert_eq!(kept.len(), MAX_BALLOTS);
+        assert!(kept.iter().any(|b| b.approver == Approver::from(alice)), "the owner's, though it is the oldest");
+        assert_eq!(kept.iter().filter(|b| b.approver != Approver::from(alice)).map(|b| b.at_ns).min(), Some(10), "the ten oldest of the others went");
 
         // A commit the ballots approve but this side no longer counts (one
         // past the end of the list) is not in the set the git side is sent.
@@ -3941,6 +4234,10 @@ mod tests {
         let list: Vec<Counted> = counted("t-order").into_iter().filter(|c| c.key != k1).collect();
         crate::kv::set_json(&counted_key("t-order"), &list);
         at(8);
+        // The list is cut when a ballot finds it full (`count_in`), and
+        // the set is counted whole then (`note_ballot`); a ballot that
+        // cuts nothing moves its own commit alone.
+        note_approved_set("t-order", &meta("t-order").unwrap());
         vote("t-order", &v, &c2, true).unwrap();
         assert!(approved("t-order", &c1));
         let e = in_order(&c1).unwrap_err();
@@ -4408,6 +4705,10 @@ mod tests {
         let long = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a".repeat(600) + ".wasm" };
         let e = propose_policy_change("t-gov", &v2, long, Vote::Approve, None).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        // Nor has it a control character in it.
+        let split = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a.wasm\nb.wasm".into() };
+        let e = propose_policy_change("t-gov", &v2, split, Vote::Approve, None).unwrap_err();
+        assert!(e.contains("control character"), "{e}");
         assert_eq!(proposals("t-gov").len(), 1);
         let (t, _) = propose_policy_change("t-gov", &v2, PolicyChange::RequiredVotes { k: 1 }, Vote::Reject, None).unwrap();
         assert_eq!(t.approvals, 0);
@@ -4467,6 +4768,8 @@ mod tests {
         // A root the git side would refuse is refused before any ballot.
         let e = propose_site("t-site-gov", &v1, &"a".repeat(600)).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        let e = propose_site("t-site-gov", &v1, "web\nsite").unwrap_err();
+        assert!(e.contains("control character"), "{e}");
 
         // K = 1: the proposer's approval reaches it, and it applies.
         assert!(propose_site("t-site-gov", &v1, "web").unwrap().reached);
@@ -5023,6 +5326,31 @@ mod tests {
         assert_eq!(held("t-mv-b"), ["www.app.example"]);
         assert_eq!(held("t-mv-a"), ["y.app.example"]);
         assert_eq!(balance(&ann), ann_before - 2_000, "the lookups of new.example made, the fee refunded");
+
+        // A domain nobody holds, above a name another account's site
+        // holds: its proof alone does not name it, or whoever took the
+        // domain's DNS over would hold every name under it from then on,
+        // and that site could name no other. Refused before anything is
+        // looked up or charged. The holder's own account names it, and
+        // an operator may.
+        let above_dns = Proofs(vec![("a.zone.example", "t-mv-a"), ("zone.example", "t-mv-b"), ("zone.example", "t-mv-c")], Default::default());
+        name(&above_dns, "t-mv-a", &ann, &["y.app.example", "a.zone.example"]).unwrap();
+        let (before, calls) = (balance(&ben), git.count("set_site_domains"));
+        let e = name(&above_dns, "t-mv-b", &ben, &["www.app.example", "zone.example"]).unwrap_err();
+        assert!(e.contains("\"zone.example\" is above \"a.zone.example\", which t-mv-a holds, a site of another account"), "{e}");
+        assert_eq!((balance(&ben), git.count("set_site_domains")), (before, calls), "nothing charged, nothing sent");
+        assert_eq!(held("t-mv-b"), ["www.app.example"]);
+        name(&above_dns, "t-mv-c", &ann, &["app.example", "zone.example"]).unwrap();
+        assert_eq!(held("t-mv-c"), ["app.example", "zone.example"]);
+        name(&above_dns, "t-mv-c", &ann, &["app.example"]).unwrap();
+        // A list of sites under the domain that is full may leave one
+        // out: not shown to be all of one account, so an operator's.
+        let full = ic_git_types::git_side::DomainSite { below: Some(vec![ic_git_types::git_side::DomainUnder { domain: "a.zone.example".into(), repo: "t-mv-a".into() }; ic_git_types::git_side::MAX_DOMAINS_BELOW]), ..Default::default() };
+        let m = meta("t-mv-c").unwrap();
+        assert!(may_name("t-mv-c", &m, false, "zone.example", &full).unwrap_err().contains("too many to be shown to be all of one account"));
+        assert!(may_name("t-mv-c", &m, true, "zone.example", &full).is_ok());
+        name_as(&above_dns, "t-mv-b", &ben, true, &["www.app.example", "zone.example"]).unwrap();
+        assert_eq!(held("t-mv-b"), ["www.app.example", "zone.example"]);
         crate::to_git::set_test_side(None);
     }
 
@@ -5077,13 +5405,13 @@ mod tests {
         // Both name one free domain: the first to land keeps it.
         let before = balance(&ben);
         let e = name("t-rc-b", &ben, false, "race.example", anns("race.example")).unwrap_err();
-        assert!(e.contains("\"race.example\", or a domain above it, changed hands"), "{e}");
+        assert!(e.contains("\"race.example\", or a domain above or under it, changed hands"), "{e}");
         assert_eq!((held("t-rc-a"), held("t-rc-b")), (vec!["race.example".to_string()], vec![]));
         assert_eq!(balance(&ben), before - 1_000, "the lookup made is paid for, the fee is not");
 
         // A name under a domain another account names meanwhile.
         let e = name("t-rc-b", &ben, false, "x.over.example", anns("over.example")).unwrap_err();
-        assert!(e.contains("\"x.over.example\", or a domain above it, changed hands"), "{e}");
+        assert!(e.contains("\"x.over.example\", or a domain above or under it, changed hands"), "{e}");
         assert!(held("t-rc-b").is_empty());
 
         // An operator's call may name a domain whoever holds it.
@@ -5171,87 +5499,60 @@ mod tests {
         assert!(super::domains_turn("t-turn").is_ok());
     }
 
-    /// A git side on which another call of this canister settles the
-    /// reservation while a create_repo waits for its answer: the real one,
-    /// whose create_repo records the repo as the other call would, then
-    /// answers as told.
-    struct Meanwhile {
-        real: Flaky,
-        refuse: std::cell::Cell<bool>,
-    }
+    /// A push's charge, and a rent tick that moves a repo's clock, write
+    /// the record and mark no mirror: nothing mirrored reads what they
+    /// change. A tick that leaves a repo behind changes who its push
+    /// policy says pays, and marks it. The git side's charge holds the
+    /// payer it names to who pays on the same read (`charge_named`).
+    #[test]
+    fn counts_are_saved_without_marks_and_a_repo_behind_is_marked() {
+        use crate::mirrors;
+        const DAY: u64 = 24 * 3600 * 1_000_000_000;
+        let owner = p(71);
+        let bytes = 64 * 1024 * 1024;
+        let c = PushCharge { bytes, read: 0, payer: Some(owner), refused: false, job: 0 };
+        let pr = pricing();
+        credit(&owner, pr.create_repo + 2 * push_cover(&pr).charge_job(bytes, 0, 0));
+        create_repo("t-counts", &owner, false).unwrap();
+        run(mirrors::flush_all());
 
-    impl ic_git_types::git_side::GitSide for Meanwhile {
-        fn set_deploy_configs<'a>(&'a self, repo: &'a str, seq: u64, configs: ic_git_types::git_side::DeployConfigs) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_deploy_configs(repo, seq, configs)
-        }
-        fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_push_policy(repo, seq, policy)
-        }
-        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_cover(payer, seq, cover)
-        }
-        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_approved(repo, seq, approved, retry)
-        }
-        fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site(repo, root)
-        }
+        charge_named("t-counts", c).unwrap();
+        assert_eq!(meta("t-counts").unwrap().storage_bytes, bytes);
+        assert!(mirrors::pending("t-counts").is_empty(), "named as it is, and only the count changed");
+        charge_named("t-counts", PushCharge { payer: None, ..c }).unwrap();
+        assert_eq!(meta("t-counts").unwrap().storage_bytes, 2 * bytes);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy], "nobody named, and the owner pays");
+        assert_eq!(charge_named("t-none", c), Err("no such repo: t-none".to_string()));
+        run(mirrors::flush_all());
 
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains, proven, seen)
-        }
-        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
-            self.real.site_domains(repo)
-        }
-        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
-            self.real.domain_site(domain)
-        }
-        fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
-            self.real.check_new_repo(name)
-        }
-        fn create_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            Box::pin(async move {
-                let reply = self.real.create_repo(name).await;
-                // The other call's answer came first and settled the name.
-                let r = reservation(name).expect("reserved while asked");
-                crate::kv::remove(&reservation_key(name));
-                save_meta(
-                    name,
-                    &RepoMeta {
-                        owner: Some(r.owner),
-                        members: Vec::new(),
-                        storage_bytes: 0,
-                        rent_paid_to_ns: now_ns(),
-                        delinquent: false,
-                        required_votes: 0,
-                        app_canister: None,
-                        created_ns: now_ns(),
-                        require_signed_push: false,
-                        governed: false,
-                        proposals: Vec::new(),
-                        label: Some(r.label),
-                        pending_owner: None,
-                    },
-                );
-                if self.refuse.get() {
-                    Ok(Err("refused by the git side".into()))
-                } else {
-                    reply
-                }
-            })
-        }
-        fn has_commit<'a>(&'a self, repo: &'a str, oid: &'a ic_git_types::oid::Oid) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<bool>> {
-            self.real.has_commit(repo, oid)
-        }
-        fn standings<'a>(&'a self, repo: &'a str, keys: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Vec<ic_git_types::git_side::Standing>>> {
-            self.real.standings(repo, keys)
-        }
-        fn record_artifact<'a>(&'a self, repo: &'a str, kind: ic_git_types::git_side::RecordKind) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Attested, String>>> {
-            self.real.record_artifact(repo, kind)
-        }
-        fn release_job<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Release, String>>> {
-            self.real.release_job(repo)
-        }
+        // The balance pays some of a month's rent: the repo is behind, and
+        // its policy says so.
+        let month = rent_due(&pr, 2 * bytes, 0, 30 * DAY);
+        assert!(month > 1, "the test's bytes owe rent");
+        credit(&owner, month / 2 - balance(&owner));
+        run(mirrors::flush_all());
+        crate::clock::set_test_now(now_ns() + 30 * DAY);
+        charge_rent_all();
+        let m = meta("t-counts").unwrap();
+        assert!(m.delinquent && balance(&owner) == 0);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy]);
+        index_people_once();
+        assert_eq!(repos_of(&owner), ["t-counts"], "the indexes as they were");
+        run(mirrors::flush_all());
+
+        // Paid up, it is behind no longer, and the policy says that; a
+        // tick after it moves the clock alone, and marks nothing.
+        credit(&owner, 10 * month);
+        run(mirrors::flush_all());
+        charge_rent_all();
+        assert!(!meta("t-counts").unwrap().delinquent);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy]);
+        run(mirrors::flush_all());
+        crate::clock::set_test_now(now_ns() + DAY);
+        let had = balance(&owner);
+        charge_rent_all();
+        assert!(balance(&owner) < had && meta("t-counts").unwrap().rent_paid_to_ns == now_ns());
+        assert!(mirrors::pending("t-counts").is_empty());
     }
 
     /// A create_repo whose reservation another call settled while it
@@ -5260,75 +5561,32 @@ mod tests {
     /// call's answer says.
     #[test]
     fn a_creation_settled_meanwhile_is_not_settled_again() {
-        let git = Rc::new(Meanwhile { real: Flaky::new(), refuse: std::cell::Cell::new(false) });
+        let git = Rc::new(Flaky::new());
         crate::to_git::set_test_side(Some(git.clone()));
         let alice = p(43);
         let fee = pricing().create_repo;
         credit(&alice, 10 * fee);
+        // The other call's answer comes first and settles the name, while
+        // this one's create_repo is on its way.
+        let settled_meanwhile = |name: &'static str| {
+            git.meanwhile("create_repo", move || {
+                let r = reservation(name).expect("reserved while asked");
+                crate::kv::remove(&reservation_key(name));
+                save_meta(name, &RepoMeta::new(Some(r.owner), Some(r.label), now_ns()));
+            })
+        };
 
+        settled_meanwhile("t-meanwhile");
         create_repo("t-meanwhile", &alice, false).unwrap();
         assert_eq!(balance(&alice), 9 * fee, "one fee");
         assert_eq!(meta("t-meanwhile").unwrap().owner, Some(alice));
 
-        git.refuse.set(true);
+        settled_meanwhile("t-meanwhile-2");
+        git.inject("create_repo", Inject::Refuse);
         create_repo("t-meanwhile-2", &alice, false).unwrap();
         assert_eq!(balance(&alice), 8 * fee, "the other call's settlement stands: no refund");
         assert_eq!(meta("t-meanwhile-2").unwrap().owner, Some(alice));
         crate::to_git::set_test_side(None);
-    }
-
-    /// A git side that takes every name, under the label it is told to
-    /// give or the one the name maps to: one that would hand a new repo
-    /// another repo's name in the name service.
-    struct Lying {
-        real: Flaky,
-        label: std::cell::RefCell<Option<String>>,
-    }
-
-    impl ic_git_types::git_side::GitSide for Lying {
-        fn set_deploy_configs<'a>(&'a self, repo: &'a str, seq: u64, configs: ic_git_types::git_side::DeployConfigs) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_deploy_configs(repo, seq, configs)
-        }
-        fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_push_policy(repo, seq, policy)
-        }
-        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_cover(payer, seq, cover)
-        }
-        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_approved(repo, seq, approved, retry)
-        }
-        fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site(repo, root)
-        }
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains, proven, seen)
-        }
-        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
-            self.real.site_domains(repo)
-        }
-        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
-            self.real.domain_site(domain)
-        }
-        fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
-            let label = self.label.borrow().clone().unwrap_or_else(|| ic_git_types::labels::repo_label(name).unwrap());
-            ic_git_types::side::ready(Ok(Ok(label)))
-        }
-        fn create_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.create_repo(name)
-        }
-        fn has_commit<'a>(&'a self, repo: &'a str, oid: &'a ic_git_types::oid::Oid) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<bool>> {
-            self.real.has_commit(repo, oid)
-        }
-        fn standings<'a>(&'a self, repo: &'a str, keys: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Vec<ic_git_types::git_side::Standing>>> {
-            self.real.standings(repo, keys)
-        }
-        fn record_artifact<'a>(&'a self, repo: &'a str, kind: ic_git_types::git_side::RecordKind) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Attested, String>>> {
-            self.real.record_artifact(repo, kind)
-        }
-        fn release_job<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Release, String>>> {
-            self.real.release_job(repo)
-        }
     }
 
     /// The label a repo takes is the one its name maps to, made here, and
@@ -5341,13 +5599,17 @@ mod tests {
         credit(&owner, 10 * fee);
         create_repo("t-victim", &owner, false).unwrap();
         crate::kv::set_json(&reservation_key("t-waiting"), &Reservation { owner, fee: 0, label: "t-waiting".into() });
-        let git = Rc::new(Lying { real: Flaky::new(), label: std::cell::RefCell::new(Some("t-victim".into())) });
+        // A git side that takes every name, under the label it is told
+        // to give, then under the one the name maps to: one that would
+        // hand a new repo another repo's name in the name service.
+        let git = Rc::new(Flaky::new());
+        *git.labels.borrow_mut() = Some(Box::new(|_| "t-victim".into()));
         crate::to_git::set_test_side(Some(git.clone()));
         let before = balance(&owner);
 
         let e = create_repo("t-thief", &owner, false).unwrap_err();
         assert!(e.contains("gave 't-thief' the label 't-victim', not 't-thief'"), "{e}");
-        *git.label.borrow_mut() = None;
+        *git.labels.borrow_mut() = Some(Box::new(|name| ic_git_types::labels::repo_label(name).unwrap()));
         for (name, holder) in [("T_Victim", "t-victim"), ("T.Waiting", "t-waiting")] {
             let e = create_repo(name, &owner, false).unwrap_err();
             assert!(e.contains(&format!("which repo '{holder}' already holds")), "{e}");

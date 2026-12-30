@@ -23,6 +23,8 @@ pub const MEM_DEPLOY_JOBS: MemoryId = MemoryId::new(9);
 /// The git side's outbox (outbox.rs): what it has told the authority and
 /// the authority has not yet answered.
 pub const MEM_OUTBOX: MemoryId = MemoryId::new(10);
+/// The git side's objects shown whole (store.rs `WHOLE`).
+pub const MEM_WHOLE: MemoryId = MemoryId::new(11);
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =

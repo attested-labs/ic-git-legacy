@@ -163,6 +163,10 @@ struct Walk<'a> {
     /// commands have walked since. The type is what `check_one` asks of
     /// a branch's tip, so no tip is read a second time to learn it.
     known: Option<std::collections::BTreeMap<Oid, ObjectType>>,
+    /// What the walks that found nothing missing visited, in their
+    /// order: whole once the push's pack is stored, and marked then
+    /// (`handle`, pack::show_whole).
+    whole: Vec<(Oid, ObjectType)>,
     /// What is left of `ANCESTRY_WALK`.
     ancestry: usize,
     /// The refs as the push's commands checked so far would leave them:
@@ -173,7 +177,7 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     fn new(repo: &'a str, objects: pack::Objects<'a>) -> Self {
-        Walk { repo, objects, known: None, ancestry: ANCESTRY_WALK, refs: Default::default() }
+        Walk { repo, objects, known: None, whole: Vec::new(), ancestry: ANCESTRY_WALK, refs: Default::default() }
     }
 
     /// `refname` as the commands checked so far would leave it.
@@ -191,10 +195,10 @@ impl<'a> Walk<'a> {
             // The refs, and the tips staged for the repo (upload.rs), which
             // were shown whole as a ref's tip is when it is set.
             let tips: Vec<Oid> = store::list_refs(self.repo).into_iter().map(|(_, o)| o).chain(upload::staged_tips(self.repo)).collect();
-            self.known = Some(pack::history_in(self.objects, &tips, work)?);
+            self.known = Some(pack::history_in(&tips, work)?);
         }
         let known = self.known.as_mut().expect("read above");
-        pack::connected_in(self.objects, new, known, work)
+        Ok(pack::connected_in(self.objects, new, known, work)?.map(|visited| self.whole.extend(visited)))
     }
 
     /// Is `old` an ancestor of `new`? Parents only, nearest first, so the
@@ -380,7 +384,7 @@ fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::
     let pack_bytes = body.get(request.pack_start..).unwrap_or(&[]);
     if let Some(op) = &request.op {
         let done = upload::prepare(repo, op, pack_bytes, meter)?;
-        return Ok(Checked { pack: None, verdicts: Vec::new(), job: 0, instructions: meter.instructions(), op: Some(done) });
+        return Ok(Checked { pack: None, verdicts: Vec::new(), whole: Vec::new(), job: 0, instructions: meter.instructions(), op: Some(done) });
     }
     let pack = match pack_bytes.is_empty() {
         true => None,
@@ -389,19 +393,20 @@ fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::
     let stored_bytes = pack.as_ref().map_or(0, pack::Prepared::stored_bytes);
     let objects = pack::Objects(pack.as_ref());
     let mut work = |n: usize| meter.work(n, stored_bytes);
-    let verdicts = {
+    let (verdicts, whole) = {
         let mut walk = Walk::new(repo, objects);
-        request
+        let verdicts = request
             .commands
             .iter()
             .map(|cmd| check_command(&mut walk, cmd, &mut work))
-            .collect::<Result<Vec<_>, String>>()?
+            .collect::<Result<Vec<_>, String>>()?;
+        (verdicts, walk.whole)
     };
     let job = match deploy_tip(repo, request, &verdicts) {
         Some(tip) => jobs::carried_bytes(repo, &tip, |oid| objects.get(oid), &mut work)?,
         None => 0,
     };
-    Ok(Checked { pack, verdicts, job, instructions: meter.instructions(), op: None })
+    Ok(Checked { pack, verdicts, whole, job, instructions: meter.instructions(), op: None })
 }
 
 /// A push read and checked (`prepare`), to be charged and then applied
@@ -410,6 +415,11 @@ fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::
 pub struct Checked {
     pack: Option<pack::Prepared>,
     verdicts: Vec<Result<(), String>>,
+    /// What the commands' connectivity walks visited, of those that
+    /// found nothing missing: objects of the pack and of the store that
+    /// are whole in the store once the pack is there, whatever becomes
+    /// of the commands (`Walk::whole`).
+    whole: Vec<(Oid, ObjectType)>,
     job: u64,
     instructions: u64,
     /// An upload's request, read (upload.rs).
@@ -468,18 +478,26 @@ pub fn read_cycles(instructions: u64) -> u64 {
 /// moved since (`still_applies`). Nothing here walks the repo but the look
 /// for pull requests the push merged, which is bounded whatever the repo
 /// holds (`pulls::pushed`): what this does is in proportion to what the
-/// push stores and the refs it names.
+/// push stores and the refs it names. What the push's checks walked is
+/// marked whole in the store once the pack is there
+/// (pack::show_whole), a write an object, bounded by the message's
+/// instructions and not charged for.
 pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     let mut report = Vec::new();
     let mut deploy_commit = None;
     let commands = request.commands;
-    let Checked { pack, verdicts, op, .. } = checked;
+    let Checked { pack, verdicts, whole, op, .. } = checked;
     if let Some(done) = op {
         return Outcome { report: upload::handle(done), deploy_commit: None };
     }
     if let Some(pack) = pack {
         pack.store();
     }
+    // What the checks walked is in the store now, the pack's objects
+    // with the rest, and is marked whole there, as far as the message
+    // has room for: the next push's walk stops at each. Only after the
+    // store: a push that is read and never applied marks nothing.
+    pack::show_whole(&whole);
 
     // Hoisted out of the command loop: both are loop-invariant stable reads.
     let deploy_branch = jobs::deploy_branch(repo);
@@ -552,7 +570,7 @@ pub fn apply(repo: &str, request: Request, body: &[u8]) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// A real signed push, end to end below HTTP: the request git sent is
     /// parsed, its certificate passes the key-bound check for the key it was
@@ -866,30 +884,50 @@ mod tests {
     }
 
     /// A push's checks are work it is charged for, with its read: a push
-    /// of a new ref at a repo's tip walks the repo's history, metered, and
-    /// one stopped part way is refused whole, with what it took.
+    /// of a new ref at a repo's tip walks the history no walk has read
+    /// before, metered, and one stopped part way is refused whole, with
+    /// what it took. The next push walks none of it again.
     #[test]
     fn a_push_s_checks_are_metered_with_its_read() {
         store::create_repo("metered").unwrap();
         let branch = store::head_target("metered").unwrap();
         let tree = store::put_object(ObjectType::Tree, b"");
-        let (mut tip, mut history) = (None::<Oid>, 0u64);
-        for i in 0..300 {
-            let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
-            let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
-            tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
-            // What the walk of the history reads of a commit: its stored
-            // value, whole, and of its content the first lines alone.
-            history += store::get_object_stored(&tip.unwrap()).unwrap().zlib().len() as u64;
-        }
-        let tip = tip.unwrap();
+        // 300 more commits on `tip`: the new tip, and what a walk of them
+        // reads, which is each one's stored value, whole, and of its
+        // content the first lines alone.
+        let grow = |mut tip: Option<Oid>, from: u32| {
+            let mut history = 0u64;
+            for i in from..from + 300 {
+                let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
+                let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
+                tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
+                history += store::get_object_stored(&tip.unwrap()).unwrap().zlib().len() as u64;
+            }
+            (tip.unwrap(), history)
+        };
+        let copy_of = |tip: &Oid, name: &str| {
+            let mut body = pkt_line(format!("{ZERO_OID} {} refs/heads/{name}\0 report-status\n", store::oid_hex(tip)).as_bytes());
+            body.extend_from_slice(FLUSH_PKT);
+            body
+        };
+        let (tip, history) = grow(None, 0);
         store::set_ref("metered", &branch, tip).unwrap();
-        let mut body = pkt_line(format!("{ZERO_OID} {} refs/heads/copy\0 report-status\n", store::oid_hex(&tip)).as_bytes());
-        body.extend_from_slice(FLUSH_PKT);
+        let body = copy_of(&tip, "copy");
         let request = parse_request(&body).unwrap();
         let checked = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
         assert!(checked.instructions() >= history, "{} of {history}", checked.instructions());
-        let (report, spent) = prepare("metered", &request, &body, &mut |p| match p.instructions > history / 2 {
+        // The same push again: the walk ends at the tip, which the first
+        // marked, and reads none of the history.
+        let again = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(again.instructions() < history / 50, "{} of {history}", again.instructions());
+
+        // The branch grown by as many again: a walk of what it gained,
+        // stopped part way.
+        let (tip, gained) = grow(Some(tip), 300);
+        store::set_ref("metered", &branch, tip).unwrap();
+        let body = copy_of(&tip, "copy");
+        let request = parse_request(&body).unwrap();
+        let (report, spent) = prepare("metered", &request, &body, &mut |p| match p.instructions > gained / 2 {
             true => Err("enough".into()),
             false => Ok(()),
         })
@@ -897,7 +935,10 @@ mod tests {
         .unwrap();
         let report = String::from_utf8(report).unwrap();
         assert!(report.contains("unpack enough") && report.contains("ng refs/heads/copy"), "{report}");
-        assert!(spent > history / 2 && spent < history, "{spent}");
+        assert!(spent > gained / 2 && spent < gained, "{spent}");
+        // What it read stays marked: tried again, the walk ends there.
+        let checked = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(checked.instructions() < gained / 50, "{} of {gained}", checked.instructions());
         let outcome = handle("metered", request, checked);
         assert!(String::from_utf8_lossy(&outcome.report).contains("ok refs/heads/copy"));
     }
@@ -1057,12 +1098,13 @@ mod tests {
             assert!(checked.verdicts.iter().all(Result::is_ok));
             (calls, store::loaded_for_tests() - before)
         };
-        let (calls_1, loaded_1) = run(1);
         let (calls_n, loaded_n) = run(400);
-        // The commit and its tree are read by the walks of the first
-        // command; the 399 after it read nothing, and each asks the meter.
-        assert!(loaded_1 >= stored && loaded_1 < 2 * stored, "{loaded_1} of {stored}");
-        assert_eq!(loaded_n, loaded_1, "a tip is read once a push");
+        let (calls_1, loaded_1) = run(1);
+        // The commit is read by the walk of the first command; the 399
+        // after it read nothing, and each asks the meter. The push after
+        // reads nothing at all: the tip is marked shown whole.
+        assert!(loaded_n >= stored && loaded_n < 2 * stored, "{loaded_n} of {stored}: a tip is read once a push");
+        assert_eq!(loaded_1, 0, "and by no push after");
         assert!(calls_n >= calls_1 + 399, "{calls_n} calls for 400 commands, {calls_1} for one");
 
         // Stopped at the hundredth command: a refusal, of the whole push.
@@ -1080,6 +1122,406 @@ mod tests {
         .unwrap();
         let report = String::from_utf8(report).unwrap();
         assert!(report.contains("unpack enough") && report.contains("ng refs/heads/b00399 unpacker error"), "{}", &report[..80]);
+    }
+
+    /// Objects a client holds and the store may not: content by id.
+    #[derive(Default)]
+    struct Made(BTreeMap<Oid, (ObjectType, Vec<u8>)>);
+
+    impl Made {
+        fn add(&mut self, object_type: ObjectType, content: Vec<u8>) -> Oid {
+            let oid = store::oid_of(object_type, &content);
+            self.0.insert(oid, (object_type, content));
+            oid
+        }
+
+        fn blob(&mut self, content: &[u8]) -> Oid {
+            self.add(ObjectType::Blob, content.to_vec())
+        }
+
+        /// A tree of `entries`, in git's order.
+        fn tree(&mut self, entries: &[(&str, &str, Oid)]) -> Oid {
+            let mut entries = entries.to_vec();
+            entries.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
+            let mut t = Vec::new();
+            for (mode, name, oid) in entries {
+                t.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                t.extend_from_slice(oid.as_slice());
+            }
+            self.add(ObjectType::Tree, t)
+        }
+
+        fn commit(&mut self, tree: &Oid, parent: Option<&Oid>, msg: &str) -> Oid {
+            let parent = parent.map(|p| format!("parent {}\n", store::oid_hex(p))).unwrap_or_default();
+            self.add(ObjectType::Commit, format!("tree {}\n{parent}author a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\n{msg}\n", store::oid_hex(tree)).into_bytes())
+        }
+
+        /// Everything `tip` reaches, itself first (a submodule's commit
+        /// aside, of which these tests make none).
+        fn reach(&self, tip: &Oid) -> Vec<Oid> {
+            let (mut out, mut queue) = (Vec::new(), vec![*tip]);
+            while let Some(oid) = queue.pop() {
+                if out.contains(&oid) {
+                    continue;
+                }
+                out.push(oid);
+                let (object_type, content) = &self.0[&oid];
+                match object_type {
+                    ObjectType::Commit => {
+                        let refs = crate::object::commit_refs(content).unwrap();
+                        queue.push(refs.tree);
+                        queue.extend(refs.parents);
+                    }
+                    ObjectType::Tree => queue.extend(crate::object::tree_entries(content).unwrap().into_iter().map(|e| e.oid)),
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        /// A push of `commands` with a pack of `objects`: the request
+        /// and its body.
+        fn request(&self, commands: &[(Option<Oid>, Oid, &str)], objects: &[Oid]) -> (Request, Vec<u8>) {
+            let mut body = Vec::new();
+            for (i, (old, new, refname)) in commands.iter().enumerate() {
+                let caps = if i == 0 { "\0 report-status" } else { "" };
+                let old = old.as_ref().map_or(ZERO_OID.to_string(), store::oid_hex);
+                body.extend_from_slice(&pkt_line(format!("{old} {} {refname}{caps}\n", store::oid_hex(new)).as_bytes()));
+            }
+            body.extend_from_slice(FLUSH_PKT);
+            if !objects.is_empty() {
+                let objects: Vec<(ObjectType, &[u8])> = objects.iter().map(|o| (self.0[o].0, self.0[o].1.as_slice())).collect();
+                body.extend_from_slice(&pack::whole_pack_for_tests(&objects));
+            }
+            (parse_request(&body).unwrap(), body)
+        }
+
+        /// That push read, checked and applied: its report, and the
+        /// bytes of stored values its read and checks loaded.
+        fn push(&self, repo: &str, commands: &[(Option<Oid>, Oid, &str)], objects: &[Oid]) -> (String, u64) {
+            let (request, body) = self.request(commands, objects);
+            let before = store::loaded_for_tests();
+            let checked = prepare(repo, &request, &body, &mut |_| Ok(())).ok().expect("a pack that reads");
+            let loaded = store::loaded_for_tests() - before;
+            (String::from_utf8(handle(repo, request, checked).report).unwrap(), loaded)
+        }
+    }
+
+    /// A site of 50 files of 58 KB that do not deflate, half of them in
+    /// a directory, and a small page: the tree, and the files' stored
+    /// bytes. `seed` makes the files another site's.
+    fn site_of(made: &mut Made, seed: &str, page: &str) -> (Oid, u64) {
+        use sha1::{Digest, Sha1};
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for i in 0..50 {
+            let mut block: [u8; 20] = Sha1::digest(format!("{seed} {i}")).into();
+            let mut content = Vec::with_capacity(58_020);
+            while content.len() < 58_000 {
+                content.extend_from_slice(&block);
+                block = Sha1::digest(block).into();
+            }
+            bytes += content.len() as u64;
+            files.push((format!("f{i:02}.bin"), made.blob(&content)));
+        }
+        fn entries(files: &[(String, Oid)]) -> Vec<(&str, &str, Oid)> {
+            files.iter().map(|(n, o)| ("100644", n.as_str(), *o)).collect()
+        }
+        let assets = made.tree(&entries(&files[25..]));
+        let mut root = entries(&files[..25]);
+        root.push(("40000", "assets", assets));
+        root.push(("100644", "index.html", made.blob(page.as_bytes())));
+        (made.tree(&root), bytes)
+    }
+
+    fn all_marked(made: &Made, tip: &Oid) -> bool {
+        made.reach(tip).iter().all(|oid| store::shown_whole(oid) == Some(made.0[oid].0))
+    }
+
+    /// A push reads what it brings and what it changes, not the tree
+    /// its tip shares with the one before: what a push's checks walked
+    /// is marked whole once its pack is stored (pack::show_whole), a
+    /// directory and a file with the commits, and the next push's walk
+    /// stops at each. Until 2026-12 a push that changed one small file
+    /// of this site inflated both its directories and loaded all 2.9 MB
+    /// of its files to learn that each is a file.
+    #[test]
+    fn a_push_reads_what_it_changes_and_not_the_tree_it_shares() {
+        store::create_repo("marks").unwrap();
+        let branch = store::head_target("marks").unwrap();
+        let mut made = Made::default();
+        let (t1, files) = site_of(&mut made, "marks", "<p>one</p>");
+        assert!(files > 2_800_000, "{files}");
+        let c1 = made.commit(&t1, None, "one");
+        let (report, _) = made.push("marks", &[(None, c1, &branch)], &made.reach(&c1));
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        // The commit, two directories and 51 files: each marked, and
+        // each mark right.
+        assert_eq!(made.reach(&c1).len(), 54);
+        assert!(all_marked(&made, &c1));
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(54));
+
+        // The page changed: the push brings the page, the root and the
+        // commit, and its read and checks load nothing of the store.
+        let (t2, _) = site_of(&mut made, "marks", "<p>two</p>");
+        let c2 = made.commit(&t2, Some(&c1), "two");
+        let brought: Vec<Oid> = made.reach(&c2).into_iter().filter(|o| !store::has_object(o)).collect();
+        assert_eq!(brought.len(), 3);
+        let (report, loaded) = made.push("marks", &[(Some(c1), c2, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(loaded, 0, "of {files} bytes of files the push left as they were");
+        assert!(all_marked(&made, &c2));
+
+        // A file in the directory changed: the directory, the root and
+        // the commit come with it, and nothing else is read either.
+        let assets = made.blob(b"a new asset\n");
+        let dir = crate::object::oid_at_path(&c2, "assets").unwrap();
+        let mut entries: Vec<(String, String, Oid)> = crate::object::tree_entries(&made.0[&dir].1).unwrap().into_iter().map(|e| (e.mode, String::from_utf8(e.name).unwrap(), e.oid)).collect();
+        entries[3].2 = assets;
+        let dir = made.tree(&entries.iter().map(|(m, n, o)| (m.as_str(), n.as_str(), *o)).collect::<Vec<_>>());
+        let mut entries: Vec<(String, String, Oid)> = crate::object::tree_entries(&made.0[&t2].1).unwrap().into_iter().map(|e| (e.mode, String::from_utf8(e.name).unwrap(), e.oid)).collect();
+        entries.iter_mut().find(|e| e.1 == "assets").unwrap().2 = dir;
+        let t3 = made.tree(&entries.iter().map(|(m, n, o)| (m.as_str(), n.as_str(), *o)).collect::<Vec<_>>());
+        let c3 = made.commit(&t3, Some(&c2), "three");
+        let brought: Vec<Oid> = made.reach(&c3).into_iter().filter(|o| !store::has_object(o)).collect();
+        assert_eq!(brought.len(), 4);
+        let (report, loaded) = made.push("marks", &[(Some(c2), c3, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(loaded, 0);
+        assert!(all_marked(&made, &c3));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
+
+        // The marks answer what is there, not what there is: a clone is
+        // sent every object the tip reaches, and a fetch on top of the
+        // first commit what the two after it brought.
+        assert_eq!(pack::closure(&[c3], &[]).unwrap().len(), made.reach(&c3).len());
+        assert_eq!(pack::closure(&[c3], &[c1]).unwrap().len(), 7);
+
+        // A push that brings an object the marks cover, and names
+        // another that nothing holds, is refused as before.
+        let absent = Oid::try_from([0x5a; 20].as_slice()).unwrap();
+        let broken = made.tree(&[("40000", "assets", dir), ("100644", "gone.txt", absent)]);
+        let c4 = made.commit(&broken, Some(&c3), "four");
+        let (report, _) = made.push("marks", &[(Some(c3), c4, &branch)], &[broken, c4]);
+        assert!(report.contains(&format!("ng {branch} missing objects: missing object {}", store::oid_hex(&absent))), "{report}");
+        assert_eq!((store::shown_whole(&c4), store::shown_whole(&broken)), (None, None));
+    }
+
+    /// The marking of what a push walked is work after its charge, and
+    /// stops where the message has no more room for it. What it leaves
+    /// unmarked is right as it is: the marks made are of whole objects,
+    /// the tip and what is nearest it first, and the next push reads
+    /// what was left, as every push did before the marks, and marks it.
+    #[test]
+    fn marking_cut_short_leaves_right_marks_and_the_next_push_goes_on() {
+        store::create_repo("cut").unwrap();
+        let branch = store::head_target("cut").unwrap();
+        let mut made = Made::default();
+        let (t1, files) = site_of(&mut made, "cut", "<p>one</p>");
+        let c1 = made.commit(&t1, None, "one");
+        // Room for five marks: the commit, the root, and the first
+        // three of what the root names, the directory and two files.
+        pack::set_marks_for_tests(5);
+        let (report, _) = made.push("cut", &[(None, c1, &branch)], &made.reach(&c1));
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(5));
+        let named: Vec<Oid> = crate::object::tree_entries(&made.0[&t1].1).unwrap().into_iter().map(|e| e.oid).collect();
+        let marked: Vec<Oid> = [c1, t1].into_iter().chain(named.iter().copied()).filter(|o| store::shown_whole(o).is_some()).collect();
+        assert_eq!(marked, [&[c1, t1], &named[..3]].concat());
+        assert_eq!(store::shown_whole(&named[0]), Some(ObjectType::Tree), "the directory, which sorts first");
+        // What a walk from a tip over this root reads: the 23 files the
+        // root names that have no mark. The 25 under the directory have
+        // none either, and are not asked about: the directory's covers
+        // them.
+        let left: u64 = named[3..named.len() - 1].iter().map(|o| store::get_object_stored(o).unwrap().zlib().len() as u64 + 5).sum();
+        assert!(left > files * 2 / 5 && left < files / 2, "{left} of {files}");
+
+        // The page changed, with room for no mark at all: the walk reads
+        // those, and no more than those.
+        pack::set_marks_for_tests(0);
+        let (t2, _) = site_of(&mut made, "cut", "<p>two</p>");
+        let c2 = made.commit(&t2, Some(&c1), "two");
+        let brought: Vec<Oid> = made.reach(&c2).into_iter().filter(|o| !store::has_object(o)).collect();
+        let (report, loaded) = made.push("cut", &[(Some(c1), c2, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(loaded, left);
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(5));
+
+        // The same again with room: it reads them once more, and marks
+        // each, with the root and the commit it brings.
+        pack::set_marks_for_tests(usize::MAX);
+        let (t3, _) = site_of(&mut made, "cut", "<p>three</p>");
+        let c3 = made.commit(&t3, Some(&c2), "three");
+        let brought: Vec<Oid> = made.reach(&c3).into_iter().filter(|o| !store::has_object(o)).collect();
+        let (report, loaded) = made.push("cut", &[(Some(c2), c3, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        // (And the commit before, which the walk of the refs reads.)
+        assert_eq!(loaded, left + store::get_object_stored(&c2).unwrap().zlib().len() as u64 + 5);
+        assert!(crate::object::tree_entries(&made.0[&t3].1).unwrap().iter().all(|e| store::shown_whole(&e.oid).is_some()));
+        assert_eq!((store::shown_whole(&c3), store::shown_whole(&t3)), (Some(ObjectType::Commit), Some(ObjectType::Tree)));
+        // 5, the 23 files, the page, the root and the commit; and the
+        // commit between, which the walk of the refs read and marked.
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(5 + 23 + 3 + 1));
+        // And the push after reads none of them.
+        let (t4, _) = site_of(&mut made, "cut", "<p>four</p>");
+        let c4 = made.commit(&t4, Some(&c3), "four");
+        let brought: Vec<Oid> = made.reach(&c4).into_iter().filter(|o| !store::has_object(o)).collect();
+        let (report, loaded) = made.push("cut", &[(Some(c3), c4, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(loaded, 0);
+    }
+
+    /// No mark is made for an object that lacks anything. A tree whose
+    /// file never came is stored with the push that brought it, as
+    /// every pack's objects are, and is not marked, nor the commit over
+    /// it, nor what the walk had visited when it found the file missing;
+    /// the push is refused as before. A command of the same push that
+    /// lacks nothing has its objects marked. A push that is read and not
+    /// applied marks nothing of what it brings, and one whose ref moved
+    /// meanwhile marks what it stored.
+    #[test]
+    fn a_tree_with_a_child_missing_is_never_marked() {
+        store::create_repo("lacking").unwrap();
+        let mut made = Made::default();
+        let (here, gone) = (made.blob(b"here\n"), made.blob(b"never sent\n"));
+        let sub = made.tree(&[("100644", "gone.txt", gone)]);
+        let lacking = made.tree(&[("100644", "a-here.txt", here), ("40000", "sub", sub)]);
+        let bad = made.commit(&lacking, None, "lacking");
+        let good_tree = made.tree(&[("100644", "here.txt", here)]);
+        let good = made.commit(&good_tree, None, "whole");
+        let (report, _) = made.push("lacking", &[(None, good, "refs/heads/good"), (None, bad, "refs/heads/bad")], &[here, sub, lacking, bad, good_tree, good]);
+        assert!(report.contains("ok refs/heads/good") && report.contains(&format!("ng refs/heads/bad missing objects: missing object {}", store::oid_hex(&gone))), "{report}");
+        assert!(store::has_object(&lacking) && store::has_object(&bad) && store::has_object(&sub));
+        for oid in [bad, lacking, sub, gone] {
+            assert_eq!(store::shown_whole(&oid), None);
+        }
+        assert!(all_marked(&made, &good));
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(3));
+
+        // Pushed again with nothing new: still missing, still unmarked,
+        // whatever else of it is marked.
+        let (report, _) = made.push("lacking", &[(None, bad, "refs/heads/bad")], &[]);
+        assert!(report.contains("ng refs/heads/bad missing objects"), "{report}");
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(3));
+
+        // Read and checked with the file, and never applied (a charge
+        // that failed): the verdict is ok, and nothing it brings is
+        // marked, since nothing of it is stored.
+        let (request, body) = made.request(&[(None, bad, "refs/heads/bad")], &[gone]);
+        let checked = prepare("lacking", &request, &body, &mut |_| Ok(())).ok().unwrap();
+        assert_eq!(checked.verdicts, vec![Ok(())]);
+        assert!(!checked.whole.is_empty());
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(3));
+        assert!(!store::has_object(&gone));
+
+        // Applied after the ref was set by another push: the command is
+        // refused, its pack is stored, and what its check walked is
+        // whole in the store and marked.
+        store::set_ref("lacking", "refs/heads/bad", good).unwrap();
+        let report = String::from_utf8(handle("lacking", request, checked).report).unwrap();
+        assert!(report.contains("ng refs/heads/bad ref changed since advertisement"), "{report}");
+        assert!(all_marked(&made, &bad));
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(7));
+    }
+
+    /// Whatever is pushed, in whatever order and with whatever room for
+    /// marks, every mark is of an object the store holds with all it
+    /// reaches, and a push is taken exactly when the store and its pack
+    /// hold everything its tip reaches: a mark never lets through a tip
+    /// that lacks an object. Histories made at random over a few files,
+    /// pushed with objects left out at random, some stored by a batch
+    /// with no ref, some staged by an upload's walk in short steps.
+    #[test]
+    fn marks_are_right_whatever_is_pushed() {
+        store::create_repo("random").unwrap();
+        crate::upload::clear_for_tests();
+        // xorshift: the same pushes at every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut made = Made::default();
+        let blobs: Vec<Oid> = (0..10).map(|i| made.blob(format!("file {i}\n").as_bytes())).collect();
+        let (mut trees, mut commits): (Vec<Oid>, Vec<Oid>) = (Vec::new(), Vec::new());
+        let (mut taken, mut refused, mut staged) = (0, 0, 0);
+        for round in 0..150 {
+            // A new tree of some files and some earlier trees, and a
+            // commit of it on an earlier commit or on none.
+            let mut entries: Vec<(&str, String, Oid)> = Vec::new();
+            for (i, blob) in blobs.iter().enumerate() {
+                if rand(3) == 0 {
+                    entries.push(("100644", format!("f{i}"), *blob));
+                }
+            }
+            for i in 0..2 {
+                if !trees.is_empty() && rand(2) == 0 {
+                    entries.push(("40000", format!("d{i}"), trees[rand(trees.len())]));
+                }
+            }
+            entries.push(("100644", "round".into(), made.blob(format!("round {round}\n").as_bytes())));
+            let tree = made.tree(&entries.iter().map(|(m, n, o)| (*m, n.as_str(), *o)).collect::<Vec<_>>());
+            trees.push(tree);
+            let parent = (!commits.is_empty() && rand(4) != 0).then(|| commits[rand(commits.len())]);
+            let tip = made.commit(&tree, parent.as_ref(), &format!("round {round}"));
+            commits.push(tip);
+
+            // What the push brings: what the store lacks of the tip's
+            // objects, one in three times with one of them left out.
+            let reach = made.reach(&tip);
+            let mut brought: Vec<Oid> = reach.iter().copied().filter(|o| !store::has_object(o)).collect();
+            if rand(3) == 0 {
+                brought.remove(rand(brought.len()));
+            }
+            let whole = reach.iter().all(|o| store::has_object(o) || brought.contains(o));
+            pack::set_marks_for_tests([0, 2, usize::MAX, usize::MAX][rand(4)]);
+            let refname = format!("refs/heads/r{round}");
+            match rand(4) {
+                // A batch: stored, with no ref and no check, and no mark.
+                0 => {
+                    let marks = store::marks_for_tests().len();
+                    let (request, body) = made.request(&[], &brought);
+                    if !brought.is_empty() {
+                        apply("random", request, &body);
+                    }
+                    assert_eq!(store::marks_for_tests().len(), marks, "round {round}");
+                }
+                // A batch, then the upload's walk of the tip, in steps
+                // of three objects: staged exactly when nothing lacks.
+                1 => {
+                    let (request, body) = made.request(&[], &brought);
+                    if !brought.is_empty() {
+                        apply("random", request, &body);
+                    }
+                    crate::upload::set_step_objects_for_tests(3);
+                    let mut body = pkt_line(format!("ic-stage {}\n", store::oid_hex(&tip)).as_bytes());
+                    body.extend_from_slice(FLUSH_PKT);
+                    let line = loop {
+                        let report = String::from_utf8(apply("random", parse_request(&body).unwrap(), &body).report).unwrap();
+                        assert!(pack::marks_are_sound_for_tests().is_ok(), "round {round}: {:?}", pack::marks_are_sound_for_tests());
+                        if !report.contains(" walking ") {
+                            break report;
+                        }
+                    };
+                    assert_eq!(line.contains(" staged"), whole, "round {round}: {line}");
+                    assert_eq!(line.contains(" missing "), !whole, "round {round}: {line}");
+                    staged += usize::from(whole);
+                }
+                // A push of the tip to a new branch.
+                _ => {
+                    let (report, _) = made.push("random", &[(None, tip, &refname)], &brought);
+                    assert_eq!(report.contains(&format!("ok {refname}")), whole, "round {round}: {report}");
+                    assert_eq!(report.contains(&format!("ng {refname} missing objects")), !whole, "round {round}: {report}");
+                    taken += usize::from(whole);
+                    refused += usize::from(!whole);
+                }
+            }
+            assert!(pack::marks_are_sound_for_tests().is_ok(), "round {round}: {:?}", pack::marks_are_sound_for_tests());
+        }
+        assert!(taken > 20 && refused > 10 && staged > 5, "{taken} taken, {refused} refused, {staged} staged");
+        assert!(store::marks_for_tests().len() > 100);
     }
 
     /// A push carries at most `MAX_COMMANDS` commands, said where the

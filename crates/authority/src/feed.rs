@@ -26,6 +26,13 @@ use crate::tenancy::{self, Vote};
 
 /// The most events kept per feed.
 pub const MAX_EVENTS: usize = 200;
+/// The most bytes of Atom a feed is served as, under the 2 MiB a reply
+/// may be. A feed's stored events are under 600 KB at the worst, but an
+/// '&' or a '"' is five or six bytes once escaped, and a reason or a
+/// path may be all of them: a voter could fill a feed that no longer
+/// fitted a reply, and was then not served at all (audit 2026-12-21, a
+/// low). Such a feed is served as its newest entries that fit.
+pub const MAX_FEED_BYTES: usize = 1_500_000;
 /// How often ic-git asks the governor what changed.
 #[cfg_attr(test, allow(dead_code))]
 pub const GOVERNOR_POLL_SECS: u64 = 300;
@@ -54,6 +61,14 @@ pub struct Event {
     pub actor: Option<String>,
 }
 
+/// A feed as stored: one value, read and written whole for each write
+/// (`append`), and read whole to serve it. Full, it is about 80 KB of
+/// ballots with short reasons, and under 600 KB at the worst (200 policy
+/// ballots, each with a 512-byte path and a 1 KB reason). A key for each
+/// event would make a write small and a read 200 reads, and would change
+/// the stored format of every feed there is, for a notification surface:
+/// it is kept as one value, and what writes two events writes them at
+/// once.
 #[derive(Serialize, Deserialize, Default)]
 struct Log {
     next: u64,
@@ -137,18 +152,20 @@ fn append(feed: &Feed, new: Vec<New>) -> u64 {
     n
 }
 
+/// An event of now.
+fn new(kind: &'static str, title: String, detail: String, subject: Option<String>, actor: Option<&Principal>) -> New {
+    New {
+        at_ns: crate::clock::now_ns(),
+        kind,
+        title,
+        detail,
+        subject,
+        actor: actor.map(Principal::to_text),
+    }
+}
+
 fn one(feed: &Feed, kind: &'static str, title: String, detail: String, subject: Option<String>, actor: Option<&Principal>) {
-    append(
-        feed,
-        vec![New {
-            at_ns: crate::clock::now_ns(),
-            kind,
-            title,
-            detail,
-            subject,
-            actor: actor.map(Principal::to_text),
-        }],
-    );
+    append(feed, vec![new(kind, title, detail, subject, actor)]);
 }
 
 fn short(commit: &str) -> &str {
@@ -160,14 +177,6 @@ fn count_text(approvals: u32, objections: u32, required: u32) -> String {
         format!("{approvals} of {required}")
     } else {
         format!("{approvals} of {required}, {objections} objecting")
-    }
-}
-
-fn decision_text(decision: Vote) -> &'static str {
-    match decision {
-        Vote::Approve => "approve",
-        Vote::Reject => "reject",
-        Vote::Object => "object",
     }
 }
 
@@ -239,54 +248,53 @@ pub fn after_push(repo: &str, branch: &str, tip_before: Option<Oid>, tip: Oid) {
 /// commit's standing before it, so a ballot that brings the commit to the
 /// threshold is followed by a "reached" event.
 pub fn ballot(repo: &str, who: &Principal, commit: &str, decision: Vote, reason: Option<&str>, t: &ic_multisig::Tally, was_reached: bool) {
-    let feed = Feed::Repo(repo.to_string());
-    one(
-        &feed,
+    // Both events in one write: a feed is one value, read and written
+    // whole, and until 2026-12 a ballot that reached the threshold did
+    // that twice.
+    let mut events = vec![new(
         "ballot",
-        format!("{} commit {}", decision_text(decision), short(commit)),
+        format!("{} commit {}", decision.as_str(), short(commit)),
         with_reason(
-            format!("{who} voted {} on {commit}: now {}", decision_text(decision), count_text(t.approvals, t.objections, t.required)),
+            format!("{who} voted {} on {commit}: now {}", decision.as_str(), count_text(t.approvals, t.objections, t.required)),
             reason,
         ),
         Some(commit.to_string()),
         Some(who),
-    );
+    )];
     if t.required > 0 && t.reached && !was_reached {
-        one(
-            &feed,
+        events.push(new(
             "reached",
             format!("commit {} reached {} votes", short(commit), t.required),
             format!("{commit} may now be served and deployed"),
             Some(commit.to_string()),
             None,
-        );
+        ));
     }
+    append(&Feed::Repo(repo.to_string()), events);
 }
 
 /// A ballot on a policy change, and whether it applied the change.
 pub fn policy_ballot(repo: &str, who: &Principal, change: &str, decision: Vote, reason: Option<&str>, t: &ic_multisig::Tally) {
-    let feed = Feed::Repo(repo.to_string());
-    one(
-        &feed,
+    let mut events = vec![new(
         "policy",
-        format!("{} policy change: {change}", decision_text(decision)),
+        format!("{} policy change: {change}", decision.as_str()),
         with_reason(
-            format!("{who} voted {} on \"{change}\": now {}", decision_text(decision), count_text(t.approvals, t.objections, t.required)),
+            format!("{who} voted {} on \"{change}\": now {}", decision.as_str(), count_text(t.approvals, t.objections, t.required)),
             reason,
         ),
         Some(change.to_string()),
         Some(who),
-    );
+    )];
     if t.reached {
-        one(
-            &feed,
+        events.push(new(
             "policy",
             format!("policy changed: {change}"),
             format!("\"{change}\" reached {} votes and is in effect", t.required),
             Some(change.to_string()),
             None,
-        );
+        ));
     }
+    append(&Feed::Repo(repo.to_string()), events);
 }
 
 /// A wasm deploy's outcome, from the record the deploy history keeps.
@@ -503,9 +511,9 @@ fn reconcile(m: &mut Mirror, open: &[GovProposal], pages: &[GovLogPage]) -> Vec<
             out.push(New {
                 at_ns: b.at_ns,
                 kind: "ballot",
-                title: format!("{} proposal {id}", decision_text(b.decision)),
+                title: format!("{} proposal {id}", b.decision.as_str()),
                 detail: with_reason(
-                    format!("{} voted {} on proposal {id} ({})", b.approver, decision_text(b.decision), change.describe()),
+                    format!("{} voted {} on proposal {id} ({})", b.approver, b.decision.as_str(), change.describe()),
                     b.reason.as_deref(),
                 ),
                 subject: Some(id.to_string()),
@@ -668,9 +676,13 @@ pub async fn poll_governor() -> Result<u64, String> {
         if m.generation != start.generation {
             return Err("the governor changed during the poll; its answers are discarded".to_string());
         }
+        let before = m.clone();
         let new = reconcile(&mut m, &open, &pages);
         let n = append(&Feed::Canister, new);
-        crate::kv::set_json(MIRROR_KEY, &m);
+        // Most polls find nothing new, and leave the mirror as it is.
+        if m != before {
+            crate::kv::set_json(MIRROR_KEY, &m);
+        }
         Ok(n)
     }
 }
@@ -727,19 +739,25 @@ fn atom(feed: &Feed, events: &[Event], canister: &str, base: &str) -> String {
     ));
     s.push_str(&format!("  <updated>{}</updated>\n", rfc3339(updated)));
     s.push_str("  <author><name>ic-git</name></author>\n");
+    const END: &str = "</feed>\n";
     for e in events.iter().rev() {
-        s.push_str("  <entry>\n");
-        s.push_str(&format!("    <id>{}:{}</id>\n", esc(&id), e.seq));
-        s.push_str(&format!("    <title>{}</title>\n", esc(&e.title)));
-        s.push_str(&format!("    <updated>{}</updated>\n", rfc3339(e.at_ns)));
+        let mut entry = String::from("  <entry>\n");
+        entry.push_str(&format!("    <id>{}:{}</id>\n", esc(&id), e.seq));
+        entry.push_str(&format!("    <title>{}</title>\n", esc(&e.title)));
+        entry.push_str(&format!("    <updated>{}</updated>\n", rfc3339(e.at_ns)));
         if let Some(a) = &e.actor {
-            s.push_str(&format!("    <author><name>{}</name></author>\n", esc(a)));
+            entry.push_str(&format!("    <author><name>{}</name></author>\n", esc(a)));
         }
-        s.push_str(&format!("    <category term=\"{}\"/>\n", esc(&e.kind)));
-        s.push_str(&format!("    <content type=\"text\">{}</content>\n", esc(&e.detail)));
-        s.push_str("  </entry>\n");
+        entry.push_str(&format!("    <category term=\"{}\"/>\n", esc(&e.kind)));
+        entry.push_str(&format!("    <content type=\"text\">{}</content>\n", esc(&e.detail)));
+        entry.push_str("  </entry>\n");
+        // Newest first, so what does not fit is the oldest.
+        if s.len() + entry.len() + END.len() > MAX_FEED_BYTES {
+            break;
+        }
+        s.push_str(&entry);
     }
-    s.push_str("</feed>\n");
+    s.push_str(END);
     s
 }
 
@@ -751,9 +769,18 @@ fn esc(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            // XML 1.0 has no way to carry these; they come only from a
-            // reason or a message, where a space loses nothing.
+            // XML 1.0 has no way to carry these, as text or as a character
+            // reference: its Char is #x9, #xA, #xD, #x20 to #xD7FF, #xE000
+            // to #xFFFD and #x10000 to #x10FFFF. So the C0 controls but tab
+            // and newline (a carriage return too, which a reader would
+            // turn into a newline anyway), and U+FFFE and U+FFFF; a Rust
+            // char is never a surrogate. They come only from a reason or
+            // a message, where a space loses nothing. Until 2026-12 the
+            // last two went through (audit 2026-12-21, a low), and one
+            // ballot with U+FFFF in its reason left the repo's feed not
+            // well-formed for a strict reader.
             c if (c as u32) < 0x20 && c != '\n' && c != '\t' => out.push(' '),
+            '\u{fffe}' | '\u{ffff}' => out.push(' '),
             c => out.push(c),
         }
     }
@@ -808,6 +835,57 @@ mod tests {
     #[test]
     fn escapes_xml_and_drops_control_characters() {
         assert_eq!(esc("a<b>&\"c\"\u{1}d\n"), "a&lt;b&gt;&amp;&quot;c&quot; d\n");
+    }
+
+    /// A feed is served whole while it fits a reply, and as its newest
+    /// entries when its text, escaped, would not.
+    #[test]
+    fn a_feed_too_long_for_a_reply_is_served_as_its_newest_entries() {
+        let event = |seq: u64, fill: &str| Event {
+            seq,
+            at_ns: seq,
+            kind: "policy".into(),
+            title: format!("approve policy change: {}", fill.repeat(512)),
+            detail: format!("voted on \"{}\". Reason: {}", fill.repeat(512), fill.repeat(1024)),
+            subject: None,
+            actor: None,
+        };
+        let feed = Feed::Repo("feed-long".into());
+        let plain: Vec<Event> = (0..MAX_EVENTS as u64).map(|i| event(i, "a")).collect();
+        let whole = atom(&feed, &plain, "aaaaa-aa", "https://x");
+        assert_eq!(whole.matches("<entry>").count(), MAX_EVENTS, "the largest feed of plain text is served whole");
+        assert!(whole.len() < MAX_FEED_BYTES / 2);
+
+        let escaped: Vec<Event> = (0..MAX_EVENTS as u64).map(|i| event(i, "&")).collect();
+        let cut = atom(&feed, &escaped, "aaaaa-aa", "https://x");
+        let entries = cut.matches("<entry>").count();
+        assert!(cut.len() <= MAX_FEED_BYTES && entries < MAX_EVENTS && entries > MAX_EVENTS / 2, "{} bytes, {entries} entries", cut.len());
+        assert!(cut.ends_with("  </entry>\n</feed>\n"));
+        assert!(cut.contains(&format!(":{}</id>", MAX_EVENTS - 1)) && !cut.contains(":0</id>"), "the newest, not the oldest");
+        assert_eq!(cut.matches("</entry>").count(), entries, "whole entries only");
+    }
+
+    /// What `esc` writes is text XML 1.0 can carry: every character of it
+    /// is in the Char production, whatever went in, and what is in it
+    /// already goes through.
+    #[test]
+    fn what_is_escaped_is_xml_1_0_text() {
+        fn xml_char(c: char) -> bool {
+            matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+        }
+        assert_eq!(esc("a\u{ffff}b\u{fffe}c"), "a b c");
+        assert_eq!(esc("\u{0}\u{8}\u{b}\u{c}\r\u{e}\u{1f}"), "       ");
+        // The edges of each range, and the planes' own last two code
+        // points, which XML 1.0 takes: only the BMP's are forbidden.
+        let kept = "\t\n \u{7f}\u{85}\u{d7ff}\u{e000}\u{fdd0}\u{fffd}\u{10000}\u{1fffe}\u{1ffff}\u{10ffff}";
+        assert_eq!(esc(kept), kept);
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let out = esc(&c.to_string());
+            assert!(out.chars().all(xml_char), "U+{:04X} -> {out:?}", c as u32);
+            if xml_char(c) && !matches!(c, '&' | '<' | '>' | '"' | '\r') {
+                assert_eq!(out, c.to_string(), "U+{:04X}", c as u32);
+            }
+        }
     }
 
     /// A repo's feed: valid Atom, newest first, capped.
@@ -991,5 +1069,14 @@ mod tests {
         assert_eq!(kinds, ["awaiting", "ballot", "reached"]);
         assert!(ev[1].detail.ends_with("Reason: looks right"));
         assert_eq!(ev[1].actor.as_deref(), Some(owner.to_text().as_str()));
+
+        // A policy ballot that applies its change reports both too. Each
+        // pair is one write of the feed, numbered and timed as two.
+        policy_ballot("feed-c", &owner, "require 2 votes", Vote::Approve, None, &t);
+        let ev = events(&Feed::Repo("feed-c".into()));
+        assert_eq!(ev.iter().map(|e| e.seq).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!((ev[3].kind.as_str(), ev[4].title.as_str()), ("policy", "policy changed: require 2 votes"));
+        assert_eq!((ev[3].actor.is_some(), ev[4].actor.is_some()), (true, false));
+        assert_eq!((ev[1].at_ns, ev[3].at_ns), (ev[2].at_ns, ev[4].at_ns));
     }
 }

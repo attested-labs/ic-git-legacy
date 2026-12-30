@@ -103,8 +103,10 @@ owner, each role its own places (a member moves to a role that has a
 place; until 2026-12 one limit of 32 held both, and an owner, who adds
 writers alone even on a governed repo, could fill it with writers and
 keep a vote from adding a voter); a deploy's `source_path`
-and a site's root of at most 512 bytes, in the configs and in a pending
-policy change that names one; at most 8 pending policy changes for each
+and a site's root of at most 512 bytes, with no control character in
+them (since 2026-12, for a path set from then on: a newline in one names
+no file, and read as text of its own wherever the path was shown), in
+the configs and in a pending policy change that names one; at most 8 pending policy changes for each
 approver, so 264 at the very most; at most eight domains. Until 2026-11
 the members and the paths had no limit, and with them neither had the
 pending changes.
@@ -400,6 +402,24 @@ on a line after its author, passed the fast-forward check and moved the
 deploy branch back, and a site could serve a tree git did not show its
 reviewers.
 
+An annotated tag likewise: its object is the one on its first line
+(crates/types/src/tag.rs, which every reader here goes through), and a
+push that brings a tag not in git's form is refused, in a pack or in an
+upload's parts: a first line that is not `object` and an id (`a tag
+does not start with its object`, `a tag's object id is malformed`), no
+`type` line after it or no `tag` line after that, or a second `object`,
+`type` or `tag` line in the header (`a tag names more than one
+object`). What follows the header's empty line is the message, a
+signature with it, and is free text. Until 2026-12 a tag was not
+checked, and one reader took the first `object` line of the header
+wherever it stood while another took the first line alone, so the walk
+of what a push must bring and the walk of what the refs reach could
+follow one tag to two places (an audit finding). A tag stored before
+then is read the same one way: the object on its first line, or, where
+that line names none, nothing at all; such a tag is an object that
+leads nowhere (a clone is sent the tag alone, and a rev that names it
+is refused as naming no commit).
+
 A push's checks cost what the push brings. Every command is checked for
 objects it reaches that the store does not hold, and an update for being
 a fast-forward; the commands of one push share that work: the history
@@ -487,7 +507,14 @@ not use:
   more init code than a chain takes: 49,152 bytes) or a deploy skipped
   as already deployed: the whole charge comes back, and nothing is held
   of the gas balance. A record of ic-git's own that had to wait for the
-  lock goes before any other send (docs/GOVERNOR.md).
+  lock goes before any other send (docs/GOVERNOR.md). So does a send
+  whose payer's gas balance is under what it would hold at the lowest
+  fee a send is signed at (the tip floor, 1 gwei unless the operators
+  set another), unless a hold of theirs is open: it is refused before
+  the send lock is taken. The lock is one for every repo and is held
+  through the chain reads; until 2026-12 a caller with no gas balance
+  held it for those seconds as often as it asked, and another repo's
+  send that began meanwhile failed.
 - **No provider can hold the transaction** (a nonce, fee or balance read
   failed, the gas balance or the float could not cover it, the signature
   failed, or a provider refused it: nonce too high,
@@ -645,6 +672,16 @@ it.
   deposit in one wallet session, the withdrawal, and a finish button for
   each transfer not yet settled, and lists the recent charges.
 
+The balances, the holds on them and the transfers in flight (gas,
+cycles and ICP deposits alike) are stored values, and one that does not
+decode is never read as an empty one: every call that reads it is
+refused with an error naming the key it is under, and writes nothing
+over it, until an operator has put it right. The queries that list them
+(`gas_holds`, `pending_gas_transfers`, `failed_gas_transfers`, and
+those of the cycles and ICP deposits) reject with the same error. Until
+2026-12 such a value read as no holds or no transfers, and the next
+write forgot what was there.
+
 A cycles balance is not refundable yet; that needs the reverse of the
 ledger flow. A gas balance is, being the same asset going back.
 
@@ -693,10 +730,15 @@ repo's commit, each a record kept for good and, with one vote required,
 an entry in the approved set the git side is sent whole. A commit a
 forced push left behind takes no new ballots; the ones it has stay on
 record. Ballots are still kept for as long as the repo is: on a commit of
-the repo, which a push paid for.
+the repo, which a push paid for. The one end is to the ballots of
+principals who vote no longer: past 132 ballots on one commit
+(`MAX_BALLOTS`) the oldest of theirs are dropped, and none of an
+approver's.
 
-What the ballots are counted for has an end. Every ballot, and every
-change of the threshold or the voters, counts the approved set again and
+What the ballots are counted for has an end. A ballot moves its own
+commit in the approved set (`note_ballot`); a change of the threshold or
+the voters, and a ballot that finds the list below full, counts the set
+again and
 sends it to the git side whole; until 2026-11 that was over every commit
 the repo had ever taken a ballot on, so one ballot's work grew with the
 repo's whole past. A repo now counts at most 200 commits: the 100
@@ -863,9 +905,20 @@ deltas) in batches of up to 1.8 MB, four requests at a time (`--jobs`),
 and an object too large for one request in parts. It then has the tip
 staged and runs `git push`. Run again after any failure, it sends only
 what is still missing. It waits when the owner's hourly allowance holds
-a charge back, and for up to an hour when the cover does not stretch to
-a request (`insufficient balance for push`); `--no-push` stops once the
+a charge back (for as long as the answer says, an hour at most at a
+time), and for up to an hour when the cover does not stretch to a
+request (`insufficient balance for push`); `--no-push` stops once the
 tip is staged.
+
+The token can be given in `IC_GIT_TOKEN` in place of the URL, which
+keeps it out of the tool's command line as `ps` shows it; either way
+`git push` is given the URL without it, and the token as an
+`Authorization` header for that URL in git's environment
+(`http.<url>.extraHeader`). An `http:` URL is taken only for this
+machine (`localhost`, a name under `.localhost`, `127.0.0.1`, `[::1]`):
+anywhere else the token would go in clear, and the tool refuses before
+it sends anything. What the canister or a gateway answers, and what git
+prints, is printed with its control characters escaped (`\u001b`).
 
 Every request is a receive-pack request (`POST /<repo>.git/git-receive-pack`)
 with no commands, so it is a push in all but moving a ref: the same
@@ -954,11 +1007,30 @@ none of these requests: a push certificate signs commands, and they
 have none (signed_push.rs refuses an unsigned request before it is
 read). Uploads to such a repo wait on a certificate for them.
 
-Each push still walks the repo's whole commit history: its connectivity
-check gathers every commit the refs reach before it walks what the push
-brings (receive.rs `Walk::connected`). That walk is part of the read the
-push pays for, and is held to the read's 30 billion instructions, which
-bounds how long a history a repo can take pushes to.
+A push's connectivity check reads what the push brings and what it
+changes, and stops at what an earlier walk showed whole (store.rs
+`shown_whole`, a stable map of marks, of the store and not of a repo,
+since nothing is ever taken out of the store): a commit and its
+history, a directory the push left as it was, a file it left as it was.
+The marks are made of objects the store holds, never of ones a push
+only carries: for the commits and tags the refs reach, as a push's
+check reads them (pack.rs `history_in`); for what a push's check
+walked, once its pack is stored (pack.rs `show_whole`); and for what an
+upload's walk reads, a file as it is read and anything else once every
+object it names is marked (upload.rs `stage`). Marking what a push
+walked is work after its charge, a stable write an object, and stops
+once the message has taken 10 billion instructions
+(`MARK_INSTRUCTIONS`), the tip and what is nearest it first; what it
+leaves unmarked is read again by the next push that meets it, and
+marked then. An object with no mark lacks nothing for that: it is
+walked. Until 2026-12 each push walked the repo's whole commit history,
+inflated every directory of its tip and loaded every file's stored
+value to learn its type: a push that changed one small file beside 50
+files of 2.9 MB read 2.8 MB of the store. The first push to a repo
+after the marks began still does, once, within the read's 30 billion
+instructions; a repo whose tip is more than that is walked by an
+upload's `ic-stage` of a new tip, which goes on over as many requests
+as it takes and keeps its marks from each.
 
 Measured 2026-12-10 on a local replica, the split canisters, with the
 benchmark of docs/LARGE_SITES.md (curve-frontend's default branch:
@@ -1071,7 +1143,9 @@ The kind is each entry's `<category>`; the actor, when there is one, its
 and outcomes (docs/GOVERNOR.md, "Following it") and the `ic-git#canister`
 record. Each feed keeps its newest 200 events; the records themselves are
 elsewhere (`get_deploy_history`, the registry, the governor's `log`), so
-a feed tells you to look, it is not what you check.
+a feed tells you to look, it is not what you check. A feed is served as
+at most 1.5 MB of Atom: one whose events, escaped, come to more (reasons
+and paths full of `&` or `"`) is served as its newest entries that fit.
 
 ## App canisters
 
@@ -1176,7 +1250,10 @@ themselves sole approver, and push anything:
   from the repo's record, which every call on the repo reads, and the
   rent tick reads for every repo (a page of them a message; until
   2026-12 `create_repo` read them all too, for a label an index now
-  holds, and the tick rewrote every one in a single message): kept in it until
+  holds, as `my_repos`, the check before an install into a canister not
+  the repo's own, and a change of operators did, which read indexes of
+  a principal's repos and of the app canisters now; and the tick
+  rewrote every one in a single message): kept in it until
   2026-12, they let a repo's approvers grow it to some 160 KB for
   nothing. A `SiteRoot` is applied by the git side, which keeps the site
   config: one it did not take (it was away, or frozen for the move)
@@ -1242,6 +1319,17 @@ What a site serves is the files of its served commit, each with the
 headers that bind it to the commit (`X-Ic-Git-Repo`, `X-Ic-Git-Commit`,
 `X-Ic-Git-Path`). Two things a whole web app needs come with it
 (docs/LARGE_SITES.md, sections 2 and 4).
+
+Every answer of a site also says `X-Content-Type-Options: nosniff`
+(since 2026-12), at the canister's host and at a site's domain: a page,
+a chunk, the redirect to a site's root, a miss, a refusal. It is among
+the headers each certificate covers (crates/serve `CERTIFIED_HEADERS`),
+so a replica cannot leave it off. A browser then takes a file for what
+its content type says, and the types are by file name (crates/serve
+`content_type`): a script is `.js` or `.mjs`, a stylesheet `.css`, and
+one served under another name is not run or applied. The git canister
+reads no `_headers`, so a site that needs another value for a path has
+it at a site host (section "Site hosts").
 
 A file past one answer, 1,900,000 bytes (crates/git/src/site.rs
 `MAX_BODY`), is served in chunks of that size, each certified on its
@@ -1598,8 +1686,9 @@ registrar, as the Curve frontend's was in 2022 -- can write the record.
 So the proof alone names only a domain that is nobody's yet. Before the
 authority charges or looks anything up, it asks the git side whose each
 name a list adds is (`get_domain_site`, a public query of the git
-canister: the repo that holds the name, and the nearest domain above it
-that a site holds), and refuses the list unless (tenancy.rs `may_name`):
+canister: the repo that holds the name, the nearest domain above it
+that a site holds, and the names under it that sites hold), and refuses
+the list unless (tenancy.rs `may_name`):
 
 - a name a site holds is held by a site of the same account as the repo
   naming it. Another account's site names it once its holder has given
@@ -1609,15 +1698,23 @@ that a site holds), and refuses the list unless (tenancy.rs `may_name`):
   that holder's account. The holder of a domain so holds every name
   under it: a hijacker of its DNS can move none of them and make no new
   one. The verifying extensions lean on this where they learn a name's
-  site from its host (docs/EXTENSION.md, "Zones").
+  site from its host (docs/EXTENSION.md, "Zones");
+- a domain above a name a site holds (`example.com` above
+  `app.example.com`) is named by a site of that holder's account.
+  Otherwise a hijacker of the domain's DNS would name it, nobody's as it
+  was, and by the rule before hold every name under it from then on: the
+  holder of `app.example.com` could name no other, nor its own apex.
+  Until 2026-12 the proof alone named such a domain. The git side lists
+  the sites with names under a domain, 32 at most; above that many an
+  operator names it, since a full list may leave another account's out.
 
 What is judged must still hold when the domains change, since the proofs
 are looked up in between and other calls land meanwhile. The authority
 judges the names again, as the accounts are then, in the message that
 sends the list; and it sends whose each name was when it asked, which
 the git side holds to what is so in the message that changes the domains
-(git site.rs `set_domains_as_seen`), refusing the list if a name, or the
-nearest held domain above it, changed hands. So of two accounts that
+(git site.rs `set_domains_as_seen`), refusing the list if a name, the
+nearest held domain above it, or the held names under it changed hands. So of two accounts that
 name one free domain at the same time, the first to land keeps it. A
 list refused so is refunded its fee, not its lookups, and may be sent
 again.
@@ -1626,7 +1723,7 @@ An operator's call may do either, proven as any call is, as an operator
 may take a domain off any site: it is how a domain whose holder is gone
 is handed on, and how a name under ic-git's own domain is given to a
 tenant's site. A repo with no owner is of no account: only an operator
-names a held name, or a name under one, for it. If whose a name is
+names a held name, or a name under or above one, for it. If whose a name is
 cannot be read (a git canister from before `get_domain_site`), the list
 is refused and nothing charged. Until 2026-12 a held domain moved to
 any site with its proof, and anyone named a name under one: a domain's
@@ -1970,6 +2067,19 @@ repository a token is minted for, the words WIPE ALL STATE on a reinstall
 wallet never signs this canister blind. Until this existed, no console
 write to the canister could be signed at all: the wallet asked, got "no
 such method", and stopped.
+
+The arguments are the asking dapp's to choose, so the text shown of them
+is held to what cannot read as words of the canister's own. The
+authority describes a call only if its repository name is one a repo can
+have, its target is `app` or a canister's id, its install mode, role and
+domains are ones the call takes, and its path or site root has no
+control character, double quote, backslash, or character that breaks or
+reorders a line; each path is shown in quotes. A call that fails any of
+these gets no description, so the wallet does not sign it, and is still
+open to a caller who signs its own calls (dfx, a script). Until 2026-12
+a name or a path was shown as it came, and a path with a quote or a
+newline in it could close the sentence it was shown in and begin
+another.
 
 Reinstall is the one destructive control, and it is built to be hard to
 do by accident: a red button opens a box naming the configured deploy

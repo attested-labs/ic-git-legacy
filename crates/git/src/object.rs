@@ -129,15 +129,15 @@ pub fn ident_time(ident: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
-/// The object an annotated tag points at.
-pub fn tag_target(content: &[u8]) -> Result<Oid, String> {
-    for line in header_lines(content) {
-        let line = std::str::from_utf8(line).map_err(|_| "non-utf8 tag header")?;
-        if let Some(hex) = line.strip_prefix("object ") {
-            return store::parse_oid(hex.get(..40).ok_or("short object line")?);
-        }
-    }
-    Err("tag without object".into())
+/// The object an annotated tag names: the one on its first line, the
+/// one reading every reader here takes (`ic_git_types::tag::target`;
+/// `StoredObject::tag_target` is the same of a tag not inflated whole).
+/// No push brings a tag that is not in git's form (`pack::read`, the
+/// upload). `None` for one stored before 2026-12 whose first line is no
+/// object line: it names nothing, wherever else in it an `object` line
+/// stands, and is an object that leads nowhere.
+pub fn tag_target(content: &[u8]) -> Option<Oid> {
+    ic_git_types::tag::target(content).map(|id| Oid::try_from(id.as_slice()).expect("20 bytes"))
 }
 
 /// Resolve a slash-separated path within a commit's tree to the object at
@@ -185,10 +185,20 @@ pub fn oid_at_path(commit_oid: &Oid, path: &str) -> Result<Oid, String> {
 
 /// Resolve a slash-separated path within a commit's tree to blob content.
 pub fn blob_at_path(commit_oid: &Oid, path: &str) -> Result<Vec<u8>, String> {
-    match node_at_path(commit_oid, path)? {
-        (store::ObjectType::Blob, content) => Ok(content),
-        _ => Err(format!("'{path}' is not a file")),
+    Ok(blob_at_path_within(commit_oid, path, usize::MAX)?.expect("no blob is past no bound"))
+}
+
+/// `blob_at_path` for a blob of at most `most` bytes, and `None` for a
+/// larger one. What is at the path and how large it is are read off its
+/// stored value: nothing that is not a blob is inflated to learn it is
+/// none, and no blob to learn it is too large to answer with.
+pub fn blob_at_path_within(commit_oid: &Oid, path: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
+    let oid = oid_at_path(commit_oid, path)?;
+    let stored = store::get_object_stored(&oid).ok_or("object missing")?;
+    if stored.object_type != store::ObjectType::Blob {
+        return Err(format!("'{path}' is not a file"));
     }
+    Ok((stored.size as usize <= most).then(|| stored.content()))
 }
 
 /// Header lines: everything up to the first empty line.
@@ -229,7 +239,7 @@ mod tests {
         assert_eq!(refs.parents, vec![blob]);
 
         let tag = format!("object {}\ntype commit\ntag v1\n\nmsg\n", store::oid_hex(&tree_oid));
-        assert_eq!(tag_target(tag.as_bytes()).unwrap(), tree_oid);
+        assert_eq!(tag_target(tag.as_bytes()), Some(tree_oid));
     }
 
     /// A commit is read as git reads it, and only so: the tree on its
@@ -279,6 +289,10 @@ mod tests {
         let commit_oid = store::put_object(ObjectType::Commit, commit.as_bytes());
 
         assert_eq!(blob_at_path(&commit_oid, "build/app.wat").unwrap(), b"(module)");
+        assert_eq!(blob_at_path_within(&commit_oid, "build/app.wat", 8).unwrap().as_deref(), Some(&b"(module)"[..]));
+        assert_eq!(blob_at_path_within(&commit_oid, "build/app.wat", 7), Ok(None));
+        assert_eq!(blob_at_path_within(&commit_oid, "build", 7), Err("'build' is not a file".to_string()));
+        assert_eq!(blob_at_path(&commit_oid, ""), Err("'' is not a file".to_string()));
         assert!(blob_at_path(&commit_oid, "build/missing.wat").is_err());
         assert!(blob_at_path(&commit_oid, "nope").is_err());
         // A file where a directory is expected.
