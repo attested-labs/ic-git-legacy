@@ -751,9 +751,18 @@ fn esc(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            // XML 1.0 has no way to carry these; they come only from a
-            // reason or a message, where a space loses nothing.
+            // XML 1.0 has no way to carry these, as text or as a character
+            // reference: its Char is #x9, #xA, #xD, #x20 to #xD7FF, #xE000
+            // to #xFFFD and #x10000 to #x10FFFF. So the C0 controls but tab
+            // and newline (a carriage return too, which a reader would
+            // turn into a newline anyway), and U+FFFE and U+FFFF; a Rust
+            // char is never a surrogate. They come only from a reason or
+            // a message, where a space loses nothing. Until 2026-12 the
+            // last two went through (audit 2026-12-21, a low), and one
+            // ballot with U+FFFF in its reason left the repo's feed not
+            // well-formed for a strict reader.
             c if (c as u32) < 0x20 && c != '\n' && c != '\t' => out.push(' '),
+            '\u{fffe}' | '\u{ffff}' => out.push(' '),
             c => out.push(c),
         }
     }
@@ -808,6 +817,29 @@ mod tests {
     #[test]
     fn escapes_xml_and_drops_control_characters() {
         assert_eq!(esc("a<b>&\"c\"\u{1}d\n"), "a&lt;b&gt;&amp;&quot;c&quot; d\n");
+    }
+
+    /// What `esc` writes is text XML 1.0 can carry: every character of it
+    /// is in the Char production, whatever went in, and what is in it
+    /// already goes through.
+    #[test]
+    fn what_is_escaped_is_xml_1_0_text() {
+        fn xml_char(c: char) -> bool {
+            matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+        }
+        assert_eq!(esc("a\u{ffff}b\u{fffe}c"), "a b c");
+        assert_eq!(esc("\u{0}\u{8}\u{b}\u{c}\r\u{e}\u{1f}"), "       ");
+        // The edges of each range, and the planes' own last two code
+        // points, which XML 1.0 takes: only the BMP's are forbidden.
+        let kept = "\t\n \u{7f}\u{85}\u{d7ff}\u{e000}\u{fdd0}\u{fffd}\u{10000}\u{1fffe}\u{1ffff}\u{10ffff}";
+        assert_eq!(esc(kept), kept);
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let out = esc(&c.to_string());
+            assert!(out.chars().all(xml_char), "U+{:04X} -> {out:?}", c as u32);
+            if xml_char(c) && !matches!(c, '&' | '<' | '>' | '"' | '\r') {
+                assert_eq!(out, c.to_string(), "U+{:04X}", c as u32);
+            }
+        }
     }
 
     /// A repo's feed: valid Atom, newest first, capped.
