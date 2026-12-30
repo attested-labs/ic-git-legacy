@@ -185,10 +185,20 @@ pub fn oid_at_path(commit_oid: &Oid, path: &str) -> Result<Oid, String> {
 
 /// Resolve a slash-separated path within a commit's tree to blob content.
 pub fn blob_at_path(commit_oid: &Oid, path: &str) -> Result<Vec<u8>, String> {
-    match node_at_path(commit_oid, path)? {
-        (store::ObjectType::Blob, content) => Ok(content),
-        _ => Err(format!("'{path}' is not a file")),
+    Ok(blob_at_path_within(commit_oid, path, usize::MAX)?.expect("no blob is past no bound"))
+}
+
+/// `blob_at_path` for a blob of at most `most` bytes, and `None` for a
+/// larger one. What is at the path and how large it is are read off its
+/// stored value: nothing that is not a blob is inflated to learn it is
+/// none, and no blob to learn it is too large to answer with.
+pub fn blob_at_path_within(commit_oid: &Oid, path: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
+    let oid = oid_at_path(commit_oid, path)?;
+    let stored = store::get_object_stored(&oid).ok_or("object missing")?;
+    if stored.object_type != store::ObjectType::Blob {
+        return Err(format!("'{path}' is not a file"));
     }
+    Ok((stored.size as usize <= most).then(|| stored.content()))
 }
 
 /// Header lines: everything up to the first empty line.
@@ -279,6 +289,10 @@ mod tests {
         let commit_oid = store::put_object(ObjectType::Commit, commit.as_bytes());
 
         assert_eq!(blob_at_path(&commit_oid, "build/app.wat").unwrap(), b"(module)");
+        assert_eq!(blob_at_path_within(&commit_oid, "build/app.wat", 8).unwrap().as_deref(), Some(&b"(module)"[..]));
+        assert_eq!(blob_at_path_within(&commit_oid, "build/app.wat", 7), Ok(None));
+        assert_eq!(blob_at_path_within(&commit_oid, "build", 7), Err("'build' is not a file".to_string()));
+        assert_eq!(blob_at_path(&commit_oid, ""), Err("'' is not a file".to_string()));
         assert!(blob_at_path(&commit_oid, "build/missing.wat").is_err());
         assert!(blob_at_path(&commit_oid, "nope").is_err());
         // A file where a directory is expected.
