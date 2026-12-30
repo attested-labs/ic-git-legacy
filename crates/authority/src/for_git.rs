@@ -239,8 +239,7 @@ pub fn submit_staged(seq: u64, repo: &str, commit_hex: &str, staged: u32, tail: 
 
 impl AuthoritySide for Authority {
     fn charge_push<'a>(&'a self, repo: &'a str, charge: PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
-        crate::tenancy::payer_named(repo, charge.payer);
-        ready(Ok(crate::tenancy::charge(repo, charge)))
+        ready(Ok(crate::tenancy::charge_named(repo, charge)))
     }
 
     fn submit_job<'a>(&'a self, seq: u64, repo: &'a str, commit_hex: &'a str, job: Job) -> Fut<'a, Reply<Result<(), String>>> {

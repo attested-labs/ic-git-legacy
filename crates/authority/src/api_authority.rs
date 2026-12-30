@@ -88,11 +88,7 @@ struct VotesView {
 fn ballot_info(b: tenancy::Ballot) -> BallotInfo {
     BallotInfo {
         principal: b.principal.to_text(),
-        decision: match b.decision {
-            tenancy::Vote::Approve => "approve",
-            tenancy::Vote::Reject => "reject",
-            tenancy::Vote::Object => "object",
-        },
+        decision: b.decision.as_str(),
         approve: b.approve,
         reason: b.reason,
         at_ns: b.at_ns,

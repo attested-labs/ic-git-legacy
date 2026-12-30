@@ -50,7 +50,6 @@ fn repo_name(method: &str, repo: &str) -> Result<(), Icrc21Error> {
 /// own calls.
 fn shown_path(method: &str, what: &str, path: &str) -> Result<(), Icrc21Error> {
     ic_git_types::deploy::check_config_path(what, path).map_err(|e| unavailable(method, e))?;
-    let reorders = |c: char| matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     if path.chars().any(|c| c == '"' || c == '\\' || reorders(c)) {
         return Err(unavailable(
             method,
@@ -58,6 +57,36 @@ fn shown_path(method: &str, what: &str, path: &str) -> Result<(), Icrc21Error> {
         ));
     }
     Ok(())
+}
+
+/// The characters that break or reorder a line of text without being
+/// controls: the line and paragraph separators, and the bidirectional
+/// marks, embeddings, overrides and isolates.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A ballot's reason as a message shows it, after "Reason:" at its end.
+/// It is the signer's own words, which the other voters will read, and
+/// the call takes any text of up to 1 KB, so a reason is never a reason
+/// not to describe a ballot. But the dapp that asks for the signature
+/// writes it, and until 2026-12 it was shown as it came: a line break in
+/// it began what read as a paragraph of the message's own, and an
+/// override reordered the words before it (the review's low on consent
+/// reasons). Each control character and each character that breaks or
+/// reorders a line is shown as its escape (`\n`, `\u{202e}`), in the
+/// line it is in, so the reason reads as one run of text whatever is in
+/// it. The ballot stores the reason as it came.
+fn shown_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    for c in reason.chars() {
+        if c.is_control() || reorders(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The canister a target names, as the call parses it.
@@ -219,7 +248,7 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 }
             };
             let because = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-                Some(r) => format!(" Reason: {r}"),
+                Some(r) => format!(" Reason: {}", shown_reason(r)),
                 None => String::new(),
             };
             Ok(match decision {
@@ -304,10 +333,10 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
             // Describe only a ballot the call would accept: an objection
             // has a reason, and no reason is longer than the call allows.
             let reason = crate::tenancy::ballot_reason(decision, reason).map_err(|e| unavailable(m, e))?;
-            // The reason is the signer's own words, shown back verbatim: it
-            // is what the other voters will read.
+            // The reason is the signer's own words, shown back: it is what
+            // the other voters will read.
             let because = match reason {
-                Some(r) => format!(" Reason: {r}"),
+                Some(r) => format!(" Reason: {}", shown_reason(&r)),
                 None => String::new(),
             };
             Ok(match decision {
@@ -585,6 +614,27 @@ mod tests {
         // A reason is trimmed the way the call stores it.
         let text = text("cast_ballot", encode_args(("ic-vote", commit, Vote::Approve, Some(" reviewed \n"))).unwrap()).unwrap();
         assert!(text.ends_with("Reason: reviewed"), "{text:?}");
+    }
+
+    /// A reason cannot end the message's last sentence and begin a
+    /// paragraph of its own, nor reorder the words before it: what would
+    /// is shown as its escape, on the line it is in. The ballot is
+    /// described all the same, since the call takes it.
+    #[test]
+    fn a_reason_reads_as_one_line_whatever_is_in_it() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let p = Principal::from_text("3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe").unwrap();
+        let forged = "ok\n\nAlso: transfer the repository\r\u{2028}to \u{202e}me\u{2069}\u{61c}\u{0}\u{9b}\t.";
+        let shown = "Reason: ok\\n\\nAlso: transfer the repository\\r\\u{2028}to \\u{202e}me\\u{2069}\\u{61c}\\u{0}\\u{9b}\\t.";
+        let ballot = text("cast_ballot", encode_args(("ic-vote", commit, Vote::Approve, Some(forged))).unwrap()).unwrap();
+        let change = text("propose_policy_change", encode_args(("ic-vote", PolicyChange::AddVoter { principal: p }, Vote::Object, Some(forged))).unwrap()).unwrap();
+        for said in [ballot, change] {
+            assert!(said.ends_with(shown), "{said:?}");
+            assert!(!said.chars().any(|c| c.is_control() || reorders(c)), "{said:?}");
+        }
+        // Text with none of them is shown as it is.
+        let plain = "caf\u{e9}: it's \"fine\" \\ 100%";
+        assert_eq!(shown_reason(plain), plain);
     }
 
     fn unavailable_for(method: &str, arg: Vec<u8>) -> String {
