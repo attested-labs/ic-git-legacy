@@ -54,6 +54,14 @@ pub struct Event {
     pub actor: Option<String>,
 }
 
+/// A feed as stored: one value, read and written whole for each write
+/// (`append`), and read whole to serve it. Full, it is about 80 KB of
+/// ballots with short reasons, and under 600 KB at the worst (200 policy
+/// ballots, each with a 512-byte path and a 1 KB reason). A key for each
+/// event would make a write small and a read 200 reads, and would change
+/// the stored format of every feed there is, for a notification surface:
+/// it is kept as one value, and what writes two events writes them at
+/// once.
 #[derive(Serialize, Deserialize, Default)]
 struct Log {
     next: u64,
@@ -137,18 +145,20 @@ fn append(feed: &Feed, new: Vec<New>) -> u64 {
     n
 }
 
+/// An event of now.
+fn new(kind: &'static str, title: String, detail: String, subject: Option<String>, actor: Option<&Principal>) -> New {
+    New {
+        at_ns: crate::clock::now_ns(),
+        kind,
+        title,
+        detail,
+        subject,
+        actor: actor.map(Principal::to_text),
+    }
+}
+
 fn one(feed: &Feed, kind: &'static str, title: String, detail: String, subject: Option<String>, actor: Option<&Principal>) {
-    append(
-        feed,
-        vec![New {
-            at_ns: crate::clock::now_ns(),
-            kind,
-            title,
-            detail,
-            subject,
-            actor: actor.map(Principal::to_text),
-        }],
-    );
+    append(feed, vec![new(kind, title, detail, subject, actor)]);
 }
 
 fn short(commit: &str) -> &str {
@@ -239,9 +249,10 @@ pub fn after_push(repo: &str, branch: &str, tip_before: Option<Oid>, tip: Oid) {
 /// commit's standing before it, so a ballot that brings the commit to the
 /// threshold is followed by a "reached" event.
 pub fn ballot(repo: &str, who: &Principal, commit: &str, decision: Vote, reason: Option<&str>, t: &ic_multisig::Tally, was_reached: bool) {
-    let feed = Feed::Repo(repo.to_string());
-    one(
-        &feed,
+    // Both events in one write: a feed is one value, read and written
+    // whole, and until 2026-12 a ballot that reached the threshold did
+    // that twice.
+    let mut events = vec![new(
         "ballot",
         format!("{} commit {}", decision_text(decision), short(commit)),
         with_reason(
@@ -250,24 +261,22 @@ pub fn ballot(repo: &str, who: &Principal, commit: &str, decision: Vote, reason:
         ),
         Some(commit.to_string()),
         Some(who),
-    );
+    )];
     if t.required > 0 && t.reached && !was_reached {
-        one(
-            &feed,
+        events.push(new(
             "reached",
             format!("commit {} reached {} votes", short(commit), t.required),
             format!("{commit} may now be served and deployed"),
             Some(commit.to_string()),
             None,
-        );
+        ));
     }
+    append(&Feed::Repo(repo.to_string()), events);
 }
 
 /// A ballot on a policy change, and whether it applied the change.
 pub fn policy_ballot(repo: &str, who: &Principal, change: &str, decision: Vote, reason: Option<&str>, t: &ic_multisig::Tally) {
-    let feed = Feed::Repo(repo.to_string());
-    one(
-        &feed,
+    let mut events = vec![new(
         "policy",
         format!("{} policy change: {change}", decision_text(decision)),
         with_reason(
@@ -276,17 +285,17 @@ pub fn policy_ballot(repo: &str, who: &Principal, change: &str, decision: Vote, 
         ),
         Some(change.to_string()),
         Some(who),
-    );
+    )];
     if t.reached {
-        one(
-            &feed,
+        events.push(new(
             "policy",
             format!("policy changed: {change}"),
             format!("\"{change}\" reached {} votes and is in effect", t.required),
             Some(change.to_string()),
             None,
-        );
+        ));
     }
+    append(&Feed::Repo(repo.to_string()), events);
 }
 
 /// A wasm deploy's outcome, from the record the deploy history keeps.
@@ -668,9 +677,13 @@ pub async fn poll_governor() -> Result<u64, String> {
         if m.generation != start.generation {
             return Err("the governor changed during the poll; its answers are discarded".to_string());
         }
+        let before = m.clone();
         let new = reconcile(&mut m, &open, &pages);
         let n = append(&Feed::Canister, new);
-        crate::kv::set_json(MIRROR_KEY, &m);
+        // Most polls find nothing new, and leave the mirror as it is.
+        if m != before {
+            crate::kv::set_json(MIRROR_KEY, &m);
+        }
         Ok(n)
     }
 }
@@ -1023,5 +1036,14 @@ mod tests {
         assert_eq!(kinds, ["awaiting", "ballot", "reached"]);
         assert!(ev[1].detail.ends_with("Reason: looks right"));
         assert_eq!(ev[1].actor.as_deref(), Some(owner.to_text().as_str()));
+
+        // A policy ballot that applies its change reports both too. Each
+        // pair is one write of the feed, numbered and timed as two.
+        policy_ballot("feed-c", &owner, "require 2 votes", Vote::Approve, None, &t);
+        let ev = events(&Feed::Repo("feed-c".into()));
+        assert_eq!(ev.iter().map(|e| e.seq).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!((ev[3].kind.as_str(), ev[4].title.as_str()), ("policy", "policy changed: require 2 votes"));
+        assert_eq!((ev[3].actor.is_some(), ev[4].actor.is_some()), (true, false));
+        assert_eq!((ev[1].at_ns, ev[3].at_ns), (ev[2].at_ns, ev[4].at_ns));
     }
 }
