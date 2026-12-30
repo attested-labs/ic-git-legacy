@@ -16,6 +16,10 @@
 //!   transaction (an outcall, the signature, a refusal of the float) is
 //!   tried again after `RETRY_BASE_SECS`, doubling up to `RETRY_MAX_SECS`,
 //!   until `MAX_TRIES` have failed: about a day.
+//! - A try cut short by a trap in a callback after one of its waits
+//!   (`Trying`) is a try that failed, tried again as one is, when it had
+//!   not reached its send; cut short in its send, it is a record whose
+//!   outcome is unknown.
 //! - Nothing is kept that no try would change: no chain config or
 //!   registry, or a git canister that no longer runs the stated module,
 //!   which every try of its record checks first (`provenance::running`),
@@ -364,6 +368,7 @@ async fn attempt(
     let Some(record) = start(key, ask) else {
         return Tried::Dropped("replaced, landed, or being tried".into());
     };
+    let mut trying = Trying { key, ask, sending: None };
     // The git canister's records are counted: its own, checked against the
     // module it runs, and the site host module's, counted for that module.
     let mut counted = None;
@@ -493,7 +498,11 @@ async fn attempt(
     // Where the send goes, as it starts: the git canister's record is
     // counted for that registry.
     let git = counted.and_then(|c| Some((c, destination()?)));
-    match publish(record.clone()).await {
+    // Set before the wait, so a try cut short during it knows it by this.
+    trying.sending = Some(git);
+    let sent = publish(record.clone()).await;
+    let git = trying.sending.take().flatten();
+    match sent {
         Ok(out) => {
             if let Some((c, to)) = git {
                 note_git_send(&c, to, Some(&out));
@@ -511,6 +520,49 @@ async fn attempt(
             dropped(key, ask, e.message)
         }
         Err(e) => failed(key, ask, e.message),
+    }
+}
+
+/// A try under way, from `start` to its end: what ends a try that is
+/// cut short. Every way out of `attempt` leaves the record not being
+/// tried, or not kept. But a trap in a callback after one of its waits
+/// rolls back that callback alone, and `trying`, set before the wait,
+/// stayed set: no timer started another try, and the record was kept and
+/// never tried again, until the next install's ask (audit 2026-12, a
+/// low). The IC then runs the call's cleanup, where ic-cdk drops the
+/// future and this with it, as it drops the send lock.
+struct Trying<'a> {
+    key: &'a str,
+    ask: u64,
+    /// Set while the send is awaited: what it is counted by, for one of
+    /// the git canister's records.
+    sending: Option<Option<(Counted, (u64, String))>>,
+}
+
+/// What the list says of a try cut short before its send.
+const CUT_SHORT: &str = "a try of it ended before its answer was handled (a trap after a wait)";
+
+impl Drop for Trying<'_> {
+    fn drop(&mut self) {
+        let cut_short = PENDING.with(|p| p.borrow().get(self.key).is_some_and(|r| r.ask == self.ask && r.trying));
+        if !cut_short {
+            return;
+        }
+        match self.sending.take() {
+            // Before the send: a try that failed, tried again after the
+            // wait.
+            None => {
+                failed(self.key, self.ask, CUT_SHORT.into());
+            }
+            // During it: a provider may hold the transaction, so it is a
+            // send of unknown outcome, counted as one and not kept.
+            Some(git) => {
+                if let Some((c, to)) = git {
+                    note_git_send(&c, to, None);
+                }
+                dropped(self.key, self.ask, String::new());
+            }
+        }
     }
 }
 
@@ -1099,6 +1151,53 @@ mod tests {
         let e = block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &unknown, &runs)).unwrap_err();
         assert!(e.contains("3 times"), "{e}");
         assert_eq!(sent.get(), GIT_SENDS_PER_MODULE);
+    }
+
+    /// A try that never comes back from a wait: what a trap in the
+    /// callback after it leaves, once the IC has dropped the call.
+    fn cut_short<T>(try_of: impl std::future::Future<Output = T>) {
+        let mut try_of = Box::pin(try_of);
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(try_of.as_mut().poll(&mut cx).is_pending(), "it waits");
+        drop(try_of);
+    }
+
+    /// A try cut short by a trap after a wait does not leave its record
+    /// taken for good. Before the send, it is a try that failed: the
+    /// record is kept, and tried again after the wait. During the send, a
+    /// provider may hold the transaction: the record is not kept, and one
+    /// of the git canister's is counted as a send that may have gone out.
+    #[test]
+    fn a_try_cut_short_is_not_being_tried_for_good() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let never_info = async |_: Principal| -> Result<CanisterInfo, String> { std::future::pending().await };
+        let never_sent = async |_: Record| -> Result<TxOutcome, SendError> { std::future::pending().await };
+        let land = async |_: Record| -> Result<TxOutcome, SendError> { Ok(tx()) };
+
+        // While the git canister's module is read.
+        cut_short(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &never_info));
+        let ask = ask_of();
+        let listed = pending();
+        assert_eq!((listed.len(), listed[0].failed_tries, listed[0].last_error.as_str()), (1, 1, CUT_SHORT));
+        assert_eq!(armed(), vec![(GIT_CANISTER_KEY.to_string(), ask, 60)]);
+        // The timer's try finds it free, and one cut short in its send
+        // leaves nothing kept, and a send counted.
+        cut_short(attempt(GIT_CANISTER_KEY, ask, &never_sent, &runs));
+        assert_eq!(pending(), vec![]);
+        assert!(armed().is_empty());
+        let counted = sends_of(GIT_SENDS_KEY, HASH, &destination().unwrap()).unwrap();
+        assert_eq!((counted.sends, counted.landed.is_none()), (1, true));
+
+        // The canister's own record, which is not counted: the same.
+        cut_short(ask_with(canister_record(COMMIT, HASH).unwrap(), &never_sent, &no_info));
+        assert_eq!(pending(), vec![]);
+        // A try that ends is not one cut short.
+        assert_eq!(block_on(ask_with(canister_record(COMMIT, HASH).unwrap(), &land, &no_info)), Ok(tx()));
+        assert!(pending().is_empty() && armed().is_empty());
     }
 
     /// A send is the record the registry names only once its receipt says
