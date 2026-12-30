@@ -285,12 +285,20 @@ pub fn nonce(repo: &str, now_s: u64) -> Option<String> {
     Some(format!("{now_s}-{}", mac(&seed()?, repo, now_s)))
 }
 
+/// Whether two byte strings are the same, in time that depends on their
+/// lengths alone: every byte is compared, wherever the first difference
+/// lies, so how long a comparison with a MAC took says nothing of how
+/// much of a guess was right.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |differ, (x, y)| differ | (x ^ y)) == 0
+}
+
 /// Was `nonce` issued by this canister for `repo`, within `NONCE_SLOP_S`?
 pub fn check_nonce(repo: &str, nonce: &str, now_s: u64) -> Result<(), String> {
     let seed = seed().ok_or("push certificates are not enabled yet")?;
     let (t, m) = nonce.split_once('-').ok_or("malformed push nonce")?;
     let t: u64 = t.parse().map_err(|_| "malformed push nonce")?;
-    if m != mac(&seed, repo, t) {
+    if !same_bytes(m.as_bytes(), mac(&seed, repo, t).as_bytes()) {
         return Err("the push nonce was not issued for this repo".into());
     }
     if t > now_s || now_s - t > NONCE_SLOP_S {
@@ -471,5 +479,16 @@ AAAAQF1lqTf6dv9XwNAg+gFDGBL8NyUgg/Q6yjhy4nW4+v8Cdl6M5NsRCf3gqSqvTggiEO\n\
         assert!(check_nonce("other", &n, 1_000).unwrap_err().contains("this repo"));
         assert!(check_nonce("r", &n.replace("1000-", "1001-"), 1_001).is_err());
         assert!(check_nonce("r", "garbage", 1_000).is_err());
+        // A MAC wrong in one character, first or last, or short of one.
+        let (t, m) = n.split_once('-').unwrap();
+        let flip = |i: usize| {
+            let mut m = m.as_bytes().to_vec();
+            m[i] = if m[i] == b'0' { b'1' } else { b'0' };
+            format!("{t}-{}", String::from_utf8(m).unwrap())
+        };
+        for wrong in [flip(0), flip(m.len() - 1), format!("{t}-{}", &m[..m.len() - 1]), format!("{t}-{m}0"), format!("{t}-")] {
+            assert!(check_nonce("r", &wrong, 1_000).unwrap_err().contains("this repo"), "{wrong}");
+        }
+        assert!(same_bytes(b"", b"") && same_bytes(b"ab", b"ab") && !same_bytes(b"ab", b"ac") && !same_bytes(b"ab", b"abc"));
     }
 }
