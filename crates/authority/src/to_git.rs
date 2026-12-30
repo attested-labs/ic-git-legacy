@@ -172,8 +172,9 @@ pub async fn release_job(repo: &str) -> Reply<Result<Release, String>> {
 #[cfg(test)]
 pub(crate) mod flaky {
     use super::*;
+    use ic_git_types::git_side::{Paid, SiteHostChange, SiteHostOf};
     use ic_git_types::side::{ready, Failure, Fut};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// What the next call of a name does.
     #[derive(Clone, Copy, Debug)]
@@ -196,6 +197,30 @@ pub(crate) mod flaky {
         /// What happens at this side while the next call of a name is
         /// on its way: another call of the canister, landing first.
         meanwhile: RefCell<Option<(&'static str, Box<dyn FnOnce()>)>>,
+        /// When set, `check_new_repo` takes every name, under the label
+        /// this gives it: a git side that would hand a new repo any
+        /// label, another repo's included.
+        pub labels: RefCell<Option<Box<dyn Fn(&str) -> String>>>,
+        /// What this side says of site hosts. The real one is not asked:
+        /// its hosts are canisters, which a test has none of.
+        pub hosts: Hosts,
+    }
+
+    /// The site hosts a `Flaky` answers with, whatever a test sets: the
+    /// listing, each page, and a turn-on or -off. Left as it starts, it
+    /// is a git side from before site hosts.
+    #[derive(Default)]
+    pub struct Hosts {
+        pub list: RefCell<Vec<SiteHostOf>>,
+        /// `None`: no `site_host_cycles`, as before 2026-12-22.
+        pub pages: RefCell<Option<Vec<SiteHostOf>>>,
+        /// Answer each page with the hosts of the repos asked only.
+        pub honest_pages: Cell<bool>,
+        pub asked: RefCell<Vec<Vec<String>>>,
+        pub listed: Cell<u32>,
+        /// `None`: no `set_site_host`, as before 2026-12.
+        pub change: RefCell<Option<Paid<Result<SiteHostChange, String>>>>,
+        pub changes: RefCell<Vec<(String, bool, u64)>>,
     }
 
     impl Flaky {
@@ -208,6 +233,8 @@ pub(crate) mod flaky {
                 calls: RefCell::new(Vec::new()),
                 retries: RefCell::new(Vec::new()),
                 meanwhile: RefCell::new(None),
+                labels: RefCell::new(None),
+                hosts: Hosts::default(),
             }
         }
 
@@ -283,7 +310,12 @@ pub(crate) mod flaky {
         }
 
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
-            self.go("check_new_repo", move || self.real.check_new_repo(name), Some(Err("refused by the git side".into())))
+            let label = self.labels.borrow().as_ref().map(|f| f(name));
+            let real = move || match label {
+                Some(label) => ready(Ok(Ok(label))),
+                None => self.real.check_new_repo(name),
+            };
+            self.go("check_new_repo", real, Some(Err("refused by the git side".into())))
         }
 
         fn create_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<(), String>>> {
@@ -304,6 +336,37 @@ pub(crate) mod flaky {
 
         fn release_job<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Result<Release, String>>> {
             self.go("release_job", move || self.real.release_job(repo), Some(Err("refused by the git side".into())))
+        }
+
+        fn set_site_host<'a>(&'a self, repo: &'a str, on: bool, cycles: u64) -> Fut<'a, Reply<Paid<Result<SiteHostChange, String>>>> {
+            let answer = move || {
+                self.hosts.changes.borrow_mut().push((repo.to_string(), on, cycles));
+                match self.hosts.change.borrow().clone() {
+                    Some(change) => ready(Ok(change)),
+                    None => ready(Err(Failure::NotDelivered("this git side has no site hosts".into()))),
+                }
+            };
+            self.go("set_site_host", answer, None)
+        }
+
+        fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
+            let answer = move || {
+                self.hosts.listed.set(self.hosts.listed.get() + 1);
+                ready(Ok(self.hosts.list.borrow().clone()))
+            };
+            self.go("site_hosts", answer, None)
+        }
+
+        fn site_host_cycles<'a>(&'a self, repos: Vec<String>) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
+            let answer = move || {
+                self.hosts.asked.borrow_mut().push(repos.clone());
+                match &*self.hosts.pages.borrow() {
+                    None => ready(Err(Failure::NotDelivered("no update method site_host_cycles".into()))),
+                    Some(p) if self.hosts.honest_pages.get() => ready(Ok(p.iter().filter(|h| repos.contains(&h.repo)).cloned().collect())),
+                    Some(p) => ready(Ok(p.clone())),
+                }
+            };
+            self.go("site_host_cycles", answer, None)
         }
     }
 }

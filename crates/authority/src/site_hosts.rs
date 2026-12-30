@@ -434,94 +434,18 @@ pub async fn top_up(
 mod tests {
     use super::*;
     use futures::executor::block_on;
-    use ic_git_types::git_side::{GitSide, Paid, SiteHostChange, SITE_HOST_CYCLES};
-    use ic_git_types::side::{ready, Fut, Reply};
+    use crate::to_git::flaky::{Flaky, Inject};
+    use ic_git_types::git_side::{Paid, SiteHostChange, SITE_HOST_CYCLES};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     const T: u64 = 1_000_000_000_000;
 
-    /// A git side that answers whatever it is set to: the listing, each
-    /// page (or none, as one from before pages), and a turn-on or -off.
-    #[derive(Default)]
-    struct Lying {
-        list: RefCell<Vec<SiteHostOf>>,
-        /// `None`: no `site_host_cycles`, as before 2026-12-22.
-        pages: RefCell<Option<Vec<SiteHostOf>>>,
-        /// Answer each page with the hosts of the repos asked only.
-        honest_pages: Cell<bool>,
-        asked: RefCell<Vec<Vec<String>>>,
-        listed: Cell<u32>,
-        change: RefCell<Option<Paid<Result<SiteHostChange, String>>>>,
-        changes: RefCell<Vec<(String, bool, u64)>>,
-    }
-
-    impl GitSide for Lying {
-        fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
-            self.listed.set(self.listed.get() + 1);
-            ready(Ok(self.list.borrow().clone()))
-        }
-        fn site_host_cycles<'a>(&'a self, repos: Vec<String>) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
-            self.asked.borrow_mut().push(repos.clone());
-            match &*self.pages.borrow() {
-                None => ready(Err(Failure::NotDelivered("no update method site_host_cycles".into()))),
-                Some(p) if self.honest_pages.get() => ready(Ok(p.iter().filter(|h| repos.contains(&h.repo)).cloned().collect())),
-                Some(p) => ready(Ok(p.clone())),
-            }
-        }
-        fn set_site_host<'a>(&'a self, repo: &'a str, on: bool, cycles: u64) -> Fut<'a, Reply<Paid<Result<SiteHostChange, String>>>> {
-            self.changes.borrow_mut().push((repo.to_string(), on, cycles));
-            ready(Ok(self.change.borrow().clone().expect("an answer set")))
-        }
-        fn set_deploy_configs<'a>(&'a self, _: &'a str, _: u64, _: ic_git_types::git_side::DeployConfigs) -> Fut<'a, Reply<()>> {
-            ready(Ok(()))
-        }
-        fn set_push_policy<'a>(&'a self, _: &'a str, _: u64, _: ic_git_types::git_side::PushPolicy) -> Fut<'a, Reply<()>> {
-            ready(Ok(()))
-        }
-        fn set_cover<'a>(&'a self, _: Principal, _: u64, _: ic_git_types::git_side::Cover) -> Fut<'a, Reply<()>> {
-            ready(Ok(()))
-        }
-        fn set_approved<'a>(&'a self, _: &'a str, _: u64, _: Option<Vec<String>>, _: Option<ic_git_types::git_side::Retry>) -> Fut<'a, Reply<()>> {
-            ready(Ok(()))
-        }
-        fn set_site<'a>(&'a self, _: &'a str, _: String) -> Fut<'a, Reply<Result<(), String>>> {
-            ready(Ok(Ok(())))
-        }
-        fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>, _: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
-            ready(Ok(Ok(())))
-        }
-        fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
-            ready(Ok(None))
-        }
-        fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
-            ready(Ok(Default::default()))
-        }
-        fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
-            ready(Ok(Ok(name.to_string())))
-        }
-        fn create_repo<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Result<(), String>>> {
-            ready(Ok(Ok(())))
-        }
-        fn has_commit<'a>(&'a self, _: &'a str, _: &'a ic_git_types::oid::Oid) -> Fut<'a, Reply<bool>> {
-            ready(Ok(false))
-        }
-        fn standings<'a>(&'a self, _: &'a str, _: Vec<String>) -> Fut<'a, Reply<Vec<ic_git_types::git_side::Standing>>> {
-            ready(Ok(Vec::new()))
-        }
-        fn record_artifact<'a>(&'a self, _: &'a str, _: ic_git_types::git_side::RecordKind) -> Fut<'a, Reply<Result<ic_git_types::git_side::Attested, String>>> {
-            ready(Ok(Err("none".into())))
-        }
-        fn release_job<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Result<ic_git_types::git_side::Release, String>>> {
-            ready(Ok(Err("none".into())))
-        }
-    }
-
     /// The world a tick runs in: the git canister, who controls each
     /// canister, what was deposited where.
     struct World {
         git: Principal,
-        side: Rc<Lying>,
+        side: Rc<Flaky>,
         controllers: RefCell<std::collections::BTreeMap<Principal, Vec<Principal>>>,
         infos: Cell<u32>,
         sent: RefCell<Vec<(Principal, u64)>>,
@@ -541,7 +465,8 @@ mod tests {
             }
             crate::kv::set_json(ADOPTED_KEY, &adopted);
             crate::clock::set_test_now(1_000 * DAY_NS);
-            let side = Rc::new(Lying { pages: RefCell::new(Some(Vec::new())), ..Lying::default() });
+            let side = Rc::new(Flaky::new());
+            *side.hosts.pages.borrow_mut() = Some(Vec::new());
             crate::to_git::set_test_side(Some(side.clone()));
             World {
                 git: Principal::from_slice(&[7; 10]),
@@ -614,7 +539,7 @@ mod tests {
         let host = w.host(41);
         let attacker = w.host(66);
         turned_on("h-rec", host);
-        *w.side.pages.borrow_mut() = Some(vec![
+        *w.side.hosts.pages.borrow_mut() = Some(vec![
             of("h-victim", attacker, Some(0)),
             of("h-rec", attacker, Some(0)),
             of("h-rec", host, Some(0)),
@@ -644,7 +569,7 @@ mod tests {
         let host = w.host(45);
         paid_in("h-race", SITE_HOST_CYCLES);
         turned_on("h-race", host);
-        *w.side.pages.borrow_mut() = Some(vec![of("h-race", host, Some(0))]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-race", host, Some(0))]);
         let before = crate::tenancy::balance(&owner);
         w.refuse.set(true);
         w.tick().unwrap_err();
@@ -667,7 +592,7 @@ mod tests {
         let owner = owned("h-day", 33);
         let host = w.host(42);
         turned_on("h-day", host);
-        *w.side.pages.borrow_mut() = Some(vec![of("h-day", host, Some(0))]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-day", host, Some(0))]);
         let before = crate::tenancy::balance(&owner);
         assert_eq!(w.tick(), Ok(1));
         for _ in 0..24 {
@@ -680,7 +605,7 @@ mod tests {
         assert_eq!(w.tick(), Ok(1), "the day after");
         // At the floor nothing is sent, and nothing asked of the IC.
         crate::clock::set_test_now(1_002 * DAY_NS);
-        *w.side.pages.borrow_mut() = Some(vec![of("h-day", host, Some(u128::from(SITE_HOST_FLOOR)))]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-day", host, Some(u128::from(SITE_HOST_FLOOR)))]);
         let infos = w.infos.get();
         assert_eq!(w.tick(), Ok(0));
         assert_eq!((w.sent.borrow().len(), w.infos.get()), (2, infos));
@@ -695,7 +620,7 @@ mod tests {
         let owner = owned("h-ctl", 34);
         let host = w.host(43);
         turned_on("h-ctl", host);
-        *w.side.pages.borrow_mut() = Some(vec![of("h-ctl", host, Some(0))]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-ctl", host, Some(0))]);
         let before = crate::tenancy::balance(&owner);
         let other = Principal::from_slice(&[9; 10]);
         for controllers in [vec![w.git, other], vec![other], vec![]] {
@@ -709,7 +634,7 @@ mod tests {
         assert_eq!(crate::tenancy::balance(&owner), before);
         // A read the git side could not make is no reason to deposit.
         w.host(43);
-        *w.side.pages.borrow_mut() = Some(vec![of("h-ctl", host, None)]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-ctl", host, None)]);
         assert!(w.tick().unwrap_err().contains("did not read"));
         assert!(w.sent.borrow().is_empty(), "and the host is not asked itself");
     }
@@ -734,7 +659,7 @@ mod tests {
         let paid_host = w.host(60);
         turned_on("h-own-paid", paid_host);
         page.push(of("h-own-paid", paid_host, Some(0)));
-        *w.side.pages.borrow_mut() = Some(page);
+        *w.side.hosts.pages.borrow_mut() = Some(page);
 
         let floor = crate::tenancy::git_canister_floor();
         w.own.set(floor + SITE_HOST_TOP_UP - 1);
@@ -765,7 +690,7 @@ mod tests {
     #[test]
     fn the_hosts_are_read_in_pages_across_ticks() {
         let w = World::new(true);
-        w.side.honest_pages.set(true);
+        w.side.hosts.honest_pages.set(true);
         let n = SITE_HOST_PAGE * PAGES_PER_TICK + 3;
         let mut all = Vec::new();
         for i in 0..n {
@@ -776,16 +701,16 @@ mod tests {
             turned_on(&repo, host);
             all.push(of(&repo, host, Some(u128::from(SITE_HOST_FLOOR))));
         }
-        *w.side.pages.borrow_mut() = Some(all.clone());
+        *w.side.hosts.pages.borrow_mut() = Some(all.clone());
         assert_eq!(w.tick(), Ok(0));
         {
-            let asked = w.side.asked.borrow();
+            let asked = w.side.hosts.asked.borrow();
             assert_eq!(asked.len(), PAGES_PER_TICK);
             assert!(asked.iter().all(|p| p.len() == SITE_HOST_PAGE));
         }
         assert_eq!(w.tick(), Ok(0));
         {
-            let asked = w.side.asked.borrow();
+            let asked = w.side.hosts.asked.borrow();
             assert_eq!(asked.len(), PAGES_PER_TICK + 1);
             assert_eq!(asked.last().unwrap().len(), 3, "the rest, at the next tick");
             let mut every: Vec<&String> = asked.iter().flatten().collect();
@@ -794,76 +719,26 @@ mod tests {
             assert_eq!(every.len(), n, "each host asked about once");
         }
         assert_eq!(w.tick(), Ok(0));
-        assert_eq!(w.side.asked.borrow().len(), 2 * PAGES_PER_TICK + 1, "and round again");
+        assert_eq!(w.side.hosts.asked.borrow().len(), 2 * PAGES_PER_TICK + 1, "and round again");
 
         // A git side from before 2026-12-22.
-        *w.side.pages.borrow_mut() = None;
+        *w.side.hosts.pages.borrow_mut() = None;
         all[0].cycles = Some(0);
-        *w.side.list.borrow_mut() = all.clone();
+        *w.side.hosts.list.borrow_mut() = all.clone();
         crate::kv::remove(CURSOR_KEY);
         assert_eq!(w.tick(), Ok(1));
-        assert_eq!(w.side.listed.get(), 1, "its whole list, once");
+        assert_eq!(w.side.hosts.listed.get(), 1, "its whole list, once");
         assert_eq!(*w.sent.borrow(), [(all[0].canister, SITE_HOST_TOP_UP)]);
     }
 
     /// A git side that does not answer: nothing moves, and it is on record.
     #[test]
     fn a_read_that_fails_is_on_record() {
-        struct Silent;
-        impl GitSide for Silent {
-            fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
-                ready(Err(Failure::Lost("timed out".into())))
-            }
-            fn site_host_cycles<'a>(&'a self, _: Vec<String>) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
-                ready(Err(Failure::Lost("timed out".into())))
-            }
-            fn set_deploy_configs<'a>(&'a self, _: &'a str, _: u64, _: ic_git_types::git_side::DeployConfigs) -> Fut<'a, Reply<()>> {
-                ready(Ok(()))
-            }
-            fn set_push_policy<'a>(&'a self, _: &'a str, _: u64, _: ic_git_types::git_side::PushPolicy) -> Fut<'a, Reply<()>> {
-                ready(Ok(()))
-            }
-            fn set_cover<'a>(&'a self, _: Principal, _: u64, _: ic_git_types::git_side::Cover) -> Fut<'a, Reply<()>> {
-                ready(Ok(()))
-            }
-            fn set_approved<'a>(&'a self, _: &'a str, _: u64, _: Option<Vec<String>>, _: Option<ic_git_types::git_side::Retry>) -> Fut<'a, Reply<()>> {
-                ready(Ok(()))
-            }
-            fn set_site<'a>(&'a self, _: &'a str, _: String) -> Fut<'a, Reply<Result<(), String>>> {
-                ready(Ok(Ok(())))
-            }
-            fn set_site_domains<'a>(&'a self, _: &'a str, _: Vec<String>, _: Vec<String>, _: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> Fut<'a, Reply<Result<(), String>>> {
-                ready(Ok(Ok(())))
-            }
-            fn site_domains<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
-                ready(Ok(None))
-            }
-            fn domain_site<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<ic_git_types::git_side::DomainSite>> {
-                ready(Ok(Default::default()))
-            }
-            fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
-                ready(Ok(Ok(name.to_string())))
-            }
-            fn create_repo<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Result<(), String>>> {
-                ready(Ok(Ok(())))
-            }
-            fn has_commit<'a>(&'a self, _: &'a str, _: &'a ic_git_types::oid::Oid) -> Fut<'a, Reply<bool>> {
-                ready(Ok(false))
-            }
-            fn standings<'a>(&'a self, _: &'a str, _: Vec<String>) -> Fut<'a, Reply<Vec<ic_git_types::git_side::Standing>>> {
-                ready(Ok(Vec::new()))
-            }
-            fn record_artifact<'a>(&'a self, _: &'a str, _: ic_git_types::git_side::RecordKind) -> Fut<'a, Reply<Result<ic_git_types::git_side::Attested, String>>> {
-                ready(Ok(Err("none".into())))
-            }
-            fn release_job<'a>(&'a self, _: &'a str) -> Fut<'a, Reply<Result<ic_git_types::git_side::Release, String>>> {
-                ready(Ok(Err("none".into())))
-            }
-        }
         let w = World::new(true);
         crate::tenancy::test_repo("h-silent");
         turned_on("h-silent", w.host(44));
-        crate::to_git::set_test_side(Some(Rc::new(Silent)));
+        w.side.inject("site_host_cycles", Inject::Lost);
+        w.side.inject("site_hosts", Inject::Lost);
         let e = w.tick().unwrap_err();
         assert!(e.contains("did not say what its site hosts hold"), "{e}");
         assert!(failure().is_some_and(|f| f.error == e));
@@ -883,7 +758,7 @@ mod tests {
         let host = w.host(45);
         let foreign = Principal::from_slice(&[46; 10]);
         w.controllers.borrow_mut().insert(foreign, vec![w.git, Principal::from_slice(&[9; 10])]);
-        *w.side.list.borrow_mut() = vec![of("h-old", host, Some(u128::from(T))), of("h-old", w.host(47), Some(u128::from(T))), of("h-foreign", foreign, Some(0)), of("h-unknown", w.host(48), Some(0))];
+        *w.side.hosts.list.borrow_mut() = vec![of("h-old", host, Some(u128::from(T))), of("h-old", w.host(47), Some(u128::from(T))), of("h-foreign", foreign, Some(0)), of("h-unknown", w.host(48), Some(0))];
         let e = w.tick().unwrap_err();
         assert!(e.contains("h-foreign's listed host was not adopted"), "{e}");
         let r = get("h-old").unwrap();
@@ -893,18 +768,18 @@ mod tests {
 
         // Adopted, it is topped up as any host on record is, and its
         // top-up is counted as paid in; its creation never is.
-        *w.side.pages.borrow_mut() = Some(vec![of("h-old", host, Some(0))]);
+        *w.side.hosts.pages.borrow_mut() = Some(vec![of("h-old", host, Some(0))]);
         let before = crate::tenancy::balance(&owner);
         assert_eq!(w.tick(), Ok(1));
         assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_TOP_UP);
         assert_eq!(get("h-old").unwrap().paid, SITE_HOST_TOP_UP);
 
         // Once: a later list adds nothing.
-        *w.side.list.borrow_mut() = vec![of("h-later", w.host(49), Some(0))];
-        *w.side.pages.borrow_mut() = Some(Vec::new());
+        *w.side.hosts.list.borrow_mut() = vec![of("h-later", w.host(49), Some(0))];
+        *w.side.hosts.pages.borrow_mut() = Some(Vec::new());
         assert_eq!(w.tick(), Ok(0));
         assert_eq!(get("h-later"), None);
-        assert_eq!(w.side.listed.get(), 1);
+        assert_eq!(w.side.hosts.listed.get(), 1);
     }
 
     /// Cycles that come back are credited up to what the owner paid in
@@ -943,18 +818,18 @@ mod tests {
         let w = World::new(true);
         let owner = owned("h-off", 71);
         let before = crate::tenancy::balance(&owner);
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(None, 0, 10 * T), kept: 0 });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(None, 0, 10 * T), kept: 0 });
         assert_eq!(block_on(crate::tenancy::set_site_host("h-off", &owner, false, false)), Ok(None));
         assert_eq!(crate::tenancy::balance(&owner), before, "no host on record: no credit");
 
         // The owner pays one in.
         let host = w.host(72);
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(Some(host), SITE_HOST_CYCLES, 0), kept: SITE_HOST_CYCLES });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(Some(host), SITE_HOST_CYCLES, 0), kept: SITE_HOST_CYCLES });
         assert_eq!(block_on(crate::tenancy::set_site_host("h-off", &owner, false, true)), Ok(Some(host)));
         assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_CYCLES);
         // Off: a trillion arrives while the call is out, and the answer
         // claims ten.
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(None, 0, 10 * T), kept: 0 });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(None, 0, 10 * T), kept: 0 });
         assert_eq!(returned("h-off", T), T);
         assert_eq!(block_on(crate::tenancy::set_site_host("h-off", &owner, false, false)), Ok(None));
         assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_CYCLES + T, "what arrived");
@@ -968,11 +843,11 @@ mod tests {
 
         // A git side from before 2026-12-22 sent the cycles with nothing
         // to say whose they were: no turn-off is asked of it.
-        *w.side.pages.borrow_mut() = None;
-        let asked = w.side.changes.borrow().len();
+        *w.side.hosts.pages.borrow_mut() = None;
+        let asked = w.side.hosts.changes.borrow().len();
         let e = block_on(crate::tenancy::set_site_host("h-off", &owner, false, false)).unwrap_err();
         assert!(e.contains("nothing was changed"), "{e}");
-        assert_eq!(w.side.changes.borrow().len(), asked);
+        assert_eq!(w.side.hosts.changes.borrow().len(), asked);
     }
 
     /// The turn-on: the owner pays what the IC says the git side kept of
@@ -988,16 +863,16 @@ mod tests {
         let on = || block_on(crate::tenancy::set_site_host("h-on", &owner, false, true));
 
         // "Spent nothing", says the answer; the cycles did not come back.
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(Some(host), 0, 0), kept: SITE_HOST_CYCLES });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(Some(host), 0, 0), kept: SITE_HOST_CYCLES });
         assert_eq!(on(), Ok(Some(host)));
         assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_CYCLES, "no refund on the git side's word");
         let r = get("h-on").unwrap();
         assert_eq!((r.canister, r.paid), (Some(host), SITE_HOST_CYCLES));
-        assert_eq!(*w.side.changes.borrow(), [("h-on".to_string(), true, SITE_HOST_CYCLES)]);
+        assert_eq!(*w.side.hosts.changes.borrow(), [("h-on".to_string(), true, SITE_HOST_CYCLES)]);
 
         // On again: answered from the record, nothing charged or sent.
         assert_eq!(on(), Ok(Some(host)));
-        assert_eq!(w.side.changes.borrow().len(), 1);
+        assert_eq!(w.side.hosts.changes.borrow().len(), 1);
         assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_CYCLES);
 
         // A host the git side had already (one from before the record,
@@ -1006,7 +881,7 @@ mod tests {
         let owner2 = owned("h-on-had", 75);
         let before2 = crate::tenancy::balance(&owner2);
         let had = w.host(76);
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(Some(had), SITE_HOST_CYCLES, 0), kept: 0 });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(Some(had), SITE_HOST_CYCLES, 0), kept: 0 });
         assert_eq!(block_on(crate::tenancy::set_site_host("h-on-had", &owner2, false, true)), Ok(Some(had)));
         assert_eq!(crate::tenancy::balance(&owner2), before2);
         let r = get("h-on-had").unwrap();
@@ -1016,7 +891,7 @@ mod tests {
         // and hands them back in a call of their own.
         let owner3 = owned("h-on-refused", 77);
         let before3 = crate::tenancy::balance(&owner3);
-        *w.side.change.borrow_mut() = Some(Paid { answer: Err("create_canister: out of capacity".into()), kept: SITE_HOST_CYCLES });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: Err("create_canister: out of capacity".into()), kept: SITE_HOST_CYCLES });
         assert!(block_on(crate::tenancy::set_site_host("h-on-refused", &owner3, false, true)).is_err());
         assert_eq!(crate::tenancy::balance(&owner3), before3 - SITE_HOST_CYCLES, "not by the answer");
         assert_eq!(returned("h-on-refused", SITE_HOST_CYCLES), SITE_HOST_CYCLES);
@@ -1028,7 +903,7 @@ mod tests {
         let owner4 = owned("h-on-op", 78);
         let before4 = crate::tenancy::balance(&owner4);
         let op_host = w.host(79);
-        *w.side.change.borrow_mut() = Some(Paid { answer: change(Some(op_host), SITE_HOST_CYCLES, 0), kept: SITE_HOST_CYCLES });
+        *w.side.hosts.change.borrow_mut() = Some(Paid { answer: change(Some(op_host), SITE_HOST_CYCLES, 0), kept: SITE_HOST_CYCLES });
         assert_eq!(block_on(crate::tenancy::set_site_host("h-on-op", &Principal::from_slice(&[1; 8]), true, true)), Ok(Some(op_host)));
         assert_eq!(returned("h-on-op", SITE_HOST_CYCLES), 0);
         assert_eq!(crate::tenancy::balance(&owner4), before4);

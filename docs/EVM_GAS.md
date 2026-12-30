@@ -177,7 +177,11 @@ later satoshis); there is no floating point anywhere in it.
   tenant's send is refused. Each such transaction is noted when it is
   signed, and its receipt counts once: only if it was mined after the
   newest one counted, so reading an old one again changes nothing. Until
-  there are any, it is 100k gas at the current fee cap.
+  there are any, it is 100k gas at the current fee cap. Stored samples
+  that do not decode are not "none yet": a tenant's send, the refill
+  and `get_gas_float` are refused with an error naming the key, and no
+  receipt writes over them, until a build reads them again (until
+  2026-12 the float was then sized by the 100k gas, silently).
 - **The invariant:** after a tenant's send is reserved, the EOA still
   holds at least the sum of all open holds plus `float_margin_txs`
   transactions (10). A send that would break it is refused, as for a

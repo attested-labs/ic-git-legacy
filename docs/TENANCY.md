@@ -507,7 +507,14 @@ not use:
   more init code than a chain takes: 49,152 bytes) or a deploy skipped
   as already deployed: the whole charge comes back, and nothing is held
   of the gas balance. A record of ic-git's own that had to wait for the
-  lock goes before any other send (docs/GOVERNOR.md).
+  lock goes before any other send (docs/GOVERNOR.md). So does a send
+  whose payer's gas balance is under what it would hold at the lowest
+  fee a send is signed at (the tip floor, 1 gwei unless the operators
+  set another), unless a hold of theirs is open: it is refused before
+  the send lock is taken. The lock is one for every repo and is held
+  through the chain reads; until 2026-12 a caller with no gas balance
+  held it for those seconds as often as it asked, and another repo's
+  send that began meanwhile failed.
 - **No provider can hold the transaction** (a nonce, fee or balance read
   failed, the gas balance or the float could not cover it, the signature
   failed, or a provider refused it: nonce too high,
@@ -1125,7 +1132,9 @@ The kind is each entry's `<category>`; the actor, when there is one, its
 and outcomes (docs/GOVERNOR.md, "Following it") and the `ic-git#canister`
 record. Each feed keeps its newest 200 events; the records themselves are
 elsewhere (`get_deploy_history`, the registry, the governor's `log`), so
-a feed tells you to look, it is not what you check.
+a feed tells you to look, it is not what you check. A feed is served as
+at most 1.5 MB of Atom: one whose events, escaped, come to more (reasons
+and paths full of `&` or `"`) is served as its newest entries that fit.
 
 ## App canisters
 
