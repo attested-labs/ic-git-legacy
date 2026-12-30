@@ -1282,6 +1282,15 @@ fn evm_set_fee_fallback(fallback: Option<evm::FeeFallback>) -> Result<(), String
     evm::set_fee_fallback(fallback)
 }
 
+/// What the chain's fees are held to before a send is signed at them
+/// (crates/evm-signer, `FeeBounds`): the least tip a send offers, in wei,
+/// and the most its fee cap and tip may be, in gwei. None is a floor of
+/// 1 gwei and no ceiling, as before 2026-12. Kept across evm_set_config.
+#[ic_cdk::update(guard = "is_admin")]
+fn evm_set_fee_bounds(bounds: Option<evm::FeeBounds>) -> Result<(), String> {
+    evm::set_fee_bounds(bounds)
+}
+
 // --- ic-name-service hook (names.rs) -----------------------------------------
 
 /// Turn on the announce hook: after each successful install, tell the
