@@ -700,12 +700,43 @@ pub fn deploy_started(repo: &str, commit_hex: &str) {
     }
 }
 
+/// A ballot was cast on the commit under `key`, and its ballots now
+/// reach the threshold or do not: it enters the approved set, stays in it
+/// as it entered, or leaves it. No other commit's standing moves by a
+/// ballot, so none is counted again; until 2026-12 each ballot read and
+/// tallied the ballots of every counted commit, up to two hundred lists.
+/// `cut`: the list of counted commits was cut to make room (`count_in`
+/// with standings), and a commit cut from it leaves the set, so the set
+/// is counted whole.
+fn note_ballot(repo: &str, m: &RepoMeta, key: &str, reached: bool, cut: bool) {
+    if cut {
+        return note_approved_set(repo, m);
+    }
+    // A repo with no record yet has one made from its ballots, this one
+    // among them.
+    let Some(mut set) = entered(repo, m) else {
+        crate::kv::remove(&entered_key(repo));
+        return;
+    };
+    let was = set.contains_key(key);
+    match reached {
+        true if !was => {
+            set.insert(key.to_string(), Entered { at_ns: now_ns(), deployed: None });
+        }
+        false if was => {
+            set.remove(key);
+        }
+        _ => return,
+    }
+    crate::kv::set_json(&entered_key(repo), &set);
+}
+
 // --- the commits whose ballots are counted ----------------------------------------
 //
 // Ballots are kept for as long as the repo is: who approved what is the
-// record. What they are counted for is the approved set, and every ballot
-// and every change of threshold or voters counts it again and sends it
-// whole. Until 2026-11 that was over every commit the repo had ever taken
+// record (but `kept_ballots`). What they are counted for is the approved
+// set, which a ballot moves its own commit in (`note_ballot`) and every
+// change of threshold or voters counts again, and which is sent whole. Until 2026-11 that was over every commit the repo had ever taken
 // a ballot on, so the work of one ballot grew with the repo's whole past,
 // and past some size would not fit in a message.
 //
@@ -807,8 +838,15 @@ pub fn push_policy_of(repo: &str) -> Option<crate::to_git::PushPolicy> {
 /// The repo's approved commits as the git side mirrors them (`None` inside
 /// when it requires no votes); `None` for a repo this side has no record
 /// of.
+///
+/// Read off the record of the set (`entered`), which every change of it
+/// writes: a ballot (`note_ballot`), and a change of the threshold or the
+/// voters (`note_approved_set`). So what the git side is sent is what a
+/// deploy is held to (`deploy_in_order`), one record. Until 2026-12 the
+/// set was counted again here from every counted commit's ballots, a
+/// second time in the message of each ballot.
 pub fn approved_of(repo: &str) -> Option<Option<Vec<String>>> {
-    meta(repo).map(|m| approved_keys(repo, &m))
+    meta(repo).map(|m| entered(repo, &m).map(|set| set.into_keys().collect()))
 }
 
 /// Does the repo exist? Every repo has metadata: the authority creates
@@ -2027,8 +2065,39 @@ impl Store for VoteStore<'_> {
     }
 
     fn save(&mut self, subject: &Subject, ballots: Vec<Approval>) {
-        crate::records::votes_set(self.repo, &subject.key(), &ballots);
+        crate::records::votes_set(self.repo, &subject.key(), &kept_ballots(self.repo, ballots));
     }
+}
+
+/// The most ballots kept under one subject. Each approver has one, the
+/// latest, and a repo has at most `MAX_MEMBERS` voters and its owner, so
+/// a list past this is mostly of principals who vote no longer.
+pub const MAX_BALLOTS: usize = 4 * (MAX_MEMBERS + 1);
+
+/// The ballots to store under a subject: all of them, up to
+/// `MAX_BALLOTS`; past that, the oldest of those whose approver is not
+/// one now (the owner and the voters) are dropped, and no ballot of one
+/// who is. A ballot stays on record when its voter is removed, and until
+/// 2026-12 with no end: an owner who changed voter principals over and
+/// over grew one stored list by a ballot each time, up to a kilobyte
+/// with its reason, read whole at every later ballot on the commit and
+/// by `get_votes`, in storage no rent is charged for.
+fn kept_ballots(repo: &str, mut ballots: Vec<Approval>) -> Vec<Approval> {
+    if ballots.len() <= MAX_BALLOTS {
+        return ballots;
+    }
+    let now: Vec<Approver> = meta(repo).map(|m| mirrored(&m).2.into_iter().map(Approver::from).collect()).unwrap_or_default();
+    let mut gone: Vec<u64> = ballots.iter().filter(|b| !now.contains(&b.approver)).map(|b| b.at_ns).collect();
+    gone.sort_unstable();
+    let mut drop = ballots.len() - MAX_BALLOTS;
+    // The oldest `drop` of them, each at most once where times are equal.
+    let Some(&cut) = gone.get(drop.saturating_sub(1)) else { return ballots };
+    ballots.retain(|b| {
+        let out = drop > 0 && b.at_ns <= cut && !now.contains(&b.approver);
+        drop -= usize::from(out);
+        !out
+    });
+    ballots
 }
 
 pub fn votes(repo: &str, commit_hex: &str) -> Vec<Ballot> {
@@ -2153,11 +2222,11 @@ pub async fn cast_ballot(
     let was_reached = ungated(count(repo, &policy(&m), &oid), &m).reached;
     let mut approval = Approval::new(Approver::from(*who), decision.into(), now_ns());
     approval.reason = ballot_reason(decision, reason)?;
-    let tally = ic_multisig::record(&mut VoteStore { repo }, &policy(&m), &subject(&oid), approval)
-        .map(|t| ungated(t, &m))
-        .map_err(|e| e.to_string())?;
+    let tally = ic_multisig::record(&mut VoteStore { repo }, &policy(&m), &subject(&oid), approval).map_err(|e| e.to_string())?;
+    let reached = tally.reached;
+    let tally = ungated(tally, &m);
     count_in(repo, &m, &key, now_ns(), standings.as_ref());
-    note_approved_set(repo, &m);
+    note_ballot(repo, &m, &key, reached, standings.is_some());
     // The write asks the git side to retry the served commit's deploy
     // (mirrors::mark_ballot): the site and the app follow the approvals
     // there (phase 3, step 9).
@@ -3962,6 +4031,33 @@ mod tests {
         assert!(s.values().all(|e| e.at_ns == 1_800_000_007_000_000_000 && e.deployed.is_none()));
         deploy_started("t-order", &c3);
         assert!(in_order(&c1).is_ok());
+        // What the git side is sent is the record, and the record is what
+        // a count of every counted commit's ballots comes to.
+        let sent = || approved_of("t-order").unwrap().unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();
+        let recount = || approved_keys("t-order", &meta("t-order").unwrap()).unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(sent(), recount());
+        assert_eq!(sent().len(), 3);
+        // A ballot that takes one commit under the threshold takes that
+        // one out, and one that puts it back puts it in.
+        vote("t-order", &alice, &c2, false).unwrap();
+        assert_eq!(sent(), recount());
+        vote("t-order", &v, &c2, false).unwrap();
+        assert_eq!(sent(), recount());
+        assert!(sent().len() == 2 && !sent().contains(&subject(&parse_oid(&c2).unwrap()).key()));
+        vote("t-order", &alice, &c2, true).unwrap();
+        assert_eq!(sent(), recount());
+        assert_eq!(sent().len(), 3);
+
+        // Ballots of principals who vote no longer are kept, to a number:
+        // past it the oldest of them go, and none of a voter's.
+        let stored = |n: usize| -> Vec<Approval> {
+            (0..n).map(|i| Approval::new(Approver::from(Principal::from_slice(&[9, 9, (i >> 8) as u8, i as u8])), ic_multisig::Decision::Approve, i as u64)).chain([Approval::new(Approver::from(alice), ic_multisig::Decision::Approve, 0)]).collect()
+        };
+        assert_eq!(kept_ballots("t-order", stored(MAX_BALLOTS - 1)).len(), MAX_BALLOTS);
+        let kept = kept_ballots("t-order", stored(MAX_BALLOTS + 9));
+        assert_eq!(kept.len(), MAX_BALLOTS);
+        assert!(kept.iter().any(|b| b.approver == Approver::from(alice)), "the owner's, though it is the oldest");
+        assert_eq!(kept.iter().filter(|b| b.approver != Approver::from(alice)).map(|b| b.at_ns).min(), Some(10), "the ten oldest of the others went");
 
         // A commit the ballots approve but this side no longer counts (one
         // past the end of the list) is not in the set the git side is sent.
@@ -3969,6 +4065,10 @@ mod tests {
         let list: Vec<Counted> = counted("t-order").into_iter().filter(|c| c.key != k1).collect();
         crate::kv::set_json(&counted_key("t-order"), &list);
         at(8);
+        // The list is cut when a ballot finds it full (`count_in`), and
+        // the set is counted whole then (`note_ballot`); a ballot that
+        // cuts nothing moves its own commit alone.
+        note_approved_set("t-order", &meta("t-order").unwrap());
         vote("t-order", &v, &c2, true).unwrap();
         assert!(approved("t-order", &c1));
         let e = in_order(&c1).unwrap_err();
