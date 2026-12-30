@@ -2237,6 +2237,15 @@ mod tests {
         assert_eq!(get_config("dom-b").unwrap().root, "www");
         set_config("dom-b", "w".repeat(ic_git_types::deploy::MAX_CONFIG_PATH)).unwrap();
         set_config("dom-b", "www".into()).unwrap();
+        // Nor has it a control character in it. One stored before that
+        // rule still loads, and gives way to the next root set.
+        for root in ["www\nmore", "w\tw", "w\u{0}w"] {
+            assert!(set_config("dom-b", root.into()).unwrap_err().contains("control character"), "{root:?}");
+        }
+        assert_eq!(get_config("dom-b").unwrap().root, "www");
+        crate::kv::set_json(&site_key("dom-b"), &SiteConfig { root: "old\nroot".into(), domains: vec![] });
+        assert_eq!(get_config("dom-b").unwrap().root, "old\nroot");
+        set_config("dom-b", "www".into()).unwrap();
         // Named as looked up: case and a trailing dot fall away, a repeat
         // is one domain.
         set_domains("dom-a", vec!["App.Example.".into(), " app.example".into(), "www.app.example".into()], vec!["App.Example.".into(), " app.example".into(), "www.app.example".into()]).unwrap();

@@ -1496,6 +1496,7 @@ impl PolicyChange {
             PolicyChange::Transfer { new_owner } => offer_in(m, *new_owner),
             PolicyChange::WasmDeploy { target, source_path } => {
                 Principal::from_text(target).map_err(|e| format!("bad target principal: {e}"))?;
+                ic_git_types::deploy::check_config_path("source_path", source_path)?;
                 crate::deploy::SourceKind::for_repo(m.governed, source_path).map(|_| ())
             }
             PolicyChange::DeployMode { mode } => {
@@ -4414,6 +4415,10 @@ mod tests {
         let long = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a".repeat(600) + ".wasm" };
         let e = propose_policy_change("t-gov", &v2, long, Vote::Approve, None).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        // Nor has it a control character in it.
+        let split = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a.wasm\nb.wasm".into() };
+        let e = propose_policy_change("t-gov", &v2, split, Vote::Approve, None).unwrap_err();
+        assert!(e.contains("control character"), "{e}");
         assert_eq!(proposals("t-gov").len(), 1);
         let (t, _) = propose_policy_change("t-gov", &v2, PolicyChange::RequiredVotes { k: 1 }, Vote::Reject, None).unwrap();
         assert_eq!(t.approvals, 0);
@@ -4473,6 +4478,8 @@ mod tests {
         // A root the git side would refuse is refused before any ballot.
         let e = propose_site("t-site-gov", &v1, &"a".repeat(600)).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        let e = propose_site("t-site-gov", &v1, "web\nsite").unwrap_err();
+        assert!(e.contains("control character"), "{e}");
 
         // K = 1: the proposer's approval reaches it, and it applies.
         assert!(propose_site("t-site-gov", &v1, "web").unwrap().reached);
