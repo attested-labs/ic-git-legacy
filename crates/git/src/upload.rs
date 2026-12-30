@@ -221,6 +221,17 @@ pub fn set_step_objects_for_tests(n: usize) {
     STEP_OBJECTS.with(|s| s.set(n));
 }
 
+// And at a number of objects closed (the walk done under them).
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static STEP_CLOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_step_closes_for_tests(n: usize) {
+    STEP_CLOSES.with(|s| s.set(n));
+}
+
 /// Drop what has not been asked for since its time.
 fn sweep(s: &mut State, now: u64) {
     s.parts.retain(|_, h| now.saturating_sub(h.at_ns) < IDLE_NS);
@@ -531,13 +542,15 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
             Walk { queue: vec![tip], seen, ..Walk::default() }
         }
     };
-    let seen_before = walk.seen.len();
+    let (seen_before, open_before) = (walk.seen.len(), walk.open.len());
     // What the last step found missing, sent since (or not): first.
     let missing = std::mem::take(&mut walk.missing);
     walk.queue.extend(missing);
     // Natively (tests) a step ends at a number of objects read.
     #[cfg(not(target_arch = "wasm32"))]
     let (limit, mut taken) = (STEP_OBJECTS.with(|s| s.get()), 0usize);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (closes, mut closed) = (STEP_CLOSES.with(|s| s.get()), 0usize);
     loop {
         // The walk is done under an object once the queue is back to
         // what it was when the object was read. It is whole if each
@@ -546,11 +559,33 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
         // and on those marks, and on nothing this walk keeps. One that
         // names an object still missing, or one whose own are, is left
         // unmarked, and a later walk reads it again.
+        //
+        // The step's budget holds here as it does for the reads: a long
+        // line of commits is open all at once, and the end of the oldest
+        // closes every one, a lookup for each object it names and a
+        // write. What is left open when the step ends is kept with the
+        // walk, which is not done until none is.
+        let mut cut = false;
         while walk.open.last().is_some_and(|o| walk.queue.len() <= o.at) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let spent = closed >= closes;
+            #[cfg(target_arch = "wasm32")]
+            let spent = meter.instructions() >= STAGE_STEP;
+            if spent {
+                cut = true;
+                break;
+            }
             let done = walk.open.pop().expect("a last one");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                closed += 1;
+            }
             if done.unmarked.iter().all(|kid| store::shown_whole(kid).is_some()) {
                 store::show_whole(&done.oid, done.object_type);
             }
+        }
+        if cut {
+            break;
         }
         let Some(oid) = walk.queue.pop() else { break };
         #[cfg(not(target_arch = "wasm32"))]
@@ -615,9 +650,10 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
         walk.queue.extend(unmarked.iter().filter(|kid| !walk.seen.contains(*kid)));
         walk.open.push(Open { oid, object_type: stored.object_type, unmarked, at });
     }
-    let staged = walk.queue.is_empty() && walk.missing.is_empty();
+    let staged = walk.queue.is_empty() && walk.missing.is_empty() && walk.open.is_empty();
     // A walk begun counts as having walked: its tip is held, and read.
-    let progressed = from.is_none() || walk.seen.len() > seen_before;
+    // So does one that closed what it had open.
+    let progressed = from.is_none() || walk.seen.len() > seen_before || walk.open.len() < open_before;
     Ok(Done::Stage { key, walk, from, staged, progressed })
 }
 
@@ -1156,6 +1192,33 @@ mod tests {
         let checked = receive::prepare("walk-marks", &push, &body, &mut |_| Ok(())).ok().unwrap();
         assert_eq!(store::loaded_for_tests(), before);
         assert!(String::from_utf8(receive::handle("walk-marks", push, checked).report).unwrap().contains("ok refs/heads/main"));
+    }
+
+    /// What a walk has open is closed within a step's budget too: with
+    /// one object closed a step, a walk whose reads are done is not
+    /// staged until each object it opened is closed, a step each, and
+    /// every one of them has its mark at the end.
+    #[test]
+    fn a_walk_closes_what_it_opened_within_its_steps() {
+        fresh("walk-closes");
+        let h = history();
+        send("walk-closes", &batch(&h.small));
+        send("walk-closes", &batch(&[(ObjectType::Blob, h.big.clone())]));
+        set_step_closes_for_tests(1);
+        let stage = |tip: &Oid| line_of(&send("walk-closes", &request(Some(&format!("ic-stage {}", store::oid_hex(tip))), b""))).to_string();
+        let (mut steps, mut marks) = (1, Vec::new());
+        while stage(&h.tip).contains(" walking ") {
+            steps += 1;
+            marks.push(pack::marks_are_sound_for_tests().expect("right at every step"));
+        }
+        set_step_closes_for_tests(usize::MAX);
+        // Every object is read in the first step; the steps after it
+        // each close one and mark it.
+        assert!(steps >= 3 && marks.windows(2).all(|w| w[0] < w[1]), "{steps} steps, {marks:?}");
+        assert_eq!(stage(&h.tip), format!("ic-stage {} staged", store::oid_hex(&h.tip)));
+        assert!(store::shown_whole(&h.tip).is_some() && store::shown_whole(&h.first).is_some());
+        // As many as a walk with no such limit marks (the test above).
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(8));
     }
 
     /// A walk marks nothing that lacks anything: a tree that names a
