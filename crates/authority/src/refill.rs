@@ -183,6 +183,12 @@ pub fn busy(ledger: &Principal) -> Option<String> {
     if crate::kv::get_json::<u64>(IN_FLIGHT_KEY).is_some() {
         return Some("a refill's reply was lost, and a tick has not read it from the minter yet".into());
     }
+    // One that finished while the totals did not read has its cost still
+    // to book (`absorb`), which a later tick does: the surplus counted
+    // before then would hand out markup that cost is owed from.
+    if let Some(r) = refills(ledger).iter().find(|r| r.state.is_final() && !r.booked) {
+        return Some(format!("refill {} is finished and its cost is not booked yet", r.withdrawal_id));
+    }
     unfinished(ledger).map(|id| format!("refill {id} is not finished"))
 }
 
@@ -635,11 +641,13 @@ mod tests {
         let done = || Seen { withdrawal_id: 11, amount: 1_000, recipient: "0xE".into(), state: RefillState::Done { tx_hash: "0x1".into(), fee: 30 } };
         absorb(&ledger, done());
         assert!(refills(&ledger).iter().all(|r| !r.booked), "not booked");
+        assert!(busy(&ledger).unwrap().contains("refill 11 is finished and its cost is not booked yet"), "the surplus waits for it");
         assert!(book_fee(&ledger, 5).unwrap_err().contains(&key));
         assert_eq!(crate::kv::get_bytes(&key), Some(b"oops".to_vec()));
         crate::kv::remove(&key);
         absorb(&ledger, done());
         assert!(refills(&ledger).iter().all(|r| r.booked));
+        assert_eq!(busy(&ledger), None);
         assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 30);
     }
 
