@@ -246,6 +246,11 @@ pub struct Ancestors<G> {
     queue: std::collections::VecDeque<Oid>,
     seen: std::collections::BTreeSet<Oid>,
     bytes: u64,
+    /// The most bytes `read` reads: `WALK_BYTES`, but in a test.
+    most: u64,
+    /// A read was cut short at the bound: what it would have led to is
+    /// not in the walk.
+    short: bool,
 }
 
 impl Ancestors<fn(&Oid) -> Option<store::StoredObject>> {
@@ -259,7 +264,7 @@ impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
     /// A walk from `tips` of what `get` holds, following annotated tags
     /// where `tags`.
     pub fn of(tips: impl IntoIterator<Item = Oid>, tags: bool, get: G) -> Self {
-        Ancestors { get, tags, queue: tips.into_iter().collect(), seen: Default::default(), bytes: 0 }
+        Ancestors { get, tags, queue: tips.into_iter().collect(), seen: Default::default(), bytes: 0, most: WALK_BYTES, short: false }
     }
 
     /// The next object the walk has not met, nearest first. Nothing is
@@ -304,11 +309,31 @@ impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
     /// parent lines. A commit whose lines pass that leads nowhere, and
     /// `bytes` then says the bound is met, which ends the asker's walk.
     pub fn read(&mut self, at: &Oid) -> Option<(ObjectType, usize)> {
-        let mut within = within(WALK_BYTES.saturating_sub(self.bytes));
+        let mut within = within(self.most.saturating_sub(self.bytes));
         self.read_metered(at, &mut within).unwrap_or_else(|_| {
-            self.bytes = self.bytes.max(WALK_BYTES);
+            self.bytes = self.bytes.max(self.most);
+            self.short = true;
             None
         })
+    }
+
+    /// Was a `read` cut short at the bound? The walk may then end with
+    /// history it never queued, and an asker that found nothing has no
+    /// answer rather than a no.
+    pub fn short(&self) -> bool {
+        self.short
+    }
+
+    /// Has `read` read all it may? An asker nobody is charged for stops
+    /// here.
+    pub fn spent(&self) -> bool {
+        self.bytes >= self.most
+    }
+
+    #[cfg(test)]
+    fn reading_at_most(mut self, bytes: u64) -> Self {
+        self.most = bytes;
+        self
     }
 
     /// Queue `more`: for an asker that keeps what it has read of a
@@ -371,7 +396,7 @@ pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
         if at == *oid {
             return true;
         }
-        if walk.met() > cap || walk.bytes() >= WALK_BYTES {
+        if walk.met() > cap || walk.spent() {
             return false;
         }
         walk.read(&at);
@@ -401,18 +426,23 @@ pub fn first_parents(tip: Oid) -> impl Iterator<Item = Oid> {
 /// it ran out with no answer, or the walk read `WALK_BYTES`: past a bound
 /// there is no answer rather than a wrong one.
 pub fn leads_to(from: Oid, to: &std::collections::BTreeSet<Oid>, budget: &mut usize) -> Option<bool> {
-    let mut walk = Ancestors::stored([from], false);
+    leads_to_in(Ancestors::stored([from], false), to, budget)
+}
+
+fn leads_to_in<G: Fn(&Oid) -> Option<store::StoredObject>>(mut walk: Ancestors<G>, to: &std::collections::BTreeSet<Oid>, budget: &mut usize) -> Option<bool> {
     while let Some(at) = walk.next() {
         if to.contains(&at) {
             return Some(true);
         }
-        if *budget == 0 || walk.bytes() >= WALK_BYTES {
+        if *budget == 0 || walk.spent() {
             return None;
         }
         *budget -= 1;
         walk.read(&at);
     }
-    Some(false)
+    // A commit whose parents were not all read (the last one's, with
+    // nothing queued after it) may have led to one of them.
+    (!walk.short()).then_some(false)
 }
 
 /// Where each of `keys` stands in `repo` (`GitSide::standings`), a key
@@ -460,7 +490,7 @@ pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
         place(&oid, Standing::Deploy(depth as u32), &mut left, &mut out);
     }
     let mut walk = Ancestors::stored(store::list_refs(repo).into_iter().map(|(_, tip)| tip), true);
-    while left > 0 && walk.met() < COMMIT_OF_WALK && walk.bytes() < WALK_BYTES {
+    while left > 0 && walk.met() < COMMIT_OF_WALK && !walk.spent() {
         let Some(at) = walk.next() else { break };
         if matches!(walk.read(&at), Some((ObjectType::Commit, _))) {
             place(&at, Standing::Held, &mut left, &mut out);
@@ -528,6 +558,18 @@ mod tests {
         let (_, stored) = walk.read(&at).unwrap();
         assert!(walk.bytes() >= (stored + lines.len()) as u64, "{} counted for {} of lines", walk.bytes(), lines.len());
         assert_eq!((walk.next(), walk.next()), (Some(root), None));
+        // A free walk reads no further than its bound, and a commit cut
+        // short there, with nothing queued after it, is not a no: its
+        // parents were never looked through.
+        let to = std::collections::BTreeSet::from([root]);
+        assert_eq!(leads_to(wide, &to, &mut 10), Some(true));
+        let mut walk = Ancestors::stored([wide], false).reading_at_most(20_000);
+        let at = walk.next().unwrap();
+        assert!(walk.read(&at).is_none() && walk.short() && walk.spent() && walk.next().is_none());
+        assert!(walk.bytes() < 40_000, "{} read past a bound of 20,000", walk.bytes());
+        assert_eq!(leads_to_in(Ancestors::stored([wide], false).reading_at_most(20_000), &to, &mut 10), None);
+        let elsewhere = std::collections::BTreeSet::from([tag]);
+        assert_eq!(leads_to(wide, &elsewhere, &mut 10), Some(false), "read through, and not there");
 
         // An asker that reads for itself queues what it found.
         let mut walk = Ancestors::stored([tip], false);
