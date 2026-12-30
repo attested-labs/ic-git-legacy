@@ -153,8 +153,13 @@ pub fn set_domains_as_seen(repo: &str, domains: Vec<String>, proven: Vec<String>
     let configs = if names.is_empty() { Vec::new() } else { all_configs() };
     if let Some(seen) = &seen {
         for d in names.iter().filter(|d| !cfg.domains.contains(d) && proven.contains(d)) {
-            if !seen.iter().any(|s| s.domain == *d && s.at == domain_site_in(&configs, d)) {
-                return Err(format!("{d:?}, or a domain above it, changed hands while its proof was looked up: nothing was changed, try again"));
+            // An authority of before 2026-12 was not told the names
+            // under it and judged without them (`below` is `None`): what
+            // it did see is held to.
+            let now = domain_site_in(&configs, d);
+            let same = |s: &ic_git_types::git_side::DomainSite| s.repo == now.repo && s.under == now.under && (s.below.is_none() || s.below == now.below);
+            if !seen.iter().any(|s| s.domain == *d && same(&s.at)) {
+                return Err(format!("{d:?}, or a domain above or under it, changed hands while its proof was looked up: nothing was changed, try again"));
             }
         }
     }
@@ -256,9 +261,9 @@ pub fn repo_for_domain(domain: &str) -> Option<String> {
         .map(|(repo, _)| repo)
 }
 
-/// Whose a domain is: the repo that holds it, and the nearest domain
-/// above it that a site holds, with that site's repo
-/// (`get_domain_site`). One walk of the site configs. The authority
+/// Whose a domain is: the repo that holds it, the nearest domain
+/// above it that a site holds, with that site's repo, and the names
+/// under it that sites hold, with theirs (`get_domain_site`). One walk of the site configs. The authority
 /// reads it before a list names the domain; a verifier reads it to find
 /// the site a name is served as, and takes that only as the site's host
 /// certifies it (docs/EXTENSION.md).
@@ -286,7 +291,14 @@ fn domain_site_in(configs: &[(String, SiteConfig)], domain: &str) -> ic_git_type
         }
         rest = above;
     }
-    DomainSite { repo: holder(&domain), under }
+    let suffix = format!(".{domain}");
+    let mut below: Vec<DomainUnder> = configs
+        .iter()
+        .flat_map(|(repo, c)| c.domains.iter().filter(|d| d.ends_with(&suffix)).map(move |d| DomainUnder { domain: d.clone(), repo: repo.clone() }))
+        .collect();
+    below.sort_by(|a, b| a.domain.cmp(&b.domain));
+    below.truncate(ic_git_types::git_side::MAX_DOMAINS_BELOW);
+    DomainSite { repo: holder(&domain), under, below: Some(below) }
 }
 
 /// A Host header as a domain: lowercase, without a port or a trailing dot.
@@ -2386,6 +2398,28 @@ mod tests {
         let zone = || Some(("zone.example".to_string(), "ds-a".to_string()));
         assert_eq!(at("zone.example"), (Some("ds-a".into()), None));
         assert_eq!(at("ZONE.example."), (Some("ds-a".into()), None), "as a name is kept");
+        // The names under it that sites hold, at any depth, in name
+        // order; a name that only ends as it does is not under it.
+        set_domains("ds-a", vec!["zone.example".into(), "x.y.zone.example".into(), "notzone.example".into()], vec!["x.y.zone.example".into(), "notzone.example".into()]).unwrap();
+        let below = |d: &str| domain_site(d).below.unwrap().into_iter().map(|b| (b.domain, b.repo)).collect::<Vec<_>>();
+        assert_eq!(below("zone.example"), [("app.zone.example".to_string(), "ds-b".to_string()), ("x.y.zone.example".to_string(), "ds-a".to_string())]);
+        assert_eq!(below("y.zone.example"), [("x.y.zone.example".to_string(), "ds-a".to_string())]);
+        assert!(below("app.zone.example").is_empty() && below("other.example").is_empty());
+        // What the authority saw of them is held to when the list lands
+        // (`set_domains_as_seen`): a name under the domain named since
+        // refuses it. One that did not see them (an authority of before
+        // them) is held to the rest.
+        crate::store::create_repo("ds-c").unwrap();
+        set_config("ds-c", String::new()).unwrap();
+        let seen = |at: ic_git_types::git_side::DomainSite| Some(vec![ic_git_types::git_side::DomainSeen { domain: "free.example".into(), at }]);
+        let before = domain_site("free.example");
+        set_domains("ds-b", vec!["app.zone.example".into(), "a.free.example".into()], vec!["a.free.example".into()]).unwrap();
+        let e = set_domains_as_seen("ds-c", vec!["free.example".into()], vec!["free.example".into()], seen(before.clone())).unwrap_err();
+        assert!(e.contains("changed hands"), "{e}");
+        set_domains_as_seen("ds-c", vec!["free.example".into()], vec!["free.example".into()], seen(ic_git_types::git_side::DomainSite { below: None, ..before })).unwrap();
+        set_domains("ds-c", Vec::new(), Vec::new()).unwrap();
+        set_domains("ds-a", vec!["zone.example".into()], Vec::new()).unwrap();
+        set_domains("ds-b", vec!["app.zone.example".into()], Vec::new()).unwrap();
         assert_eq!(at("app.zone.example"), (Some("ds-b".into()), zone()));
         assert_eq!(at("new.zone.example"), (None, zone()));
         assert_eq!(at("a.b.zone.example"), (None, zone()), "any depth, the nearest held");

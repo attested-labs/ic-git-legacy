@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(block_on(git.set_site(name, "/www/".into())), Ok(Ok(())));
         assert_eq!(ic_git_git::site::get_config(name).map(|c| c.root), Some("www".into()));
         assert!(block_on(git.set_site("peer-none", String::new())).unwrap().is_err(), "a repo the git side does not hold");
-        let seen = |repo: Option<&str>| Some(vec![DomainSeen { domain: "peer.example".into(), at: ic_git_types::git_side::DomainSite { repo: repo.map(Into::into), under: None } }]);
+        let seen = |repo: Option<&str>| Some(vec![DomainSeen { domain: "peer.example".into(), at: ic_git_types::git_side::DomainSite { repo: repo.map(Into::into), under: None, below: Some(Vec::new()) } }]);
         let e = block_on(git.set_site_domains(name, vec!["Peer.Example".into()], vec!["peer.example".into()], seen(Some("other")))).unwrap().unwrap_err();
         assert!(e.contains("changed hands"), "what the authority saw crosses with the list: {e}");
         assert_eq!(block_on(git.set_site_domains(name, vec!["Peer.Example".into()], vec!["peer.example".into()], seen(None))), Ok(Ok(())));

@@ -2651,6 +2651,12 @@ fn domains_turn(repo: &str) -> Result<crate::turn::Keyed, String> {
 ///   that learns such names from their hosts (docs/EXTENSION.md, zones)
 ///   is shown none its holder did not name. Until 2026-12 any site named
 ///   one with its proof.
+/// - A domain above a name a site holds (`example.com` above
+///   `app.example.com`) is named only by a site of that holder's account.
+///   Otherwise whoever took the domain's DNS over would name it, nobody's
+///   as it was, and by the rule above hold every name under it from then
+///   on: the holder of `app.example.com` could name no other, nor its own
+///   apex. Until 2026-12 the proof alone named it.
 ///
 /// An operator's call may do either, as an operator may take a domain off
 /// any site: the proof is still asked. A repo with no owner (an exempt
@@ -2670,6 +2676,14 @@ fn may_name(repo: &str, m: &RepoMeta, operator: bool, d: &str, at: &ic_git_types
         return Err(format!(
             "{d:?} is under {:?}, which {} holds, a site of another account: a name under a held domain is named only by its holder's account, or by an operator",
             above.domain, above.repo
+        ));
+    }
+    // A git canister of before 2026-12 names none (`None`), and the rule
+    // waits for one that does.
+    if let Some(below) = at.below.iter().flatten().find(|b| !same_account(&b.repo)) {
+        return Err(format!(
+            "{d:?} is above {:?}, which {} holds, a site of another account: a domain above a held name is named only by that holder's account, or by an operator",
+            below.domain, below.repo
         ));
     }
     Ok(())
@@ -5023,6 +5037,25 @@ mod tests {
         assert_eq!(held("t-mv-b"), ["www.app.example"]);
         assert_eq!(held("t-mv-a"), ["y.app.example"]);
         assert_eq!(balance(&ann), ann_before - 2_000, "the lookups of new.example made, the fee refunded");
+
+        // A domain nobody holds, above a name another account's site
+        // holds: its proof alone does not name it, or whoever took the
+        // domain's DNS over would hold every name under it from then on,
+        // and that site could name no other. Refused before anything is
+        // looked up or charged. The holder's own account names it, and
+        // an operator may.
+        let above_dns = Proofs(vec![("a.zone.example", "t-mv-a"), ("zone.example", "t-mv-b"), ("zone.example", "t-mv-c")], Default::default());
+        name(&above_dns, "t-mv-a", &ann, &["y.app.example", "a.zone.example"]).unwrap();
+        let (before, calls) = (balance(&ben), git.count("set_site_domains"));
+        let e = name(&above_dns, "t-mv-b", &ben, &["www.app.example", "zone.example"]).unwrap_err();
+        assert!(e.contains("\"zone.example\" is above \"a.zone.example\", which t-mv-a holds, a site of another account"), "{e}");
+        assert_eq!((balance(&ben), git.count("set_site_domains")), (before, calls), "nothing charged, nothing sent");
+        assert_eq!(held("t-mv-b"), ["www.app.example"]);
+        name(&above_dns, "t-mv-c", &ann, &["app.example", "zone.example"]).unwrap();
+        assert_eq!(held("t-mv-c"), ["app.example", "zone.example"]);
+        name(&above_dns, "t-mv-c", &ann, &["app.example"]).unwrap();
+        name_as(&above_dns, "t-mv-b", &ben, true, &["www.app.example", "zone.example"]).unwrap();
+        assert_eq!(held("t-mv-b"), ["www.app.example", "zone.example"]);
         crate::to_git::set_test_side(None);
     }
 
@@ -5077,13 +5110,13 @@ mod tests {
         // Both name one free domain: the first to land keeps it.
         let before = balance(&ben);
         let e = name("t-rc-b", &ben, false, "race.example", anns("race.example")).unwrap_err();
-        assert!(e.contains("\"race.example\", or a domain above it, changed hands"), "{e}");
+        assert!(e.contains("\"race.example\", or a domain above or under it, changed hands"), "{e}");
         assert_eq!((held("t-rc-a"), held("t-rc-b")), (vec!["race.example".to_string()], vec![]));
         assert_eq!(balance(&ben), before - 1_000, "the lookup made is paid for, the fee is not");
 
         // A name under a domain another account names meanwhile.
         let e = name("t-rc-b", &ben, false, "x.over.example", anns("over.example")).unwrap_err();
-        assert!(e.contains("\"x.over.example\", or a domain above it, changed hands"), "{e}");
+        assert!(e.contains("\"x.over.example\", or a domain above or under it, changed hands"), "{e}");
         assert!(held("t-rc-b").is_empty());
 
         // An operator's call may name a domain whoever holds it.
