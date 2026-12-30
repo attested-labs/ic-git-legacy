@@ -44,6 +44,10 @@ fn init() {
     install_sides();
     auth::init_with_caller();
     tenancy::arm_rent_timer();
+    // The indexes of the repos' records, for the repos made before them:
+    // made here, since a query that found them missing could not keep
+    // what it made.
+    tenancy::index_people_once();
     refill::arm_timer();
     feed::arm_governor_timer();
     // A new canister has no mirror to bring up to covers: none is marked
@@ -71,6 +75,10 @@ fn post_upgrade() {
         ic_cdk::println!("gas holds not resumed after the upgrade: {e}");
     }
     tenancy::arm_rent_timer();
+    // The indexes of the repos' records, for the repos made before them:
+    // made here, since a query that found them missing could not keep
+    // what it made.
+    tenancy::index_people_once();
     refill::arm_timer();
     feed::arm_governor_timer();
     // The first upgrade to a build with covers marks every payer's, and

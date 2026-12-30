@@ -24,7 +24,7 @@ use ic_git_types::authority_side::PushCharge;
 use ic_git_types::git_side::{Cover, Standing, MAX_CHARGED_BYTES, MAX_CHARGED_READ};
 use ic_git_types::oid::{parse_oid, Oid};
 use ic_git_types::wire::MAX_JOB_BYTES;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use candid::{CandidType, Principal};
 use ic_dev_kit_rs::auth;
 use serde::{Deserialize, Serialize};
@@ -454,6 +454,7 @@ fn save_meta(repo: &str, m: &RepoMeta) {
     if let (None, Some(label)) = (&prev, &m.label) {
         crate::kv::set_json(&label_key(label), &repo);
     }
+    index_people_and_app(repo, prev.as_ref(), m);
     let (push, votes, approvers) = mirrored(m);
     let was = prev.as_ref().map(mirrored);
     if was.as_ref().map(|w| &w.0) != Some(&push) {
@@ -513,8 +514,8 @@ pub fn payers() -> Vec<Principal> {
 /// repos they own are exempt from then on, or no longer, so their push
 /// policies name a payer no longer, or again. The retry writes them.
 pub fn operator_changed(p: &Principal) {
-    for (repo, m) in crate::records::repo_meta_all::<RepoMeta>() {
-        if m.owner.as_ref() == Some(p) {
+    for repo in repos_of(p) {
+        if meta(&repo).is_some_and(|m| m.owner.as_ref() == Some(p)) {
             crate::mirrors::mark(&repo, Mirror::PushPolicy);
         }
     }
@@ -1066,6 +1067,76 @@ fn index_labels_once() {
         }
     }
     crate::kv::set_json(LABELS_INDEXED, &true);
+}
+
+/// Two more indexes of the repos' records, kept as each is saved
+/// (`save_meta`): the repos a principal owns or is a member of
+/// (`tenancy:of:<principal>:<repo>`), and the repo an app canister is
+/// (`tenancy:app:<canister>`). Until 2026-12 `my_repos`, the check before
+/// every install into a canister that is not the repo's own
+/// (`may_install`) and a change of operators each decoded every repo's
+/// record, in one message: a query that stops answering, and an install
+/// that stops fitting, at some number of repos nothing bounds. A repo's
+/// record is never removed, so neither is a repo from its people's
+/// entries except as they leave it.
+const PEOPLE: &str = "tenancy:of:";
+const APPS: &str = "tenancy:app:";
+/// Set once the repos made before these indexes are in them.
+const PEOPLE_INDEXED: &str = "tenancy:people-apps-indexed";
+
+fn person_key(who: &Principal, repo: &str) -> String {
+    format!("{PEOPLE}{who}:{repo}")
+}
+
+fn app_key(canister: &Principal) -> String {
+    format!("{APPS}{canister}")
+}
+
+/// The principals a repo is listed under: its owner and its members.
+fn people(m: &RepoMeta) -> BTreeSet<Principal> {
+    m.owner.iter().copied().chain(m.members.iter().map(|x| x.principal)).collect()
+}
+
+/// A record of `repo` is saved, `prev` the one before it: the indexes
+/// follow what changed.
+fn index_people_and_app(repo: &str, prev: Option<&RepoMeta>, m: &RepoMeta) {
+    let (was, now) = (prev.map(people).unwrap_or_default(), people(m));
+    for gone in was.difference(&now) {
+        crate::kv::remove(&person_key(gone, repo));
+    }
+    for new in now.difference(&was) {
+        crate::kv::set_json(&person_key(new, repo), &true);
+    }
+    let was_app = prev.and_then(|p| p.app_canister);
+    if was_app != m.app_canister {
+        if let Some(old) = was_app.filter(|old| crate::kv::get_json::<String>(&app_key(old)).as_deref() == Some(repo)) {
+            crate::kv::remove(&app_key(&old));
+        }
+        if let Some(app) = m.app_canister {
+            crate::kv::set_json(&app_key(&app), &repo);
+        }
+    }
+}
+
+/// Index the repos made before the indexes: the one walk of every repo
+/// they replace. Made in the upgrade that brings them (the canister's
+/// post_upgrade) and by an update that reads one, never left to a query,
+/// whose writes are not kept: `repos_of`, which queries call, walks the
+/// records itself until this has run.
+pub fn index_people_once() {
+    if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_some() {
+        return;
+    }
+    for (name, m) in crate::records::repo_meta_all::<RepoMeta>() {
+        index_people_and_app(&name, None, &m);
+    }
+    crate::kv::set_json(PEOPLE_INDEXED, &true);
+}
+
+/// The repo whose app canister `canister` is, by the index.
+fn app_holder(canister: &Principal) -> Option<String> {
+    index_people_once();
+    crate::kv::get_json(&app_key(canister))
 }
 
 fn reservation(name: &str) -> Option<Reservation> {
@@ -1949,11 +2020,11 @@ pub fn proposals(repo: &str) -> Vec<Proposal> {
 
 /// Repos a principal owns or is a member of.
 pub fn repos_of(p: &Principal) -> Vec<String> {
-    crate::records::repo_meta_all::<RepoMeta>()
-        .into_iter()
-        .filter(|(_, m)| is_owner(m, p) || m.members.iter().any(|x| &x.principal == p))
-        .map(|(name, _)| name)
-        .collect()
+    if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() {
+        return crate::records::repo_meta_all::<RepoMeta>().into_iter().filter(|(_, m)| people(m).contains(p)).map(|(name, _)| name).collect();
+    }
+    let prefix = format!("{PEOPLE}{p}:");
+    crate::kv::keys_with_prefix(&prefix).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect()
 }
 
 // --- votes ----------------------------------------------------------------------
@@ -3110,8 +3181,10 @@ pub fn may_install(repo: &str, target: &Principal, controllers: &[Principal]) ->
     if m.app_canister.as_ref() == Some(target) {
         return Ok(());
     }
-    let holds = |(_, other): &(String, RepoMeta)| other.app_canister.as_ref() == Some(target);
-    if let Some((holder, _)) = crate::records::repo_meta_all::<RepoMeta>().into_iter().find(holds) {
+    // By the index, and by the record it names: an entry is no holder
+    // unless the repo's record says so now.
+    let holds = |holder: &String| meta(holder).is_some_and(|other| other.app_canister.as_ref() == Some(target));
+    if let Some(holder) = app_holder(target).filter(holds) {
         return Err(format!("refused: {target} is {holder}'s app canister, and only {holder}'s deploy installs into it, not {repo}'s"));
     }
     match m.owner {
@@ -3286,6 +3359,40 @@ mod tests {
         // What follows the owner does: the new owner's other canisters
         // and no longer the old one's; the repo's own app canister still.
         assert!(may_install("t-attacker", &alices_own, &[alice, me]).is_ok());
+
+        // The indexes these read are what a walk of every record finds,
+        // as people join and leave, and for repos made before them.
+        let walked = |who: &Principal| -> Vec<String> {
+            crate::records::repo_meta_all::<RepoMeta>().into_iter().filter(|(_, m)| people(m).contains(who)).map(|(name, _)| name).collect()
+        };
+        let same = |what: &str| {
+            for who in [&alice, &mallory, &me] {
+                assert_eq!(repos_of(who), walked(who), "{what}: {who}");
+            }
+        };
+        same("after a transfer");
+        assert!(repos_of(&alice).contains(&"t-victim".to_string()) && repos_of(&me).is_empty());
+        add_member("t-victim", &alice, false, me, Role::Writer).unwrap();
+        same("a member added");
+        assert_eq!(repos_of(&me), ["t-victim"]);
+        remove_member("t-victim", &alice, false, me).unwrap();
+        same("and removed");
+        assert!(repos_of(&me).is_empty());
+        for key in crate::kv::keys_with_prefix(PEOPLE).into_iter().chain(crate::kv::keys_with_prefix(APPS)) {
+            crate::kv::remove(&key);
+        }
+        crate::kv::remove(PEOPLE_INDEXED);
+        // Not indexed, a read walks the records and writes nothing, as a
+        // query must; the upgrade indexes.
+        same("before they are indexed");
+        assert!(crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() && crate::kv::keys_with_prefix(PEOPLE).is_empty());
+        index_people_once();
+        assert!(!crate::kv::keys_with_prefix(PEOPLE).is_empty());
+        same("indexed again from the records");
+        assert_eq!(app_holder(&alices_app).as_deref(), Some("t-victim"));
+        // An entry whose repo no longer names the canister holds nothing.
+        crate::kv::set_json(&app_key(&p(78)), &"t-victim");
+        assert!(may_install("t-attacker", &p(78), &[alice, me]).is_ok());
         assert!(may_install("t-attacker", &p(78), &[mallory, me]).is_err());
         assert!(may_install("t-attacker", &mallorys_app, &[mallory, me]).is_ok());
 
