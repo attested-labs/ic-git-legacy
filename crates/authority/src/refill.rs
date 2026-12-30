@@ -172,7 +172,7 @@ pub fn unfinished(ledger: &Principal) -> Option<u64> {
 /// from a tick's first read until the minter has finished what it asked
 /// for, a lost reply included. The surplus is not credited meanwhile.
 pub fn busy(ledger: &Principal) -> Option<String> {
-    if RUNNING.with(|r| r.get()) {
+    if crate::turn::Flag::held(&RUNNING) {
         return Some("a refill tick is running".into());
     }
     if crate::kv::get_json::<u64>(IN_FLIGHT_KEY).is_some() {
@@ -200,7 +200,7 @@ const POOL_READS: u32 = 3;
 /// already showed them. Either way the read never counts a tenant's
 /// balance as paid, and never fails for anything a caller does.
 async fn read_pool(ledger: Principal) -> Result<u128, String> {
-    let _reading = crate::gas::Reading::start();
+    let _reading = crate::gas::start_reading();
     let mut read = 0;
     for _ in 0..POOL_READS {
         let before = crate::gas::withdrawn(&ledger);
@@ -275,24 +275,9 @@ thread_local! {
     static RUNNING: Cell<bool> = const { Cell::new(false) };
 }
 
-struct Running;
-impl Running {
-    fn start() -> Result<Self, String> {
-        if RUNNING.with(|r| r.replace(true)) {
-            return Err("a refill tick is already running".into());
-        }
-        Ok(Running)
-    }
-}
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.with(|r| r.set(false));
-    }
-}
-
 /// Reconcile with the minter, then refill if the EOA is under its floor.
 pub async fn tick() -> Result<RefillReport, String> {
-    let _running = Running::start()?;
+    let _running = crate::turn::Flag::take(&RUNNING).ok_or("a refill tick is already running")?;
     let cfg = crate::evm::get_config().ok_or("no EVM config, so no chain to refill on")?;
     let minter = default_minter(cfg.chain_id).ok_or_else(|| format!("chain {} has no ckETH minter to refill through", cfg.chain_id))?;
     let ledger = crate::gas::ledger_for_chain(cfg.chain_id)?;
@@ -632,7 +617,7 @@ mod tests {
         let ledger = l(151);
         assert_eq!(busy(&ledger), None);
         {
-            let _running = Running::start().unwrap();
+            let _running = crate::turn::Flag::take(&RUNNING).unwrap();
             assert!(busy(&ledger).unwrap().contains("tick is running"));
         }
         assert_eq!(busy(&ledger), None);

@@ -638,10 +638,11 @@ async fn open_proposals(gov: Principal) -> Result<Vec<GovProposal>, String> {
 pub async fn poll_governor() -> Result<u64, String> {
     use ic_cdk::call::Call;
     let gov = governor().ok_or("no governor set; call feed_set_governor first")?;
-    if POLLING.with(|p| p.replace(true)) {
-        return Err("a poll is already running".to_string());
-    }
-    let result = async {
+    // Given back however the poll ends: until 2026-12 the flag was cleared
+    // by hand after the awaits, and a trap in one of their callbacks left
+    // every later poll refused until an upgrade.
+    let _polling = crate::turn::Flag::take(&POLLING).ok_or("a poll is already running")?;
+    {
         let open = open_proposals(gov).await?;
         let mut pages = Vec::new();
         let start = mirror();
@@ -672,9 +673,6 @@ pub async fn poll_governor() -> Result<u64, String> {
         crate::kv::set_json(MIRROR_KEY, &m);
         Ok(n)
     }
-    .await;
-    POLLING.with(|p| p.set(false));
-    result
 }
 
 // --- Atom -------------------------------------------------------------------

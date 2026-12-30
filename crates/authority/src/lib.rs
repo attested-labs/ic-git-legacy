@@ -43,7 +43,7 @@ pub mod to_git;
 
 // The shared crates, at the paths every module already names (crate::kv, ...).
 use ic_git_common::httpjson::git_response;
-use ic_git_common::{clock, httpjson, kv, memory};
+use ic_git_common::{clock, httpjson, kv, memory, turn};
 use ic_git_compiler::{compile, lang};
 
 /// The META map and the clock, as ic_custody keeps a journal's state and

@@ -58,16 +58,6 @@ fn job_key(repo: &str, commit_hex: &str) -> String {
     format!("{JOB_PREFIX}{repo}:{commit_hex}")
 }
 
-/// Resets the draining flag when the drain ends, however it ends: a trap
-/// in a callback drops the future, and the flag must not outlive it.
-struct Draining;
-
-impl Drop for Draining {
-    fn drop(&mut self) {
-        DRAINING.with(|f| f.set(false));
-    }
-}
-
 /// How long after an unanswered item the outbox tries again.
 pub const RETRY_SECS: u64 = 30;
 
@@ -170,10 +160,8 @@ pub async fn send(item: Outgoing) {
 /// decodes is dropped: it would never be answered, and would block every
 /// item behind it.
 pub async fn drain() {
-    if DRAINING.with(|f| f.replace(true)) {
-        return;
-    }
-    let _draining = Draining;
+    // Given back when the drain ends, however it ends (crate::turn).
+    let Some(_draining) = crate::turn::Flag::take(&DRAINING) else { return };
     while let Some((seq, bytes)) = first() {
         let Ok(item) = candid::decode_one::<Outgoing>(&bytes) else {
             remove(seq);

@@ -111,7 +111,7 @@ pub const DEFAULT_PUSH_FEES_PER_HOUR: u64 = 2_000_000_000_000;
 /// `git_side::MAX_CHARGED_READ`), and the largest deploy job
 /// (`wire::MAX_JOB_BYTES`).
 pub fn max_push_fee(p: &Pricing) -> u64 {
-    Cover::of(0, 0, p.push_base, p.push_per_byte).charge_job(MAX_CHARGED_BYTES, MAX_CHARGED_READ, MAX_JOB_BYTES as u64)
+    push_cover(p).charge_job(MAX_CHARGED_BYTES, MAX_CHARGED_READ, MAX_JOB_BYTES as u64)
 }
 
 /// The hourly allowance of push fees in force: the table's, and never
@@ -2188,6 +2188,7 @@ pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
 /// what is left of it is refused, and a refused push pays no more of it
 /// than is left.
 pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
+    use PushFeeRefused::{Allowance, Balance};
     if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ || c.job > MAX_JOB_BYTES as u64 {
         return Err(format!(
             "a charge for {} bytes, a read of {} cycles and a job of {} bytes is more than any push comes to ({MAX_CHARGED_BYTES} bytes, {MAX_CHARGED_READ} cycles, a job of {MAX_JOB_BYTES})",
@@ -2198,7 +2199,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
     let p = pricing();
     // The job's bytes are charged and not stored: only `bytes` counts
     // toward the repo's rent below.
-    let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge_job(c.bytes, c.read, c.job);
+    let fee = push_cover(&p).charge_job(c.bytes, c.read, c.job);
     if exempt(&m) {
         // No fee, but an owned repo still counts its bytes: if the owner
         // stops being an operator, rent covers what was pushed meanwhile.
@@ -2211,9 +2212,10 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         return Ok(());
     }
     let owner = m.owner.expect("non-exempt repo has an owner");
-    let (hourly, now) = (push_fees_per_hour(&p), now_ns());
-    let left = push_allowance(&owner, hourly, now);
     if c.refused {
+        // Taken whatever the repo owes in rent: the work is done.
+        let (hourly, now) = (push_fees_per_hour(&p), now_ns());
+        let left = push_allowance(&owner, hourly, now);
         let balance = balance(&owner);
         let take = fee.min(balance).min(left);
         if take > 0 {
@@ -2228,28 +2230,78 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
             allowance_held_back(&owner, c.payer);
         }
     } else {
-        if m.delinquent {
-            return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
-        }
-        if fee > left {
+        paying(repo, &m)?;
+        match take_push_fee(repo, &owner, &p, fee, "push", "this push's fee of") {
+            Ok(()) => {}
             // The git side read it on a cover the allowance no longer
             // pays for (one written before the allowance, or since spent).
             // It charges the push as refused, its request and read, up to
             // what is left: the wait is from an allowance spent.
-            allowance_held_back(&owner, c.payer);
-            let minutes = (fee as u128 * 60).div_ceil(hourly.max(1) as u128);
-            return Err(format!(
-                "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); this push's fee of {fee} cycles fits again within {minutes} minutes"
-            ));
+            Err(Allowance(e)) => {
+                allowance_held_back(&owner, c.payer);
+                return Err(e);
+            }
+            Err(Balance(e)) => return Err(e),
         }
-        debit(&owner, fee, "push")?;
-        set_push_allowance(&owner, left - fee, now);
-        // The push is git-side work: its fee funds the git canister.
-        crate::funding::earn(fee);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
         save_meta(repo, &m);
     }
     count_charged(c.payer, fee);
+    Ok(())
+}
+
+/// Who pays for work done for `repo`, the one rule every charge starts
+/// from: nobody for an exempt repo (`None`), nobody at all for one behind
+/// on its rent, which is refused until a deposit clears it, and otherwise
+/// its owner. Until 2026-12 each charge wrote the rule out, and two had
+/// lost its second part: a repo behind on rent could still name domains
+/// and fund its app canister ahead of what it owed.
+fn paying(repo: &str, m: &RepoMeta) -> Result<Option<Principal>, String> {
+    let owner = payer(m);
+    if owner.is_some() && m.delinquent {
+        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
+    }
+    Ok(owner)
+}
+
+/// The git side's fee for a push's request, bytes and read at these
+/// prices, with no balance behind it: what prices work, not what covers it.
+fn push_cover(p: &Pricing) -> Cover {
+    Cover::of(0, 0, p.push_base, p.push_per_byte)
+}
+
+/// Why a fee the git side asked for was not taken: the owner's hour of
+/// push fees is spent, or the balance is short.
+enum PushFeeRefused {
+    Allowance(String),
+    Balance(String),
+}
+
+impl From<PushFeeRefused> for String {
+    fn from(r: PushFeeRefused) -> String {
+        match r {
+            PushFeeRefused::Allowance(e) | PushFeeRefused::Balance(e) => e,
+        }
+    }
+}
+
+/// Take a fee the git side asked for (a push's, a step of a copy's) from
+/// `owner`, within the hour's allowance of such fees (`push_allowance`):
+/// one that does not fit is refused, saying when it will. The fee is
+/// git-side work and funds the git canister. `what` is the entry in the
+/// account, `noun` what the refusal calls the fee.
+fn take_push_fee(repo: &str, owner: &Principal, p: &Pricing, fee: u64, what: &str, noun: &str) -> Result<(), PushFeeRefused> {
+    let (hourly, now) = (push_fees_per_hour(p), now_ns());
+    let left = push_allowance(owner, hourly, now);
+    if fee > left {
+        let minutes = (fee as u128 * 60).div_ceil(hourly.max(1) as u128);
+        return Err(PushFeeRefused::Allowance(format!(
+            "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); {noun} {fee} cycles fits again within {minutes} minutes"
+        )));
+    }
+    debit(owner, fee, what).map_err(PushFeeRefused::Balance)?;
+    set_push_allowance(owner, left - fee, now);
+    crate::funding::earn(fee);
     Ok(())
 }
 
@@ -2326,14 +2378,7 @@ pub fn refresh_allowance_covers(now: u64) {
 /// Returns who paid, `None` for an exempt repo, so a caller whose action
 /// then fails before consuming anything can `refund` that principal.
 pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
-    let m = existing(repo)?;
-    if exempt(&m) {
-        return Ok(None);
-    }
-    if m.delinquent {
-        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
-    }
-    let owner = m.owner.expect("non-exempt repo has an owner");
+    let Some(owner) = paying(repo, &existing(repo)?)? else { return Ok(None) };
     debit(&owner, cycles, what)?;
     Ok(Some(owner))
 }
@@ -2349,14 +2394,7 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 /// that changes hands while the git side answers does not have its new
 /// owner pay for what the old one asked.
 pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
-    let m = existing(repo)?;
-    if exempt(&m) {
-        return Ok(None);
-    }
-    if m.delinquent {
-        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
-    }
-    let owner = m.owner.expect("non-exempt repo has an owner");
+    let Some(owner) = paying(repo, &existing(repo)?)? else { return Ok(None) };
     let have = balance(&owner);
     if have < cycles {
         return Err(format!("insufficient balance for {what}: need {cycles} cycles, have {have}; nothing was asked of the git side"));
@@ -2506,28 +2544,11 @@ pub fn charge_copy(repo: &str, seq: u64, bytes: u64) -> Result<(), String> {
     if crate::kv::get_json::<u64>(&key) == Some(seq) {
         return Ok(());
     }
-    if exempt(&m) {
-        crate::kv::set_json(&key, &seq);
-        return Ok(());
+    if let Some(owner) = paying(repo, &m)? {
+        let p = pricing();
+        let fee = push_cover(&p).charge(bytes, 0);
+        take_push_fee(repo, &owner, &p, fee, "a copy to the site host", "this step of the copy,")?;
     }
-    if m.delinquent {
-        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
-    }
-    let owner = m.owner.expect("non-exempt repo has an owner");
-    let p = pricing();
-    let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge(bytes, 0);
-    let (hourly, now) = (push_fees_per_hour(&p), now_ns());
-    let left = push_allowance(&owner, hourly, now);
-    if fee > left {
-        let minutes = (fee as u128 * 60).div_ceil(hourly.max(1) as u128);
-        return Err(format!(
-            "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); this step of the copy, {fee} cycles, fits again within {minutes} minutes"
-        ));
-    }
-    debit(&owner, fee, "a copy to the site host")?;
-    set_push_allowance(&owner, left - fee, now);
-    // The copy is git-side work: its fee funds the git canister.
-    crate::funding::earn(fee);
     crate::kv::set_json(&key, &seq);
     Ok(())
 }
@@ -2580,22 +2601,8 @@ thread_local! {
 }
 
 /// A repo's turn to change its site's domains, given back when dropped.
-struct DomainsTurn(String);
-
-impl DomainsTurn {
-    fn take(repo: &str) -> Result<Self, String> {
-        if DOMAINS_BUSY.with(|b| b.borrow_mut().insert(repo.to_string())) {
-            Ok(DomainsTurn(repo.to_string()))
-        } else {
-            Err(format!("another call is changing the domains of {repo}'s site; try again once it ends"))
-        }
-    }
-}
-
-impl Drop for DomainsTurn {
-    fn drop(&mut self) {
-        DOMAINS_BUSY.with(|b| b.borrow_mut().remove(&self.0));
-    }
+fn domains_turn(repo: &str) -> Result<crate::turn::Keyed, String> {
+    crate::turn::Keyed::take(&DOMAINS_BUSY, repo).ok_or_else(|| format!("another call is changing the domains of {repo}'s site; try again once it ends"))
 }
 
 /// May this repo's site name `d`, given whose it is now (`at`, the git
@@ -2654,7 +2661,7 @@ pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, rep
             names.push(d);
         }
     }
-    let _turn = DomainsTurn::take(repo)?;
+    let _turn = domains_turn(repo)?;
     let held = match crate::to_git::site_domains(repo).await {
         Ok(Some(held)) => held,
         Ok(None) => return Err(format!("no site configured for {repo}: set_site first")),
@@ -2675,14 +2682,12 @@ pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, rep
     let lookups = added.len() * dns.resolvers().len();
     let per_lookup = if lookups == 0 { 0 } else { dns.cost() };
     let fee = pricing().push_base;
-    let payer = if operator || exempt(&m) {
-        None
-    } else {
-        let owner = m.owner.expect("non-exempt repo has an owner");
+    // An operator's own call is this canister's to pay for.
+    let payer = if operator { None } else { paying(repo, &m)? };
+    if let Some(owner) = payer {
         let lookup_fee = per_lookup.saturating_mul(lookups as u64);
         debit(&owner, fee.saturating_add(lookup_fee), "naming a site's domains")?;
-        Some(owner)
-    };
+    }
     let mut made = 0;
     for d in &added {
         let (n, proven) = crate::dns_proof::prove(dns, d, repo).await;
@@ -4570,6 +4575,54 @@ mod tests {
         }
     }
 
+    /// One rule for who pays (`paying`): a repo behind on its rent is
+    /// refused every charge, and nothing is taken. Naming a site's
+    /// domains had lost the rule until 2026-12, as funding an app
+    /// canister had (apps.rs, through `charge_action`). A refused push's
+    /// fee is the one thing still taken: that work is done.
+    #[test]
+    fn a_repo_behind_on_rent_is_refused_every_charge() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let (alice, op) = (p(211), p(212));
+        credit(&alice, 10_000_000_000);
+        create_repo("t-behind", &alice, false).unwrap();
+        run(crate::to_git::set_site("t-behind", String::new())).unwrap().unwrap();
+        let mut m = meta("t-behind").unwrap();
+        m.delinquent = true;
+        save_meta("t-behind", &m);
+        let dns = Proofs(vec![("t-behind.example", "t-behind")], Default::default());
+        let name = |who: &Principal, operator: bool| run(super::set_site_domains_with(&dns, "t-behind", who, operator, vec!["t-behind.example".to_string()]));
+        let before = balance(&alice);
+        let refusals = [
+            charge("t-behind", PushCharge { bytes: 10, ..PushCharge::default() }),
+            charge_action("t-behind", 5, "an install").map(drop),
+            covers_action("t-behind", 5, "an install").map(drop),
+            charge_copy("t-behind", 1, 10),
+            name(&alice, false),
+        ];
+        for r in refusals {
+            let e = r.unwrap_err();
+            assert!(e.contains("behind on storage rent"), "{e}");
+        }
+        assert_eq!((balance(&alice), dns.1.get()), (before, 0), "nothing taken, nothing looked up");
+        assert_eq!(git.count("set_site_domains"), 0);
+
+        charge("t-behind", PushCharge { bytes: 10, refused: true, ..PushCharge::default() }).unwrap();
+        assert!(balance(&alice) < before, "a refused push's work is done, and paid for");
+        // An operator's own call is this canister's to pay for, and goes on.
+        let before = balance(&alice);
+        name(&op, true).unwrap();
+        assert_eq!(balance(&alice), before);
+
+        let mut m = meta("t-behind").unwrap();
+        m.delinquent = false;
+        save_meta("t-behind", &m);
+        charge_action("t-behind", 5, "an install").unwrap();
+        charge_copy("t-behind", 1, 10).unwrap();
+        assert!(balance(&alice) < before - 5);
+    }
+
     /// Naming a site's domains is the owner's to pay for, at a push's
     /// base fee, into the git canister's pool, and the lookups of the
     /// names it adds: a list longer than a site may have, or with a name
@@ -4930,12 +4983,12 @@ mod tests {
     /// are proven against what the site holds when it lands.
     #[test]
     fn one_change_of_a_sites_domains_at_a_time() {
-        let turn = super::DomainsTurn::take("t-turn").unwrap();
-        let e = super::DomainsTurn::take("t-turn").err().unwrap();
+        let turn = super::domains_turn("t-turn").unwrap();
+        let e = super::domains_turn("t-turn").err().unwrap();
         assert!(e.contains("another call is changing the domains"), "{e}");
-        assert!(super::DomainsTurn::take("t-other").is_ok(), "another repo's is its own");
+        assert!(super::domains_turn("t-other").is_ok(), "another repo's is its own");
         drop(turn);
-        assert!(super::DomainsTurn::take("t-turn").is_ok());
+        assert!(super::domains_turn("t-turn").is_ok());
     }
 
     /// A git side on which another call of this canister settles the

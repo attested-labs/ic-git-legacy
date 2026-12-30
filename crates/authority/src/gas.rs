@@ -483,26 +483,15 @@ fn count_withdrawn(ledger: &Principal, amount: u128) {
 /// sends its ledger call meanwhile (`not_while_reading`), so the only
 /// ones that can settle during the read are those already out when it
 /// began. A refused one costs its caller nothing but a retry.
-pub struct Reading(());
-
-impl Reading {
-    pub fn start() -> Reading {
-        READING.with(|r| r.set(true));
-        Reading(())
-    }
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        READING.with(|r| r.set(false));
-    }
+pub fn start_reading() -> Option<crate::turn::Flag> {
+    crate::turn::Flag::take(&READING)
 }
 
 /// Refuse a withdrawal's ledger call while the refill reads the balance.
 /// Asked with no await between it and the call, so a withdrawal is either
 /// out before the read begins or refused.
 fn not_while_reading() -> Result<(), String> {
-    if READING.with(|r| r.get()) {
+    if crate::turn::Flag::held(&READING) {
         return Err("ic-git is reading its gas ledger balance to refill its EOA, which takes a few seconds; withdraw again then".into());
     }
     Ok(())
@@ -901,7 +890,7 @@ mod tests {
         credit(&ck(), &who, 1_000);
         debit_for_withdrawal(&ck(), &who, 100).unwrap();
         pend(620, GasDirection::Withdrawal, who, 100);
-        let reading = Reading::start();
+        let reading = start_reading();
         let e = futures::executor::block_on(finish(who, false, 620)).unwrap_err();
         assert!(e.contains("reading its gas ledger balance"), "{e}");
         let still = JOURNAL.get(620).unwrap();

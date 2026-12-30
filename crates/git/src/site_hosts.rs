@@ -179,22 +179,8 @@ thread_local! {
 }
 
 /// A repo's turn at its site host, given back when dropped.
-struct Turn(String);
-
-impl Turn {
-    fn take(repo: &str) -> Result<Turn, String> {
-        if BUSY.with(|b| b.borrow_mut().insert(repo.to_string())) {
-            Ok(Turn(repo.to_string()))
-        } else {
-            Err(format!("{repo}'s site host is busy; try again once the call before ends"))
-        }
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        BUSY.with(|b| b.borrow_mut().remove(&self.0));
-    }
+fn host_turn(repo: &str) -> Result<crate::turn::Keyed, String> {
+    crate::turn::Keyed::take(&BUSY, repo).ok_or_else(|| format!("{repo}'s site host is busy; try again once the call before ends"))
 }
 
 fn enqueue(repo: &str) {
@@ -485,7 +471,7 @@ async fn upgrade(repo: &str, h: &SiteHost) -> Result<(), String> {
     if h.module == hash {
         return Ok(());
     }
-    let _turn = Turn::take(repo)?;
+    let _turn = host_turn(repo)?;
     let mode = if h.module.is_empty() { Mode::Install } else { Mode::Upgrade(Some(UpgradeArgs { skip_pre_upgrade: None })) };
     let result = install(h.canister, mode).await;
     let mut now = get(repo).ok_or("the host is gone")?;
@@ -515,7 +501,7 @@ pub async fn turn_on(repo: &str, cycles: u64) -> Result<Principal, String> {
     if let Some(h) = get(repo) {
         return Ok(h.canister);
     }
-    let _turn = Turn::take(repo)?;
+    let _turn = host_turn(repo)?;
     // Over messages the cycles came with the call, and are taken now,
     // before the first await; in one canister none came, and the
     // creation is paid from its own.
@@ -636,7 +622,7 @@ async fn settle_all() {
 /// is made again: what was drained stays owed, and is handed over once.
 pub async fn turn_off(repo: &str) -> Result<u64, String> {
     let Some(h) = get(repo) else { return Ok(settle(repo).await) };
-    let turn = Turn::take(repo)?;
+    let turn = host_turn(repo)?;
     let me = ic_cdk::api::canister_self();
     let drained: Result<Result<u128, String>, String> = ic_dev_kit_rs::intercanister::call(h.canister, "drain", (me,)).await;
     match drained {
@@ -853,7 +839,7 @@ pub async fn sync<H: Host>(repo: &str, host: &H) -> Result<(), Failed> {
 /// that fails drops the copy's plan: tried again, it begins by asking the
 /// host what it lacks, which is no blob it was sent before.
 pub async fn step<H: Host>(repo: &str, host: &H) -> Result<Progress, Failed> {
-    let _turn = Turn::take(repo).map_err(Failed::Call)?;
+    let _turn = host_turn(repo).map_err(Failed::Call)?;
     let start = instructions();
     let plan = PLANS.with(|p| p.borrow_mut().remove(repo));
     // At every step: a list changed while the copy waits its next turn

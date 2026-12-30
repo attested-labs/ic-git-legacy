@@ -81,23 +81,6 @@ thread_local! {
     static IN_FLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Holds `IN_FLIGHT` for a tick, however it ends.
-struct Tick;
-
-impl Tick {
-    /// The guard is made only once the tick is taken: one made for a
-    /// refused tick would, on its drop, end the tick that holds it.
-    fn begin() -> Option<Tick> {
-        IN_FLIGHT.with(|f| (!f.replace(true)).then(|| Tick))
-    }
-}
-
-impl Drop for Tick {
-    fn drop(&mut self) {
-        IN_FLIGHT.with(|f| f.set(false));
-    }
-}
-
 pub fn pool() -> u64 {
     crate::kv::get_json(POOL_KEY).unwrap_or(0)
 }
@@ -182,7 +165,7 @@ pub async fn top_up(
     if pool() == 0 || own <= floor {
         return Ok(0);
     }
-    let Some(_tick) = Tick::begin() else {
+    let Some(_tick) = crate::turn::Flag::take(&IN_FLIGHT) else {
         return Ok(0);
     };
     let balance = match balance_of().await {
@@ -369,7 +352,7 @@ mod tests {
         // Two ticks at once: the second finds the first between its asks
         // and sends nothing, so both cannot both judge the same balance.
         *balance.borrow_mut() = Ok(0);
-        let first = Tick::begin().expect("no tick in flight");
+        let first = crate::turn::Flag::take(&IN_FLIGHT).expect("no tick in flight");
         assert_eq!(block_on(top_up(balance_of, 10 * T, deposit)), Ok(0));
         assert_eq!(pool(), T, "the pool is the first tick's to spend");
         // A refused tick takes nothing from the one in flight: the next is

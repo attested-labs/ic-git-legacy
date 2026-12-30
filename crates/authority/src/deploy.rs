@@ -401,11 +401,12 @@ thread_local! {
 /// trapped, from the call's cleanup, where what is written persists). A
 /// flag set and cleared by hand stayed set after such a trap, and no job
 /// ran again until an upgrade. Dropping re-arms for what is still queued.
-struct Draining;
+struct Draining(#[allow(dead_code)] crate::turn::Flag);
 
 impl Drop for Draining {
     fn drop(&mut self) {
-        DRAINING.with(|f| f.set(false));
+        // The turn is given back as this ends (the field's own drop); the
+        // timer armed here runs in a later message, and finds it free.
         // Re-read the queue rather than trusting a snapshot: a push that
         // arrived during an await armed a timer that bailed on DRAINING,
         // so its job is this chain's to pick up.
@@ -425,10 +426,8 @@ impl Drop for Draining {
 /// message, the removal with it, and every later run met the same job.
 #[cfg_attr(any(test, feature = "testing"), allow(dead_code))]
 async fn drain_one() {
-    if DRAINING.with(|f| f.replace(true)) {
-        return;
-    }
-    let _draining = Draining;
+    let Some(turn) = crate::turn::Flag::take(&DRAINING) else { return };
+    let _draining = Draining(turn);
     let mut jobs = queue_load();
     if jobs.is_empty() {
         return;
@@ -1764,9 +1763,8 @@ mod tests {
     /// chain ended.
     #[test]
     fn dropping_the_drain_chain_frees_the_queue() {
-        assert!(!DRAINING.with(|f| f.replace(true)));
-        drop(Draining);
-        assert!(!DRAINING.with(|f| f.get()));
+        drop(Draining(crate::turn::Flag::take(&DRAINING).expect("free")));
+        assert!(!crate::turn::Flag::held(&DRAINING));
     }
 
     /// The announce guard: a newer deploy that failed or was refused leaves

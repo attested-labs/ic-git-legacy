@@ -62,25 +62,10 @@ thread_local! {
 /// canister, and the later to land replaced the earlier on the repo -- one
 /// the repo may have been governed with meanwhile, so it ended governed
 /// with a canister its owner still controlled.
-struct AppTurn(String);
-
-impl AppTurn {
-    fn take(repo: &str) -> Result<Self, String> {
-        if APP_BUSY.with(|b| b.borrow_mut().insert(repo.to_string())) {
-            Ok(AppTurn(repo.to_string()))
-        } else {
-            Err(format!("another call is creating {repo}'s app canister or changing its controllers; try again once it ends"))
-        }
-    }
+fn app_turn(repo: &str) -> Result<crate::turn::Keyed, String> {
+    crate::turn::Keyed::take(&APP_BUSY, repo).ok_or_else(|| format!("another call is creating {repo}'s app canister or changing its controllers; try again once it ends"))
 }
 
-impl Drop for AppTurn {
-    fn drop(&mut self) {
-        APP_BUSY.with(|b| b.borrow_mut().remove(&self.0));
-    }
-}
-
-/// Create the repo's app canister with `cycles` from the owner's balance.
 /// Controllers: the owner and this canister.
 pub async fn create_app_canister(
     repo: &str,
@@ -95,9 +80,9 @@ pub async fn create_app_canister(
     if cycles < MIN_CREATE_CYCLES {
         return Err(format!("attach at least {MIN_CREATE_CYCLES} cycles"));
     }
-    let _turn = AppTurn::take(repo)?;
+    let _turn = app_turn(repo)?;
     let owner = m.owner.unwrap_or(*who);
-    let payer = pay(repo, &owner, cycles, "create app canister")?;
+    let payer = tenancy::charge_action(repo, cycles, "create app canister")?;
     let me = ic_cdk::api::canister_self();
     let reply: Result<CreateCanisterReply, String> = intercanister::call_with_payment(
         Principal::management_canister(),
@@ -147,8 +132,7 @@ pub async fn top_up_app_canister(
     let target = m
         .app_canister
         .ok_or_else(|| format!("repo {repo} has no app canister; call create_app_canister"))?;
-    let owner = m.owner.unwrap_or(*who);
-    let payer = pay(repo, &owner, cycles, "top up app canister")?;
+    let payer = tenancy::charge_action(repo, cycles, "top up app canister")?;
     let sent: Result<(), String> = intercanister::call_with_payment(
         Principal::management_canister(),
         "deposit_cycles",
@@ -173,7 +157,7 @@ pub async fn top_up_app_canister(
 /// app canister. Free: the one management call costs this canister nothing
 /// worth metering, and the step should not fail for want of a balance.
 pub async fn govern_app_canister(repo: &str, who: &Principal) -> Result<Principal, String> {
-    let _turn = AppTurn::take(repo)?;
+    let _turn = app_turn(repo)?;
     // The flag goes on before the await, so the policy is locked while the
     // controller call is in flight: nothing can move the repo out from
     // under the lock (required votes to 0, a transfer, a second govern)
@@ -212,7 +196,7 @@ pub async fn settle_app_controllers(repo: &str) -> Result<(), String> {
     let Some((app, owner)) = tenancy::app_handover_owed(repo) else {
         return Ok(());
     };
-    let _turn = AppTurn::take(repo)?;
+    let _turn = app_turn(repo)?;
     let me = ic_cdk::api::canister_self();
     let done: Result<(), String> = intercanister::call(
         Principal::management_canister(),
@@ -238,27 +222,17 @@ pub async fn settle_app_controllers(repo: &str) -> Result<(), String> {
     }
 }
 
-/// Debit the owner unless the repo is exempt (operator repos spend this
-/// canister's own cycles, by the operator's choice). Returns who to refund.
-fn pay(repo: &str, owner: &Principal, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
-    if tenancy::is_exempt(repo) {
-        return Ok(None);
-    }
-    tenancy::debit(owner, cycles, what)?;
-    Ok(Some(*owner))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn one_call_at_a_time_creates_or_hands_over_a_repos_app_canister() {
-        let first = AppTurn::take("t-app-turn").unwrap();
-        let e = AppTurn::take("t-app-turn").err().unwrap();
+        let first = app_turn("t-app-turn").unwrap();
+        let e = app_turn("t-app-turn").err().unwrap();
         assert!(e.contains("another call"), "{e}");
-        assert!(AppTurn::take("t-app-turn-other").is_ok(), "another repo's is its own");
+        assert!(app_turn("t-app-turn-other").is_ok(), "another repo's is its own");
         drop(first);
-        assert!(AppTurn::take("t-app-turn").is_ok());
+        assert!(app_turn("t-app-turn").is_ok());
     }
 }

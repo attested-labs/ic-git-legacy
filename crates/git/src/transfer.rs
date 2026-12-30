@@ -796,18 +796,6 @@ pub async fn import_tick(fetch: impl AsyncFn(Principal, Option<Cursor>) -> Resul
     }
 }
 
-/// Resets the running flag when a tick ends, however it ends: a trap in a
-/// callback drops the future, and the flag must not outlive it.
-#[cfg(not(any(test, feature = "testing")))]
-struct Importing;
-
-#[cfg(not(any(test, feature = "testing")))]
-impl Drop for Importing {
-    fn drop(&mut self) {
-        IMPORTING.with(|f| f.set(false));
-    }
-}
-
 /// The exporter's `export_page`, by a bounded-wait call: a page is at most
 /// `PAGE_BYTES` and a cursor names it, so a lost answer is asked for again.
 #[cfg(not(any(test, feature = "testing")))]
@@ -827,11 +815,10 @@ async fn fetch_page(source: Principal, cursor: Option<Cursor>) -> Result<Page, S
 /// any size crosses within the limits of one.
 #[cfg(not(any(test, feature = "testing")))]
 fn arm_import() {
-    if IMPORTING.with(|f| f.replace(true)) {
-        return;
-    }
-    ic_cdk_timers::set_timer(std::time::Duration::ZERO, async {
-        let importing = Importing;
+    // The turn is the tick's, given back when it ends, however it ends
+    // (crate::turn).
+    let Some(importing) = crate::turn::Flag::take(&IMPORTING) else { return };
+    ic_cdk_timers::set_timer(std::time::Duration::ZERO, async move {
         if import_tick(fetch_page).await {
             drop(importing);
             arm_import();
