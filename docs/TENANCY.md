@@ -516,7 +516,10 @@ Rent is charged on the bytes a repo's pushes ingested. Objects are
 content-addressed and shared, so two repos pushing the same blob are both
 charged for it: attribution, not a measure of unique storage. An owner who
 cannot cover rent pays what they have and the repo goes **delinquent**:
-pushes and deploys are refused, and serving continues. What was not paid
+everything the owner would be charged for is refused (pushes, deploys,
+copies to a site host, naming the site's domains, funding the app
+canister), and serving continues. Until 2026-12 the last two were still
+taken, each charge having its own copy of the rule. What was not paid
 stays owed: the repo's rent clock moves only as far as the payment
 reached, so the debt grows with the time the bytes are held, and the
 tick after a deposit takes it. The repo is cleared when a tick is paid
