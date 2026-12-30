@@ -2338,6 +2338,52 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
     Ok(Some(owner))
 }
 
+/// Would `charge_action` take `cycles` for `repo` now? Asked before work a
+/// charge follows only once it is done: a deploy's job, or a record's
+/// artifact, is asked of the git side and carried across (up to 32 MiB)
+/// before the action is charged, and until 2026-12 an owner with no
+/// balance had that done as often as they asked, for nothing.
+///
+/// `Ok` is who pays for that work (`charge_carried`): the owner as of
+/// now, `None` for an exempt repo. Named here, before the wait, so a repo
+/// that changes hands while the git side answers does not have its new
+/// owner pay for what the old one asked.
+pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
+    let m = existing(repo)?;
+    if exempt(&m) {
+        return Ok(None);
+    }
+    if m.delinquent {
+        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
+    }
+    let owner = m.owner.expect("non-exempt repo has an owner");
+    let have = balance(&owner);
+    if have < cycles {
+        return Err(format!("insufficient balance for {what}: need {cycles} cycles, have {have}; nothing was asked of the git side"));
+    }
+    Ok(Some(owner))
+}
+
+/// What carrying `bytes` across from the git side costs `payer`, the one
+/// `covers_action` named before they were asked for: each priced as a
+/// byte a push stores, as a push pays for the job it hands over
+/// (`Cover::charge_job`). Charged once they are here, whatever the action
+/// they were for then does, and not refunded: the work is done. A balance
+/// short of it pays what it has, and the action is refused. Nothing for
+/// no payer (an exempt repo).
+pub fn charge_carried(payer: Option<Principal>, bytes: u64, what: &str) -> Result<(), String> {
+    let Some(owner) = payer else { return Ok(()) };
+    let fee = pricing().push_per_byte.saturating_mul(bytes);
+    let have = balance(&owner);
+    if have >= fee {
+        return debit(&owner, fee, what);
+    }
+    if have > 0 {
+        let _ = debit(&owner, have, what);
+    }
+    Err(format!("insufficient balance for {what}: the {bytes} bytes carried from the git side cost {fee} cycles, and the {have} the balance had were taken"))
+}
+
 /// Serve the repo's site from `root`, a directory or file of the served
 /// commit ("" = the repo's root): owner or operator. The git side keeps
 /// the config. On a governed repo it is the voters' (`PolicyChange::

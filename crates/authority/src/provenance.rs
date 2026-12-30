@@ -53,10 +53,17 @@ pub async fn tip_record(repo: &str) -> Result<Record, String> {
     resolve(repo, RecordKind::Release { path: cfg.source_path }).await
 }
 
+/// The artifact is read by the git side and carried across before the
+/// publish is charged, so the owner is asked here as `deploy::release_job`
+/// asks: a balance that covers the publish before anything is asked for,
+/// and the bytes carried once they are here, not refunded.
 async fn resolve(repo: &str, kind: RecordKind) -> Result<Record, String> {
+    let payer = crate::tenancy::covers_action(repo, crate::tenancy::pricing().evm_action, "registry publish")?;
     let attested = crate::to_git::record_artifact(repo, kind.clone())
         .await
         .map_err(|f| format!("the git side did not answer ({f}); nothing was charged, ask again"))??;
+    let carried = attested.artifact.blob.len() + attested.artifact.proof.iter().map(Vec::len).sum::<usize>();
+    crate::tenancy::charge_carried(payer, carried as u64, "record artifact")?;
     checked(repo, &kind, attested)
 }
 
@@ -402,7 +409,7 @@ mod tests {
         ic_git_git::to_authority::set_test_side(Some(std::rc::Rc::new(crate::for_git::Authority)));
         let tip = evm_repo("gatedrec", &[("contract.hex", b"0x6001")]);
         let owner = candid::Principal::from_slice(&[71; 8]);
-        crate::tenancy::credit(&owner, 10_000_000_000);
+        crate::tenancy::credit(&owner, 100_000_000_000);
         block_on(crate::tenancy::transfer_repo("gatedrec", &owner, true, owner)).unwrap();
         block_on(crate::tenancy::set_required_votes("gatedrec", &owner, false, 1)).unwrap();
         let release = RecordKind::Release { path: "contract.hex".into() };
@@ -422,6 +429,30 @@ mod tests {
         assert!(checked("gatedrec", &release, forged()).is_ok());
         assert_eq!(block_on(tip_record("gatedrec")).unwrap().commit, commit20(&tip).unwrap());
         ic_git_git::to_authority::set_test_side(None);
+    }
+
+    /// A record's artifact is asked of the git side only for an owner whose
+    /// balance covers the publish, and the bytes carried are charged once
+    /// they are here, whatever becomes of the publish.
+    #[test]
+    fn a_record_s_artifact_is_paid_for() {
+        use crate::to_git::flaky::Flaky;
+        evm_repo("paidrec", &[("contract.hex", b"0x6001")]);
+        let owner = candid::Principal::from_slice(&[72; 8]);
+        block_on(crate::tenancy::transfer_repo("paidrec", &owner, true, owner)).unwrap();
+        let git = std::rc::Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let pr = crate::tenancy::pricing();
+        crate::tenancy::credit(&owner, pr.evm_action - 1);
+        let e = block_on(tip_record("paidrec")).unwrap_err();
+        assert!(e.contains("insufficient balance for registry publish") && e.contains("nothing was asked of the git side"), "{e}");
+        assert!(!git.calls.borrow().contains(&"record_artifact"), "asked for nothing");
+        assert_eq!(crate::tenancy::balance(&owner), pr.evm_action - 1);
+        crate::tenancy::credit(&owner, 1);
+        assert!(block_on(tip_record("paidrec")).is_ok());
+        let paid = pr.evm_action - crate::tenancy::balance(&owner);
+        assert!(paid >= pr.push_per_byte * 6 && paid % pr.push_per_byte == 0, "{paid} for the artifact and its proof");
+        crate::to_git::set_test_side(None);
     }
 
     /// A git side that does not answer, or whose answer is lost, fails the

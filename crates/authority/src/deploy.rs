@@ -912,11 +912,7 @@ async fn run(repo: &str, commit_oid: Oid, job: Job, force: bool) -> DeployStatus
         .as_ref()
         .map(|_| EvmPrices::of(&pricing, crate::evm::get_registry().is_some()));
     let record_price = pricing.evm_action;
-    let cost = wasm_cfg
-        .as_ref()
-        .map_or(0, |_| pricing.ic_deploy)
-        .saturating_add(evm_prices.map_or(0, |p| p.total()))
-        .saturating_add(if app_record { record_price } else { 0 });
+    let cost = price(&pricing, wasm_cfg.is_some(), evm_prices, app_record);
     let payer = match crate::tenancy::charge_action(repo, cost, "deploy") {
         Ok(payer) => payer,
         Err(e) => {
@@ -1105,11 +1101,45 @@ fn is_current(repo: &str, st: &DeployStatus) -> bool {
 /// its job (phase 3, step 10: `release_job`). Nothing here believes it:
 /// `run` checks its configs against this side's, its commit against this
 /// side's ballots, and each artifact's proof against the commit.
+///
+/// The job is built by the git side and carried across before `run`
+/// charges the deploy, so its owner is asked for both here: a balance
+/// that covers the deploy before anything is asked for, and the bytes
+/// carried once they are here (`tenancy::charge_carried`), which no
+/// refund of a deploy that then fails gives back. Until 2026-12 neither
+/// was asked: an owner with no balance, or with an EVM artifact that
+/// fails before its broadcast and is refunded whole, had 32 MiB staged
+/// and carried on every call.
 pub async fn release_job(repo: &str) -> Result<(Oid, Job), String> {
+    let payer = crate::tenancy::covers_action(repo, price_now(repo), "deploy")?;
     let r = crate::to_git::release_job(repo)
         .await
         .map_err(|f| format!("the git side did not answer ({f}); nothing was charged, ask again"))??;
+    crate::tenancy::charge_carried(payer, carried(&r.job), "deploy job")?;
     Ok((parse_oid(&r.commit)?, r.job))
+}
+
+/// The bytes of a job's artifacts and their proofs: what crossed.
+fn carried(job: &Job) -> u64 {
+    let of = |a: &Result<Artifact, String>| a.as_ref().map_or(0, |a| a.blob.len() + a.proof.iter().map(Vec::len).sum::<usize>());
+    (job.wasm.as_ref().map_or(0, |(_, a)| of(a)) + job.evm.as_ref().map_or(0, |(_, a)| of(a))) as u64
+}
+
+/// What `run` charges for a deploy of `repo` as it is configured now.
+fn price_now(repo: &str) -> u64 {
+    let cfg = crate::configs::get(repo);
+    let pricing = crate::tenancy::pricing();
+    let registry = crate::evm::get_registry().is_some();
+    let app_record = cfg.wasm.as_ref().is_some_and(|c| crate::tenancy::governed_target(repo, &c.target)) && registry;
+    price(&pricing, cfg.wasm.is_some(), cfg.evm.as_ref().map(|_| EvmPrices::of(&pricing, registry)), app_record)
+}
+
+/// A deploy's price: the wasm leg's install, the EVM leg's actions, and
+/// the record of a governed repo's install.
+fn price(pricing: &crate::tenancy::Pricing, wasm: bool, evm: Option<EvmPrices>, app_record: bool) -> u64 {
+    (if wasm { pricing.ic_deploy } else { 0 })
+        .saturating_add(evm.map_or(0, |p| p.total()))
+        .saturating_add(if app_record { pricing.evm_action } else { 0 })
 }
 
 /// Run `job` for `commit` now, without the queue. Always deploys, even if
@@ -1259,6 +1289,70 @@ mod tests {
         let st = futures::executor::block_on(run_now("released", commit, job));
         assert!(!st.ok);
         assert!(st.message.contains("refused"), "{}", st.message);
+    }
+
+    /// deploy_now's job is asked of the git side only for an owner whose
+    /// balance covers the deploy, and the bytes it carries are charged
+    /// once they are here and not given back: until 2026-12 an owner with
+    /// no balance had a job of up to 32 MiB built and carried on every
+    /// call, for nothing.
+    #[test]
+    fn deploy_now_s_job_is_paid_for() {
+        use crate::to_git::flaky::Flaky;
+        use futures::executor::block_on;
+        let repo = "paidjob";
+        crate::tenancy::test_repo(repo);
+        let owner = Principal::from_slice(&[73; 8]);
+        block_on(crate::tenancy::transfer_repo(repo, &owner, true, owner)).unwrap();
+        set_config(repo, "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        let module = [b"\0asm\x01\0\0\0".as_slice(), &[0u8; 1000]].concat();
+        store::commit_file_for_tests(repo, "app.wasm", &module, None);
+        let git = std::rc::Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let pr = crate::tenancy::pricing();
+        assert_eq!(price_now(repo), pr.ic_deploy);
+
+        // A balance short of the deploy: nothing is asked for.
+        crate::tenancy::credit(&owner, pr.ic_deploy - 1);
+        let e = block_on(release_job(repo)).err().unwrap();
+        assert!(e.contains("insufficient balance for deploy") && e.contains("nothing was asked of the git side"), "{e}");
+        assert!(!git.calls.borrow().contains(&"release_job"), "asked for nothing");
+        assert_eq!(crate::tenancy::balance(&owner), pr.ic_deploy - 1);
+
+        // One that covers it: the bytes carried are charged once they
+        // are here, and the deploy is charged after, as before.
+        crate::tenancy::credit(&owner, 1);
+        let before = crate::tenancy::balance(&owner);
+        let (_, job) = block_on(release_job(repo)).unwrap();
+        let weighs = carried(&job);
+        assert!(weighs > module.len() as u64, "the module and its proof");
+        assert_eq!(before - crate::tenancy::balance(&owner), pr.push_per_byte * weighs);
+        crate::to_git::set_test_side(None);
+
+        // A balance short of what was carried: what it has is taken, and
+        // the action is refused.
+        let have = crate::tenancy::balance(&owner);
+        let e = crate::tenancy::charge_carried(Some(owner), have / pr.push_per_byte + 1, "deploy job").unwrap_err();
+        assert!(e.contains("carried from the git side") && e.contains("were taken"), "{e}");
+        assert_eq!(crate::tenancy::balance(&owner), 0);
+
+        // An operator's repo pays for neither.
+        crate::tenancy::test_repo("freejob");
+        assert_eq!(crate::tenancy::covers_action("freejob", u64::MAX, "deploy"), Ok(None));
+        assert_eq!(crate::tenancy::charge_carried(None, u64::MAX, "deploy job"), Ok(()));
+
+        // The payer is the owner when the job was asked for: a repo that
+        // changed hands while the git side answered leaves its new owner's
+        // balance alone.
+        let next = Principal::from_slice(&[74; 8]);
+        crate::tenancy::credit(&owner, pr.ic_deploy);
+        crate::tenancy::credit(&next, pr.ic_deploy);
+        let payer = crate::tenancy::covers_action(repo, pr.ic_deploy, "deploy").unwrap();
+        assert_eq!(payer, Some(owner));
+        block_on(crate::tenancy::transfer_repo(repo, &owner, false, next)).unwrap();
+        crate::tenancy::charge_carried(payer, 1000, "deploy job").unwrap();
+        assert_eq!(crate::tenancy::balance(&next), pr.ic_deploy, "the new owner paid nothing");
+        assert_eq!(crate::tenancy::balance(&owner), pr.ic_deploy - pr.push_per_byte * 1000);
     }
 
     /// A configured repo requiring one vote, its owner, and two commits
