@@ -266,17 +266,38 @@ const Shared = (() => {
     }
     await api.storage.local.set({ clearedDomains });
   }
+  // The tabs whose page is at a domain. Chrome's query also answers with
+  // a tab still on its way there (it matches the address a tab is
+  // loading, before any of it has arrived), which holds no page of the
+  // domain's: `url` is the address of the page the tab holds, which the
+  // worker may read at a domain it covers and nowhere else.
+  const hostAt = href => { try { return new URL(href).hostname; } catch (_) { return ''; } };
+  async function tabsAtDomains() {
+    const ids = [];
+    for (const d of DOMAINS()) for (const t of await api.tabs.query({ url: 'https://' + d.domain + '/*' }).catch(() => [])) if (hostAt(t.url) === d.domain) ids.push(t.id);
+    return ids;
+  }
   // At install and at every start, for every domain: its service workers
   // removed (one there answers the page's requests itself, where nothing
   // of this package sees them, and can only have been registered before
   // the package covered the domain), and clearOnce.
   async function clearAll() {
     await SiteHosts.ready;
+    // A tab already at a domain was loaded before this package ran there
+    // (at install, or by a worker since removed): it loads again, once
+    // the workers are gone. Which tabs those are is read now, before the
+    // removals, which take as long as they take: a tab that comes to the
+    // domain meanwhile arrives under this package, and loads once. And a
+    // tab still on its way there is never one of them: to reload it is to
+    // load again the page it is leaving, which ends its navigation and
+    // leaves the tab where it was, at about:blank if it was new. Until
+    // 2026-12 the tabs were asked for after the removals, and every one
+    // the query answered with was reloaded.
+    const before = await tabsAtDomains();
     await worker.clearWorkers(DOMAINS().map(d => d.domain)).catch(() => {});
     await clearOnce().catch(() => {});
-    // A tab already at a domain was loaded before this package ran there
-    // (at install, or by a worker since removed): it loads again.
-    for (const d of DOMAINS()) for (const t of await api.tabs.query({ url: 'https://' + d.domain + '/*' }).catch(() => [])) api.tabs.reload(t.id).catch(() => {});
+    // Still at a domain: one that has left since has nothing to load again.
+    for (const id of await tabsAtDomains()) if (before.includes(id)) api.tabs.reload(id).catch(() => {});
   }
   // Keep what is verified current: a republished record or a redeploy
   // changes the policy, and the next visit should not be the one to find

@@ -944,6 +944,37 @@ step('both: each worker takes what the two share from shared.js, and keeps no co
   }
 });
 
+await stepAsync('both: at install the tabs whose page was at a domain when the worker started load again, once its workers are removed; a tab on its way there, or come there since, is left alone', async () => {
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const local = {};
+    const home = 'https://' + PINNED_DOMAIN + '/';
+    // As Chrome answers the query: a tab navigating to the domain matches
+    // by the address it is loading (pendingUrl), with no `url` when the
+    // page it holds is one the worker may not read (about:blank).
+    const first = [{ id: 1, url: home + 'earn/', status: 'complete' }, { id: 2, pendingUrl: home, status: 'loading' },
+      { id: 3, url: 'about:blank', pendingUrl: home, status: 'loading' }, { id: 4, url: home, pendingUrl: 'https://example.com/', status: 'loading' },
+      { id: 5, url: home, status: 'complete' }];
+    // After the removals: 2 has arrived, under the package; 5 has left; 6 is new.
+    const then = [first[0], { id: 2, url: home, status: 'complete' }, first[2], first[3], { id: 6, url: home, status: 'loading' }];
+    let asked = 0;
+    const { w, log } = load(file, ['SiteHosts'], {}, {
+      'api.storage.local.get': k => (k in local ? { [k]: structuredClone(local[k]) } : {}),
+      'api.storage.local.set': o => { Object.assign(local, structuredClone(o)); },
+      'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [],
+      'api.tabs.query': q => (q.url === home + '*' ? (asked++ ? then : first) : []),
+    });
+    await w.SiteHosts.ready;
+    const installed = log.find(([p]) => p === 'api.runtime.onInstalled.addListener')[1][0];
+    log.length = 0;
+    await installed();
+    const at = p => log.findIndex(([q]) => q === p), last = p => log.map(([q]) => q).lastIndexOf(p);
+    assert.equal(asked, 2, file + ': the tabs at the domain were asked for ' + asked + ' times');
+    assert.ok(at('api.tabs.query') < at('api.browsingData.remove'), file + ': the tabs were first asked for after a removal');
+    assert.ok(last('api.browsingData.remove') < at('api.tabs.reload'), file + ': a tab was reloaded before the removals were done');
+    assert.deepEqual(log.filter(([p]) => p === 'api.tabs.reload').map(([, a]) => a[0]).sort(), [1, 4], file);
+  }
+});
+
 await stepAsync('both: the refresh asks again where each domain is served and checks each kept site\'s entrypoint, through the worker\'s own check', async () => {
   for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
     const g = Verifier.DEFAULTS.git;
