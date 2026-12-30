@@ -3,7 +3,7 @@
 //! here is refused, and the canister's tests hold the list to its `.did`.
 
 use candid::Principal;
-use ic_git_common::ingress::{Rule::{self, *}, CONSENT, PUSH, READ, TENANT};
+use ic_git_common::ingress::{Rule::{self, *}, CONSENT, PUSH, QUERY_ONLY, READ, TENANT};
 
 /// The authority is a canister: its messages never come signed by a key.
 const AUTHORITY: Rule = NotIngress("only the authority may call this");
@@ -53,23 +53,25 @@ pub const RULES: &[(&str, Rule)] = &[
     ("close_pull", TENANT),
     // What a wallet asks before it signs.
     ("icrc21_canister_call_consent_message", CONSENT),
-    // The queries.
-    ("http_request", READ),
-    ("http_request_streaming_callback", READ),
+    // The queries answered as queries alone: lists, histories, scans and
+    // HTTP, whose work grows with what the canister holds.
+    ("http_request", QUERY_ONLY),
+    ("http_request_streaming_callback", QUERY_ONLY),
+    ("get_object", QUERY_ONLY),
+    ("list_push_tokens", QUERY_ONLY),
+    ("list_pulls", QUERY_ONLY),
+    ("list_refs", QUERY_ONLY),
+    ("list_repos", QUERY_ONLY),
+    // The queries of one record, which anyone may send as an update.
     ("get_authority", READ),
     ("cycle_balance", READ),
     ("sites_to_certify", READ),
-    ("get_object", READ),
     ("frozen", READ),
     ("get_importer", READ),
     ("get_digest", READ),
     ("import_status", READ),
     ("list_authorized", READ),
-    ("list_push_tokens", READ),
-    ("list_pulls", READ),
     ("get_pull", READ),
-    ("list_refs", READ),
-    ("list_repos", READ),
     ("get_site", READ),
     ("get_domain_site", READ),
     ("get_site_host", READ),
@@ -139,6 +141,19 @@ mod tests {
             assert!(!e.contains("no one has standing"), "{method} has no answer: {e}");
             assert!(take(&Side, method, &stranger, b"junk").is_err(), "{method}");
         }
-        assert_eq!(take(&Side, "list_repos", &stranger, b""), Ok(()));
+        assert_eq!(take(&Side, "get_site", &stranger, b""), Ok(()));
+    }
+
+    /// A read of more than one record is no update of a stranger's, the
+    /// anonymous principal's least of all: the canister would pay for
+    /// running it on every replica.
+    #[test]
+    fn a_heavy_read_is_not_taken_as_an_update() {
+        for who in [Principal::from_slice(&[211; 8]), Principal::anonymous()] {
+            for method in ["http_request", "http_request_streaming_callback", "get_object", "list_refs", "list_repos", "list_pulls", "list_push_tokens"] {
+                let e = take(&Side, method, &who, b"").unwrap_err();
+                assert!(e.contains("is not an operator"), "{method}: {e}");
+            }
+        }
     }
 }

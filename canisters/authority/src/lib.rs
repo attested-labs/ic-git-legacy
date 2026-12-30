@@ -109,7 +109,7 @@ async fn set_git_canister(git: candid::Principal) -> Result<(), String> {
 
 /// The repos with a mirror the git canister has not yet taken. Empty after
 /// the cut's rewrite is the sign the git canister may thaw (step 16.5).
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_mirrors_pending() -> Vec<String> {
     mirrors::repos_pending()
 }
@@ -242,7 +242,7 @@ fn get_git_funding() -> funding::Funding {
 
 // --- HTTP: the authority's half of /api, and the feeds -----------------------
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn http_request(req: HttpRequest) -> HttpResponse {
     let path = http::extract_path(&req.url);
     let host = req
@@ -344,6 +344,13 @@ fn caller() -> candid::Principal {
 /// else is a tenant.
 fn operator() -> bool {
     is_operator(&caller())
+}
+
+/// Guard: a query answered as a query alone (ic_git_common::ingress,
+/// `QUERY_ONLY`). Run as an update it is refused, from a canister too,
+/// which no ingress filter sees; an operator's is not.
+fn query_only() -> Result<(), String> {
+    ingress::query_only(operator)
 }
 
 // --- the ingress filter (ic_git_common::ingress) ------------------------------
@@ -472,14 +479,14 @@ async fn cycles_resolve_failed(id: u64, happened: bool) -> Result<u64, String> {
 }
 
 /// Cycles deposits not yet settled.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn pending_cycles_deposits() -> Vec<ledger::PendingCyclesDeposit> {
     ledger::pending()
 }
 
 /// Cycles deposits no replay can settle, for the operators to resolve
 /// (cycles_resolve_failed).
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn failed_cycles_deposits() -> Vec<ledger::FailedCyclesDeposit> {
     ledger::failed()
 }
@@ -542,21 +549,21 @@ fn get_gas_account(principal: candid::Principal) -> Result<gas::GasAccount, Stri
 
 /// `principal`'s most recent settled gas charges on the ledger in force,
 /// newest last: what each transaction cost on the chain, and the markup.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_gas_charges(principal: candid::Principal) -> Result<Vec<gas::GasCharge>, String> {
     gas::charges(&principal)
 }
 
 /// What EVM transactions hold of their payers' gas balances until their
 /// receipts settle them.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn gas_holds() -> Vec<gas::GasHold> {
     gas::holds()
 }
 
 /// What every payer's settled transactions on the ledger in force came
 /// to: what the EOA spent for them, and what the markup collected.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_gas_totals() -> Result<gas::GasTotals, String> {
     gas::ledger().map(|l| gas::totals(&l))
 }
@@ -604,7 +611,7 @@ async fn gas_float_refresh() -> Result<evm::GasFloat, String> {
 
 /// The refill of ic-git's EOA through the ckETH minter: the last tick's
 /// report and the refills the minter has made (docs/EVM_GAS.md, section 5).
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_gas_refills() -> Result<refill::RefillStatus, String> {
     refill::status()
 }
@@ -625,26 +632,26 @@ fn gas_credit_surplus() -> Result<candid::Nat, String> {
 }
 
 /// Gas transfers not yet settled.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn pending_gas_transfers() -> Vec<gas::PendingGasTransfer> {
     gas::pending()
 }
 
 /// Gas transfers no replay can settle, for the operators to resolve
 /// (gas_resolve_failed).
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn failed_gas_transfers() -> Vec<gas::FailedGasTransfer> {
     gas::failed()
 }
 
 /// ICP deposits not yet credited or settled.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn pending_icp_deposits() -> Vec<icp::PendingIcpDeposit> {
     icp::pending()
 }
 
 /// ICP deposits no retry can finish, for the operator to resolve by hand.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn failed_icp_deposits() -> Vec<icp::FailedIcpDeposit> {
     icp::failed()
 }
@@ -655,7 +662,7 @@ fn get_account(principal: candid::Principal) -> tenancy::Account {
 }
 
 /// Repos a principal owns or is a member of.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn my_repos(principal: candid::Principal) -> Vec<String> {
     tenancy::repos_of(&principal)
 }
@@ -768,7 +775,7 @@ async fn vote(repo: String, commit: String, approve: bool) -> Result<(u32, u32),
     Ok((t.approvals, t.required))
 }
 
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_votes(repo: String, commit: String) -> Vec<tenancy::Ballot> {
     tenancy::votes(&repo, &commit)
 }
@@ -886,14 +893,14 @@ async fn propose_policy_change(
 
 /// Policy changes proposed on the repo and not yet applied, with their
 /// ballots and count.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_policy_proposals(repo: String) -> Vec<tenancy::Proposal> {
     tenancy::proposals(&repo)
 }
 
 /// Deposits whose cycles reached this canister's ledger account but could
 /// not be withdrawn into it; the tenant was credited, the operator sweeps.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn stranded_deposits() -> Vec<ledger::Stranded> {
     ledger::stranded()
 }
@@ -1168,7 +1175,7 @@ fn get_deploy_status(repo: String) -> Option<deploy::DeployStatus> {
 /// Append-only provenance log for a repo: each deploy's binding of on-chain
 /// commit to deployed wasm hash. Immutable record, independently re-verifiable
 /// by reproducibly rebuilding the commit.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn get_deploy_history(repo: String) -> Vec<deploy::DeployRecord> {
     deploy::get_history(&repo)
 }
@@ -1369,7 +1376,7 @@ async fn evm_receipt(tx_hash: String) -> Result<Option<evm::ReceiptSummary>, Str
 /// its newest 200, oldest first; with none, the newest 200 across every
 /// repo. Until 2026-11 it took no argument and answered with every record
 /// of every repo.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn evm_deploy_history(repo: Option<String>) -> Vec<evm::EvmDeployRecord> {
     evm::history(repo.as_deref())
 }
@@ -1460,7 +1467,7 @@ fn dns_transform(args: ic_git_authority::dns_proof::TransformArgs) -> ic_git_aut
 /// ic-git's own records whose publish has not landed (own_records): the
 /// last that each governor asked for, and why it waits. Public, as the
 /// records are.
-#[ic_cdk::query]
+#[ic_cdk::query(guard = "query_only")]
 fn registry_pending_records() -> Vec<own_records::PendingRecord> {
     own_records::pending()
 }
@@ -1610,5 +1617,15 @@ mod tests {
         let did = include_str!("../authority.did");
         assert_eq!(ingress::against_did(did, rule), Vec::<String>::new());
         assert_eq!(ingress::stale(did, RULES), Vec::<String>::new());
+    }
+
+    /// A query that reads more than one record has the guard that keeps
+    /// it from running as an update.
+    #[test]
+    fn a_query_answered_as_a_query_alone_is_guarded() {
+        assert_eq!(ingress::unguarded(include_str!("lib.rs"), rule), Vec::<String>::new());
+        for m in ["http_request", "my_repos", "get_votes", "evm_deploy_history"] {
+            assert_eq!(rule(m), Some(ingress::QUERY_ONLY), "{m}");
+        }
     }
 }

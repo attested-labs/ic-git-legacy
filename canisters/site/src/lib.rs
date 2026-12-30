@@ -50,6 +50,24 @@ fn post_upgrade() {
     serve::restart();
 }
 
+/// Which signed messages this canister takes in, before it pays for them:
+/// a controller's, and no one else's. A canister pays for every message
+/// it accepts, by its bytes, whether or not the call then does anything,
+/// and every write here is a controller's: until 2026-12 anyone could
+/// send `put` 2 MiB, as often as the subnet took it, and the host paid
+/// for each before `controller` refused it, until it froze. Its
+/// controller is the git canister, whose calls no filter sees, so in
+/// service nothing comes through here; its answers are queries, which do
+/// not either. It saves cycles and decides nothing: every write checks
+/// its caller as before.
+#[ic_cdk::inspect_message]
+fn inspect_message() {
+    match controller() {
+        Ok(()) => ic_cdk::api::accept_message(),
+        Err(e) => ic_cdk::trap(e),
+    }
+}
+
 #[ic_cdk::query]
 fn http_request(req: HttpRequest) -> HttpResponse {
     serve::http_request(&req.url, &req.method, get_header(&req.headers, "range"))

@@ -490,7 +490,7 @@ not use:
   lock goes before any other send (docs/GOVERNOR.md).
 - **No provider can hold the transaction** (a nonce, fee or balance read
   failed, the gas balance or the float could not cover it, the signature
-  failed, or a provider refused it: nonce too low or too high,
+  failed, or a provider refused it: nonce too high,
   insufficient funds, a JSON-RPC error, a 429): the owner pays the cycles
   attached to the outcalls made (3B per RPC call, 30B for the signature),
   and gets the rest back. The worst case is 45B, under the price; a
@@ -498,7 +498,7 @@ not use:
   bring it to 51B, and one that stale holds would refuse reads up to
   seven more (21B, below), and the owner pays at most the price, ic-git
   the rest. The hold on the gas balance comes back whole.
-- **A provider may hold it** (lost consensus on the broadcast reply, a 5xx,
+- **A provider may hold it** (lost consensus on the broadcast reply, a nonce too low, which says a transaction of the address holds the nonce and does not say it is another one: every replica of the RPC canister's subnet posts the transaction, and where the first is mined before the rest arrive, the rest are told the nonce is used; a 5xx,
   providers disagreeing, the call to the RPC canister failing): the full
   charge stays, and so does the hold on the gas balance, until a receipt
   settles it or the operators release it (`gas_release_hold`) for a
@@ -2132,7 +2132,7 @@ request. What stays the list's word is the count and who has voted.
   deposit from a ledger (64 bytes), a query sent as an update, the
   consent message. What remains is the price of a message that is
   taken, its fixed part and its bytes up to those bounds, which no
-  filter removes. The filter routes a push as `http_request_update`
+  filter removes. A query is taken as an update, for a certified answer, only when it reads one record (`get_repo_info`, `get_pricing`, `get_site`). One that reads more (a list, a history, `http_request`) is taken as an update from operators alone, and its own guard refuses it from a canister, whose call no filter sees: run as an update it runs on every replica at the canister's cost, and until 2026-12 an anonymous `http_request` of a hundred bytes, sent as an update, built a repo's whole pack each time (`QUERY_ONLY` in ic_git_common::ingress; each canister's tests hold its queries to the rule). The filter routes a push as `http_request_update`
   does, by its Host too: a push at a site's own domain, which the update
   refuses uncharged, is not taken in (until 2026-11 it was).
 - The gas float (docs/EVM_GAS.md, section 5): `get_gas_float` gives

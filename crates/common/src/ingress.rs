@@ -24,8 +24,9 @@
 //! the repo the call names, an account that covers the repo it would
 //! create, a deposit to finish. A stranger is left the calls that are
 //! anyone's, and those are small: a first deposit (a number), a query
-//! sent as an update (`MAX_READ_ARG`), a consent message
-//! (`MAX_CONSENT_ARG`).
+//! of one record sent as an update (`MAX_READ_ARG`), a consent message
+//! (`MAX_CONSENT_ARG`). A query that reads more than one record is taken
+//! as an update from operators alone (`QUERY_ONLY`).
 //!
 //! It is not an access check. A call from another canister never passes
 //! through it, and a replica that skips it is not caught: every guard and
@@ -68,7 +69,54 @@ pub const TENANT: Rule = Rule::SignedIn(MAX_ARG);
 pub const MEMBER: Rule = Rule::Member(MAX_ARG);
 
 /// A query, which anyone may send as an update for a certified answer.
+/// For a read of one record only: the canister pays for running an update,
+/// so a read whose work grows with what the canister holds is a
+/// `QUERY_ONLY`.
 pub const READ: Rule = Rule::Query(MAX_READ_ARG);
+
+/// A query that is answered as a query and no other way: a list, a
+/// history, a scan, an HTTP request, whose work grows with what the
+/// canister holds. Sent as an update it would run on every replica at the
+/// canister's cost, for anyone, as often as the subnet took it (until
+/// 2026-12 it did: an anonymous `http_request` of a hundred bytes built a
+/// repo's whole pack). The filter takes it as an update from operators
+/// alone, and the method's guard (`query_only`) refuses it from a
+/// canister, which no filter sees.
+pub const QUERY_ONLY: Rule = Rule::Operator;
+
+/// The guard of a `QUERY_ONLY` method: refused when it runs as an update
+/// (replicated), unless an operator sent it. As a query it runs on one
+/// replica and costs its caller's patience only.
+pub fn query_only(operator: impl FnOnce() -> bool) -> Result<(), String> {
+    if ic_cdk::api::in_replicated_execution() && !operator() {
+        Err("this is a query: send it as one".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// What is wrong between a canister's source and its rules, for its
+/// tests: a query under `QUERY_ONLY` (or an operator's) with no guard,
+/// which a canister's call or a replica that skipped the filter would run
+/// as an update; and a `READ` with one, which the other canister reads as
+/// a message. Empty when they agree. `src` is the text of the file that
+/// declares the canister's methods.
+pub fn unguarded(src: &str, rule: impl Fn(&str) -> Option<Rule>) -> Vec<String> {
+    const ATTR: &str = concat!("#[ic_cdk", "::query");
+    let mut wrong = Vec::new();
+    for (at, _) in src.match_indices(ATTR) {
+        let rest = &src[at..];
+        let Some(end) = rest.find(']') else { continue };
+        let guarded = rest[..end].contains("guard = \"");
+        let Some(name) = rest[end..].split_once("fn ").and_then(|(_, after)| after.split('(').next()) else { continue };
+        match rule(name) {
+            Some(Rule::Query(_)) if guarded => wrong.push(format!("{name} is a READ, with a guard")),
+            Some(Rule::Operator) if !guarded => wrong.push(format!("{name} is a query no guard keeps from running as an update")),
+            _ => {}
+        }
+    }
+    wrong
+}
 
 /// What a wallet asks before it signs (ICRC-21), from anyone.
 pub const CONSENT: Rule = Rule::Open(MAX_CONSENT_ARG);
@@ -77,3 +125,26 @@ pub const CONSENT: Rule = Rule::Open(MAX_CONSENT_ARG);
 /// goes: the canister reads the request itself, and takes it only with a
 /// push token, for a push its payer covers (`http_request_less_body`).
 pub const PUSH: Rule = Rule::Inspect;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_is_held_to_its_rule_by_its_guard() {
+        let rule = |m: &str| match m {
+            "one" | "one_guarded" => Some(READ),
+            "many" | "many_bare" | "admin" => Some(QUERY_ONLY),
+            _ => None,
+        };
+        let attr = concat!("#[ic_cdk", "::query");
+        let src = format!(
+            "{attr}]\nfn one() {{}}\n{attr}(guard = \"query_only\")]\nfn many(a: u8) {{}}\n{attr}(guard = \"is_admin\")]\nasync fn admin() {{}}\n\
+             {attr}]\nfn many_bare() {{}}\n{attr}(guard = \"query_only\")]\nfn one_guarded() {{}}\n#[ic_cdk::update]\nfn write() {{}}\n"
+        );
+        assert_eq!(
+            unguarded(&src, rule),
+            ["many_bare is a query no guard keeps from running as an update", "one_guarded is a READ, with a guard"]
+        );
+    }
+}
