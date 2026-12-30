@@ -2686,6 +2686,13 @@ fn may_name(repo: &str, m: &RepoMeta, operator: bool, d: &str, at: &ic_git_types
             below.domain, below.repo
         ));
     }
+    // A full list may leave a site out, another account's among them.
+    if at.below.as_ref().is_some_and(|b| b.len() >= ic_git_types::git_side::MAX_DOMAINS_BELOW) {
+        return Err(format!(
+            "{d:?} is above the names of {} sites or more, too many to be shown to be all of one account: an operator names it",
+            ic_git_types::git_side::MAX_DOMAINS_BELOW
+        ));
+    }
     Ok(())
 }
 
@@ -5054,6 +5061,12 @@ mod tests {
         name(&above_dns, "t-mv-c", &ann, &["app.example", "zone.example"]).unwrap();
         assert_eq!(held("t-mv-c"), ["app.example", "zone.example"]);
         name(&above_dns, "t-mv-c", &ann, &["app.example"]).unwrap();
+        // A list of sites under the domain that is full may leave one
+        // out: not shown to be all of one account, so an operator's.
+        let full = ic_git_types::git_side::DomainSite { below: Some(vec![ic_git_types::git_side::DomainUnder { domain: "a.zone.example".into(), repo: "t-mv-a".into() }; ic_git_types::git_side::MAX_DOMAINS_BELOW]), ..Default::default() };
+        let m = meta("t-mv-c").unwrap();
+        assert!(may_name("t-mv-c", &m, false, "zone.example", &full).unwrap_err().contains("too many to be shown to be all of one account"));
+        assert!(may_name("t-mv-c", &m, true, "zone.example", &full).is_ok());
         name_as(&above_dns, "t-mv-b", &ben, true, &["www.app.example", "zone.example"]).unwrap();
         assert_eq!(held("t-mv-b"), ["www.app.example", "zone.example"]);
         crate::to_git::set_test_side(None);

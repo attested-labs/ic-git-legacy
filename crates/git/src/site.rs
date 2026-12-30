@@ -292,9 +292,11 @@ fn domain_site_in(configs: &[(String, SiteConfig)], domain: &str) -> ic_git_type
         rest = above;
     }
     let suffix = format!(".{domain}");
+    // One name a site: whose the names are is what is asked, and a site
+    // of many names under the domain is one holder.
     let mut below: Vec<DomainUnder> = configs
         .iter()
-        .flat_map(|(repo, c)| c.domains.iter().filter(|d| d.ends_with(&suffix)).map(move |d| DomainUnder { domain: d.clone(), repo: repo.clone() }))
+        .filter_map(|(repo, c)| c.domains.iter().filter(|d| d.ends_with(&suffix)).min().map(|d| DomainUnder { domain: d.clone(), repo: repo.clone() }))
         .collect();
     below.sort_by(|a, b| a.domain.cmp(&b.domain));
     below.truncate(ic_git_types::git_side::MAX_DOMAINS_BELOW);
@@ -2403,6 +2405,12 @@ mod tests {
         set_domains("ds-a", vec!["zone.example".into(), "x.y.zone.example".into(), "notzone.example".into()], vec!["x.y.zone.example".into(), "notzone.example".into()]).unwrap();
         let below = |d: &str| domain_site(d).below.unwrap().into_iter().map(|b| (b.domain, b.repo)).collect::<Vec<_>>();
         assert_eq!(below("zone.example"), [("app.zone.example".to_string(), "ds-b".to_string()), ("x.y.zone.example".to_string(), "ds-a".to_string())]);
+        // One name a site, its first: a site of many names there does
+        // not fill the list and hide another's.
+        set_domains("ds-b", vec!["app.zone.example".into(), "b.y.zone.example".into(), "z.zone.example".into()], vec!["b.y.zone.example".into(), "z.zone.example".into()]).unwrap();
+        assert_eq!(below("zone.example"), [("app.zone.example".to_string(), "ds-b".to_string()), ("x.y.zone.example".to_string(), "ds-a".to_string())]);
+        assert_eq!(below("y.zone.example"), [("b.y.zone.example".to_string(), "ds-b".to_string()), ("x.y.zone.example".to_string(), "ds-a".to_string())]);
+        set_domains("ds-b", vec!["app.zone.example".into()], Vec::new()).unwrap();
         assert_eq!(below("y.zone.example"), [("x.y.zone.example".to_string(), "ds-a".to_string())]);
         assert!(below("app.zone.example").is_empty() && below("other.example").is_empty());
         // What the authority saw of them is held to when the list lands

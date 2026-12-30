@@ -403,17 +403,19 @@ pub struct DomainSite {
     /// The nearest domain above it that a site holds, and that site's
     /// repo: for `app.example.com`, `example.com` if a site holds it.
     pub under: Option<DomainUnder>,
-    /// The names under it that sites hold, each with its site's repo, in
-    /// name order and `MAX_DOMAINS_BELOW` at most: for `example.com`,
-    /// `app.example.com` if a site holds it. `None` from a git canister
-    /// of before 2026-12, which did not say.
+    /// The sites that hold names under it, each by its repo and the first
+    /// such name it holds, in name order and `MAX_DOMAINS_BELOW` at most:
+    /// for `example.com`, `app.example.com` and its site if one holds
+    /// it. A list of that many may not be all of them. `None` from a git
+    /// canister of before 2026-12, which did not say.
     #[serde(default)]
     pub below: Option<Vec<DomainUnder>>,
 }
 
-/// The most held names under a domain `DomainSite::below` lists. One of
-/// another account's is enough to refuse the domain, and a list is read
-/// in name order, so the same ones are listed each time.
+/// The most sites with names under a domain that `DomainSite::below`
+/// lists. A list of this many may leave a site out, and whoever judges
+/// by it takes it as not all of them (the authority's `may_name` refuses
+/// the domain to all but an operator).
 pub const MAX_DOMAINS_BELOW: usize = 32;
 
 /// Whose a domain was when the authority judged a list that names it

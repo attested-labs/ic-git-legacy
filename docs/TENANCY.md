@@ -1616,7 +1616,9 @@ the list unless (tenancy.rs `may_name`):
   Otherwise a hijacker of the domain's DNS would name it, nobody's as it
   was, and by the rule before hold every name under it from then on: the
   holder of `app.example.com` could name no other, nor its own apex.
-  Until 2026-12 the proof alone named such a domain.
+  Until 2026-12 the proof alone named such a domain. The git side lists
+  the sites with names under a domain, 32 at most; above that many an
+  operator names it, since a full list may leave another account's out.
 
 What is judged must still hold when the domains change, since the proofs
 are looked up in between and other calls land meanwhile. The authority
