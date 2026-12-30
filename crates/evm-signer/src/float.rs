@@ -172,7 +172,7 @@ impl Signer {
             target: times(p.target),
             floor: times(p.floor),
             margin: times(p.margin),
-            held: self.gas.held(&self.gas.ledger_for_chain(chain_id)?),
+            held: self.gas.held(&self.gas.ledger_for_chain(chain_id)?)?,
         })
     }
 }

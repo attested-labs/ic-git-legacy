@@ -1,7 +1,13 @@
 # cargo-deny: the dependency gate. ci.yml runs `cargo deny check` on every
 # pull request, Dependabot's included, so a bump that compiles can still be
 # refused for what it brings in. It looks at the graph the attested module
-# is built from: the wasm32 target, without dev-dependencies.
+# is built from: the wasm32 target, without dev-dependencies, at each
+# crate's default features. The authority's `bench` feature
+# (canisters/authority/src/bench.rs) is therefore outside it: no release is
+# built with it, and what only it brings in (wasmi, and the wasmparser
+# 0.239 wasmi 1.1 pins beside the compiler's 0.264) is not checked here.
+# Until 2026-12 wasmi was in every build, and that second wasmparser was
+# the one duplicate of the module's own code the bans below let through.
 #
 # Why each check is here:
 #   advisories   RustSec, fetched at check time and independent of GitHub's
@@ -66,7 +72,6 @@ skip = [
     { crate = "syn@2", reason = "proc-macro input: candid_derive, ic-cdk-macros, binrw_derive and darling are on syn 2, serde_derive and futures-macro on syn 3. Build-time only, not in the module." },
     { crate = "thiserror@1", reason = "candid and ic_principal are on thiserror 1, ic-cdk and ic-dev-kit-rs on 2. Goes when candid moves." },
     { crate = "thiserror-impl@1", reason = "the proc-macro half of thiserror 1, see above." },
-    { crate = "wasmparser@0.239", reason = "wasmi 1.1 pins it; the compiler is on 0.264. wasmi 2.0 compiles its Op encoder into one function past the IC's complexity limit (IC0505), so the module cannot be installed; stay on 1.1 until a wasmi release fits." },
 ]
 skip-tree = []
 

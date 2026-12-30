@@ -46,7 +46,8 @@
 //! already runs asks; the registry names it once that transaction's
 //! receipt says it succeeded, read at most once an hour
 //! (`RECEIPT_READ_SECS`). Until then the record is kept and tried, and
-//! nothing is sent: a reverted transaction lets it go out again, and so
+//! nothing is sent, a receipt whose status is neither success nor a revert
+//! being read as none yet: a reverted transaction lets it go out again, and so
 //! does the operators' `evm_reset_nonce`, the recovery for one dropped
 //! from every mempool. Every try is held to it, a waiting one when its
 //! turn comes, and one held back is not kept.
@@ -170,8 +171,9 @@ enum Bound {
     /// This transaction sent it, and its receipt is to be read before it is
     /// taken for the record.
     Unread(TxOutcome),
-    /// This transaction sent it, and its receipt was not found when last
-    /// read, less than `RECEIPT_READ_SECS` ago.
+    /// This transaction sent it, and its receipt was not found, or did not
+    /// say whether it succeeded, when last read, less than
+    /// `RECEIPT_READ_SECS` ago.
     Unseen(String),
     Spent(String),
 }
@@ -190,7 +192,7 @@ fn git_bound(c: &Counted) -> Bound {
             return Bound::Unread(l.out.clone());
         }
         return Bound::Unseen(format!(
-            "{name} went out in transaction {}, whose receipt was not found {since} s ago: it may still \
+            "{name} went out in transaction {}, whose receipt was not found, or did not say whether it succeeded, {since} s ago: it may still \
              be pending, and nothing is sent again until it is known not to land. Its receipt is read at most once an hour; \
              if the transaction was dropped, the operators' evm_reset_nonce lets the record go out again",
             l.out.tx_hash
@@ -444,12 +446,19 @@ async fn attempt(
                     }
                     match read {
                         Ok(Some(status)) if status == crate::evm::RECEIPT_REVERTED => with_landed(&out.tx_hash, |l| *l = None),
-                        Ok(Some(_)) => with_landed(&out.tx_hash, |l| {
+                        Ok(Some(status)) if status == crate::evm::RECEIPT_SUCCESS => with_landed(&out.tx_hash, |l| {
                             if let Some(l) = l {
                                 l.mined = true;
                             }
                         }),
-                        Ok(None) => {}
+                        // No receipt yet, or one that does not say whether
+                        // the transaction succeeded (`RECEIPT_UNKNOWN`, or
+                        // any status this code does not know): neither the
+                        // record nor a revert. It is kept, nothing is sent,
+                        // and its receipt is read again in an hour. Until
+                        // 2026-12 every status but "reverted" was taken for
+                        // success (audit 2026-12-21, a low).
+                        Ok(Some(_)) | Ok(None) => {}
                         Err(e) => return failed(key, ask, format!("the receipt of transaction {} could not be read: {e}", out.tx_hash)),
                     }
                 }
@@ -1141,6 +1150,52 @@ mod tests {
         assert_eq!(ask().unwrap().tx_hash, "0xr3");
         assert_eq!(receipt_reads(), before, "a landed record is not read again");
         assert!(pending().is_empty());
+    }
+
+    /// Each status a receipt can carry: success is the record; a revert
+    /// lets it go out again; and one that says neither, unknown or a word
+    /// this code does not know, is no record and no revert. It is kept,
+    /// nothing is sent, and it is read again after the hour.
+    #[test]
+    fn a_receipt_of_unknown_status_is_neither_the_record_nor_a_revert() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let t0 = 2_000_000_000_000u64;
+        crate::clock::set_test_now(t0);
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let sent = Cell::new(0u32);
+        let land = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            Ok(TxOutcome { tx_hash: format!("0xu{}", sent.get()), nonce: 7, from: "0x02".into(), contract_address: None })
+        };
+        let ask = || block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs));
+        let hour = RECEIPT_READ_SECS * 1_000_000_000;
+        let reads = receipt_reads();
+        assert_eq!(ask().unwrap().tx_hash, "0xu1");
+        for (n, status) in [crate::evm::RECEIPT_UNKNOWN, "", "pending"].into_iter().enumerate() {
+            receipt("0xu1", status);
+            crate::clock::set_test_now(t0 + hour * n as u64);
+            let e = ask().unwrap_err();
+            assert!(e.contains("0xu1") && e.contains("did not say whether it succeeded") && e.contains("tried again"), "{status:?}: {e}");
+            assert_eq!(sent.get(), 1, "{status:?}: nothing sent again");
+            assert_eq!(pending().len(), 1, "{status:?}: kept, not taken for the record");
+            assert_eq!(receipt_reads() - reads, n as u32 + 1, "{status:?}: read once");
+            // Within the hour it is not read again.
+            ask().unwrap_err();
+            assert_eq!(receipt_reads() - reads, n as u32 + 1);
+        }
+        // A revert lets it go out again.
+        receipt("0xu1", crate::evm::RECEIPT_REVERTED);
+        crate::clock::set_test_now(t0 + hour * 3);
+        assert_eq!(ask().unwrap().tx_hash, "0xu2");
+        assert_eq!(sent.get(), 2);
+        // Success is the record: answered with it, kept no more.
+        receipt("0xu2", crate::evm::RECEIPT_SUCCESS);
+        assert_eq!(ask().unwrap().tx_hash, "0xu2");
+        assert!(pending().is_empty());
+        assert_eq!(sent.get(), 2);
     }
 
     /// A send is counted, and answered, for the registry it went to: the

@@ -12,6 +12,10 @@
 //! wasi2ic (which rewrites a wasm module to BE a canister -- unusable for
 //! rustc, which exceeds the code-section limit). Here the WASI calls are host
 //! functions bridging the inner module's memory, not import rewrites.
+//!
+//! Built with this crate's `bench` feature (the authority's run_wasm and
+//! run_wat, in its own `bench` build) and for the tests. Until 2026-12 it
+//! was linked into every authority, a release included.
 
 use wasmi::{Caller, Engine, Extern, Linker, Module, Store};
 

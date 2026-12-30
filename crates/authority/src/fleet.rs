@@ -1,11 +1,12 @@
 //! R4 (see ROADMAP.md): distribute compilation across a fleet of worker
 //! canisters. With the authority until the compiler canister
-//! (docs/CANISTER_SPLIT.md, section 3).
+//! (docs/CANISTER_SPLIT.md, section 3), and part of the build spike's
+//! bench: built with the `bench` feature only, never in a release.
 //!
 //! The coordinator (this canister) fans `compile_module` out to registered
 //! workers -- concurrently, round-robin -- then links the returned objects into
-//! one wasm binary. Because the git wasm already exposes `compile_module`, any
-//! git-canister instance is a valid worker; the pool is just a list of their
+//! one wasm binary. An authority built with `bench` exposes `compile_module`,
+//! so any such instance is a valid worker; the pool is just a list of their
 //! principals.
 //!
 //! This is the payoff of R3's seam: separate compilation made each module an

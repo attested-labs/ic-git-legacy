@@ -191,7 +191,7 @@ impl<'a> Walk<'a> {
             // The refs, and the tips staged for the repo (upload.rs), which
             // were shown whole as a ref's tip is when it is set.
             let tips: Vec<Oid> = store::list_refs(self.repo).into_iter().map(|(_, o)| o).chain(upload::staged_tips(self.repo)).collect();
-            self.known = Some(pack::history_in(self.objects, &tips, work)?);
+            self.known = Some(pack::history_in(&tips, work)?);
         }
         let known = self.known.as_mut().expect("read above");
         pack::connected_in(self.objects, new, known, work)
@@ -866,30 +866,50 @@ mod tests {
     }
 
     /// A push's checks are work it is charged for, with its read: a push
-    /// of a new ref at a repo's tip walks the repo's history, metered, and
-    /// one stopped part way is refused whole, with what it took.
+    /// of a new ref at a repo's tip walks the history no walk has read
+    /// before, metered, and one stopped part way is refused whole, with
+    /// what it took. The next push walks none of it again.
     #[test]
     fn a_push_s_checks_are_metered_with_its_read() {
         store::create_repo("metered").unwrap();
         let branch = store::head_target("metered").unwrap();
         let tree = store::put_object(ObjectType::Tree, b"");
-        let (mut tip, mut history) = (None::<Oid>, 0u64);
-        for i in 0..300 {
-            let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
-            let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
-            tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
-            // What the walk of the history reads of a commit: its stored
-            // value, whole, and of its content the first lines alone.
-            history += store::get_object_stored(&tip.unwrap()).unwrap().zlib().len() as u64;
-        }
-        let tip = tip.unwrap();
+        // 300 more commits on `tip`: the new tip, and what a walk of them
+        // reads, which is each one's stored value, whole, and of its
+        // content the first lines alone.
+        let grow = |mut tip: Option<Oid>, from: u32| {
+            let mut history = 0u64;
+            for i in from..from + 300 {
+                let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
+                let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
+                tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
+                history += store::get_object_stored(&tip.unwrap()).unwrap().zlib().len() as u64;
+            }
+            (tip.unwrap(), history)
+        };
+        let copy_of = |tip: &Oid, name: &str| {
+            let mut body = pkt_line(format!("{ZERO_OID} {} refs/heads/{name}\0 report-status\n", store::oid_hex(tip)).as_bytes());
+            body.extend_from_slice(FLUSH_PKT);
+            body
+        };
+        let (tip, history) = grow(None, 0);
         store::set_ref("metered", &branch, tip).unwrap();
-        let mut body = pkt_line(format!("{ZERO_OID} {} refs/heads/copy\0 report-status\n", store::oid_hex(&tip)).as_bytes());
-        body.extend_from_slice(FLUSH_PKT);
+        let body = copy_of(&tip, "copy");
         let request = parse_request(&body).unwrap();
         let checked = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
         assert!(checked.instructions() >= history, "{} of {history}", checked.instructions());
-        let (report, spent) = prepare("metered", &request, &body, &mut |p| match p.instructions > history / 2 {
+        // The same push again: the walk ends at the tip, which the first
+        // marked, and reads none of the history.
+        let again = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(again.instructions() < history / 50, "{} of {history}", again.instructions());
+
+        // The branch grown by as many again: a walk of what it gained,
+        // stopped part way.
+        let (tip, gained) = grow(Some(tip), 300);
+        store::set_ref("metered", &branch, tip).unwrap();
+        let body = copy_of(&tip, "copy");
+        let request = parse_request(&body).unwrap();
+        let (report, spent) = prepare("metered", &request, &body, &mut |p| match p.instructions > gained / 2 {
             true => Err("enough".into()),
             false => Ok(()),
         })
@@ -897,7 +917,10 @@ mod tests {
         .unwrap();
         let report = String::from_utf8(report).unwrap();
         assert!(report.contains("unpack enough") && report.contains("ng refs/heads/copy"), "{report}");
-        assert!(spent > history / 2 && spent < history, "{spent}");
+        assert!(spent > gained / 2 && spent < gained, "{spent}");
+        // What it read stays marked: tried again, the walk ends there.
+        let checked = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(checked.instructions() < gained / 50, "{} of {gained}", checked.instructions());
         let outcome = handle("metered", request, checked);
         assert!(String::from_utf8_lossy(&outcome.report).contains("ok refs/heads/copy"));
     }
@@ -1057,12 +1080,13 @@ mod tests {
             assert!(checked.verdicts.iter().all(Result::is_ok));
             (calls, store::loaded_for_tests() - before)
         };
-        let (calls_1, loaded_1) = run(1);
         let (calls_n, loaded_n) = run(400);
-        // The commit and its tree are read by the walks of the first
-        // command; the 399 after it read nothing, and each asks the meter.
-        assert!(loaded_1 >= stored && loaded_1 < 2 * stored, "{loaded_1} of {stored}");
-        assert_eq!(loaded_n, loaded_1, "a tip is read once a push");
+        let (calls_1, loaded_1) = run(1);
+        // The commit is read by the walk of the first command; the 399
+        // after it read nothing, and each asks the meter. The push after
+        // reads nothing at all: the tip is marked shown whole.
+        assert!(loaded_n >= stored && loaded_n < 2 * stored, "{loaded_n} of {stored}: a tip is read once a push");
+        assert_eq!(loaded_1, 0, "and by no push after");
         assert!(calls_n >= calls_1 + 399, "{calls_n} calls for 400 commands, {calls_1} for one");
 
         // Stopped at the hundredth command: a refusal, of the whole push.

@@ -53,6 +53,7 @@ pub async fn set_wasm(repo: &str, target: String, source_path: String) -> Result
         return Err(format!("no such repo: {repo}"));
     }
     Principal::from_text(&target).map_err(|e| format!("bad target principal: {e}"))?;
+    ic_git_types::deploy::check_config_path("source_path", &source_path)?;
     SourceKind::for_repo(crate::tenancy::is_governed(repo), &source_path)?;
     let mode = get_wasm(repo).map(|c| c.mode).unwrap_or_default();
     crate::kv::set_json(
@@ -265,6 +266,20 @@ mod tests {
         let long = |ext: &str| "a".repeat(ic_git_types::deploy::MAX_CONFIG_PATH) + ext;
         assert!(set_wasm("bad", app(4), long(".wasm")).unwrap_err().contains("at most 512 bytes"));
         assert!(set_evm("bad", long(".hex"), 100_000).unwrap_err().contains("at most 512 bytes"));
+        // Nor one with a control character in it: no file a deploy should
+        // name, and text of its own wherever the path is shown.
+        for path in ["app.wasm\nand more.wasm", "a\tb.wasm", "a\u{7f}.wasm"] {
+            assert!(set_wasm("bad", app(4), path.into()).unwrap_err().contains("control character"), "{path:?}");
+            assert!(set_evm("bad", path.replace(".wasm", ".hex"), 100_000).unwrap_err().contains("control character"), "{path:?}");
+        }
+        assert_eq!(get("bad"), DeployConfigs::default());
+        // A config stored before that rule still loads, and still names
+        // its kind for the deploy that reads it.
+        let old = DeployConfig { target: app(4), source_path: "old\nname.wasm".into(), mode: DeployMode::Upgrade };
+        crate::kv::set_json(&wasm_key("bad"), &old);
+        assert_eq!(get_wasm("bad"), Some(old.clone()));
+        assert_eq!(SourceKind::for_repo(false, &old.source_path), Ok(SourceKind::Wasm));
+        crate::kv::remove(&wasm_key("bad"));
         // A gas limit no CREATE could run on, or more than a deploy may
         // be given: the EOA that pays it is every tenant's.
         crate::evm::set_config("aaaaa-aa".into(), "key".into(), 11155111, Vec::new()).unwrap();

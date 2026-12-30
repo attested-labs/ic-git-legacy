@@ -95,6 +95,12 @@ thread_local! {
         StableBTreeMap::init(crate::memory::get(crate::memory::MEM_TOKEN_INDEX)),
     );
 
+    /// oid -> its pack type code, for the objects shown whole
+    /// (`shown_whole`).
+    static WHOLE: RefCell<StableBTreeMap<Oid, u8, Memory>> = RefCell::new(
+        StableBTreeMap::init(crate::memory::get(crate::memory::MEM_WHOLE)),
+    );
+
 }
 
 // --- objects ----------------------------------------------------------------
@@ -508,6 +514,23 @@ pub fn get_object(oid: &Oid) -> Option<Vec<u8>> {
     Some(canonical)
 }
 
+/// The type of an object shown whole: one a walk of some repo's refs
+/// read (pack::history_in), so everything it reaches is in the store. A
+/// ref is set only to a tip whose every object is there, and nothing is
+/// ever taken out of the store, so what was whole once is whole for
+/// good, whichever repo's ref showed it: the mark is of the store, not
+/// of a repo. A walk that asks what is there stops at one, with no read
+/// of its value. An object with no mark is not known to lack anything;
+/// it has not been walked since the marks began (2026-12).
+pub fn shown_whole(oid: &Oid) -> Option<ObjectType> {
+    WHOLE.with(|w| w.borrow().get(oid)).and_then(ObjectType::from_pack_code)
+}
+
+/// Mark `oid`, an object of this type that a ref reaches, shown whole.
+pub fn show_whole(oid: &Oid, object_type: ObjectType) {
+    WHOLE.with(|w| w.borrow_mut().insert(*oid, object_type as u8));
+}
+
 pub fn has_object(oid: &Oid) -> bool {
     OBJECTS.with(|o| o.borrow().contains_key(oid))
 }
@@ -526,28 +549,16 @@ pub fn label_holder(label: &str) -> Option<String> {
     crate::kv::get_json(&label_key(label))
 }
 
-/// Longest repo name, in bytes. Generous for a git repo name, and well
-/// under the 512 bytes ic-name-service accepts for the `repo` text an
-/// announce carries, so every repo that can be created can be announced.
-pub const MAX_REPO_NAME: usize = 100;
+/// Longest repo name, in bytes (`ic_git_types::labels`, with the rule for
+/// a name: `check_repo_name`).
+pub use ic_git_types::labels::MAX_REPO_NAME;
 
 /// Check that `name` could be created now, returning its label: a valid
 /// name, not taken, whose label is not held either. `tenancy::create_repo`
 /// runs this before charging the creation fee, so a refused name costs
 /// nothing.
 pub fn check_new_repo(name: &str) -> Result<String, String> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        || name.starts_with('.')
-    {
-        return Err("repo names: [A-Za-z0-9._-]+, not starting with '.'".into());
-    }
-    // ASCII only by now, so bytes are characters.
-    if name.len() > MAX_REPO_NAME {
-        return Err(format!("repo names are at most {MAX_REPO_NAME} characters"));
-    }
+    ic_git_types::labels::check_repo_name(name)?;
     if repo_exists(name) {
         return Err(format!("repo '{name}' already exists"));
     }

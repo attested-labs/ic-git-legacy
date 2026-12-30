@@ -218,12 +218,25 @@ const JOURNAL: Journal<PendingIcpDeposit> = Journal::new(
     CREDITED_KEEP,
 );
 
-pub fn pending() -> Vec<PendingIcpDeposit> {
+/// The deposits not yet settled. A stored list that does not decode is an
+/// error that names its key, never an empty list (the journal's rule, as
+/// for every read of it below).
+pub fn pending() -> Result<Vec<PendingIcpDeposit>, String> {
     JOURNAL.pending()
 }
 
-pub fn failed() -> Vec<FailedIcpDeposit> {
+pub fn failed() -> Result<Vec<FailedIcpDeposit>, String> {
     JOURNAL.failed()
+}
+
+/// What a reply came to, `message`, and with it that the journal could not
+/// record it, if it could not: the deposit is then as it was, pending, for
+/// `finish_icp_deposit` once the journal reads again.
+fn noted<T>(recorded: Result<T, String>, message: String) -> String {
+    match recorded {
+        Ok(_) => message,
+        Err(e) => format!("{message}; and the deposit's record could not be brought up to date: {e}"),
+    }
 }
 
 // --- outcomes ------------------------------------------------------------------
@@ -232,27 +245,30 @@ pub fn failed() -> Vec<FailedIcpDeposit> {
 /// balance when credited -- now, or already by a concurrent finish.
 fn settle(id: u64, outcome: Notified) -> Result<u64, String> {
     match outcome {
-        Notified::Cycles(cycles) => match JOURNAL.settle(id) {
+        // A journal that cannot be read leaves the deposit pending with
+        // its block, uncredited: a later finish notifies again, and the
+        // CMC answers a block it has minted for with the same cycles.
+        Notified::Cycles(cycles) => match JOURNAL.settle(id)? {
             Some(p) => Ok(tenancy::credit(&p.who, cycles).balance),
             None => JOURNAL
-                .settled(id)
+                .settled(id)?
                 .map(|c| tenancy::get_account(&c.who).balance)
                 .ok_or_else(|| format!("no pending ICP deposit {id}")),
         },
         Notified::Refunded(reason) => {
-            JOURNAL.take(id);
-            Err(format!("the cycles minting canister refunded the ICP (less a fee): {reason}"))
+            let taken = JOURNAL.take(id);
+            Err(noted(taken, format!("the cycles minting canister refunded the ICP (less a fee): {reason}")))
         }
         Notified::Retry(e) => {
-            JOURNAL.update(id, |p| p.last_error = Some(e.clone()));
-            Err(format!(
+            let updated = JOURNAL.update(id, |p| p.last_error = Some(e.clone()));
+            Err(noted(updated, format!(
                 "{e}; the ICP is with the cycles minting canister, finish with finish_icp_deposit({id})"
-            ))
+            )))
         }
-        Notified::Permanent(e) => {
-            JOURNAL.fail(id, &e);
-            Err(format!("{e}; recorded in failed_icp_deposits for the operator"))
-        }
+        Notified::Permanent(e) => match JOURNAL.fail(id, &e) {
+            Ok(_) => Err(format!("{e}; recorded in failed_icp_deposits for the operator")),
+            Err(j) => Err(format!("{e}; it stays pending, since the failed deposits could not be read to record it there: {j}")),
+        },
     }
 }
 
@@ -308,36 +324,40 @@ fn after_transfer(id: u64, moved: Moved) -> Result<u64, String> {
     let unknown = |e: &str| format!("{e}; the transfer's outcome is unknown, finish_icp_deposit({id}) replays it safely");
     match moved {
         Moved::Block(n) => match u64::try_from(n.0) {
+            // A block the journal cannot record is not notified for: the
+            // deposit stays pending and marked out, and a finish replays
+            // the transfer, which the ledger answers with this block.
             Ok(b) => {
                 JOURNAL.update(id, |p| {
                     p.block_index = Some(b);
                     p.last_error = None;
                     p.in_flight = false;
-                });
+                })?;
                 Ok(b)
             }
             Err(_) => {
                 let e = "ledger block index out of range";
-                JOURNAL.note_error(id, e, true);
-                Err(unknown(e))
+                let recorded = JOURNAL.note_error(id, e, true);
+                Err(noted(recorded, unknown(e)))
             }
         },
         Moved::Refused(e) => match JOURNAL.refused(id, &e) {
-            Refusal::Dropped(_) => Err(e),
-            Refusal::Kept => Err(format!(
+            Ok(Refusal::Dropped(_)) => Err(e),
+            Ok(Refusal::Kept) => Err(format!(
                 "{e}; an earlier attempt's outcome is unknown, so this refusal does not show that \
                  nothing moved. It stays pending: finish_icp_deposit({id}) again, and past the \
                  ledger's dedup window it goes to the operator"
             )),
+            Err(j) => Err(noted::<()>(Err(j), e)),
         },
         Moved::Unknown(e) => {
-            JOURNAL.note_error(id, &e, true);
-            Err(unknown(&e))
+            let recorded = JOURNAL.note_error(id, &e, true);
+            Err(noted(recorded, unknown(&e)))
         }
-        Moved::Lost(e) => {
-            JOURNAL.fail(id, &e);
-            Err(format!("{e}; recorded in failed_icp_deposits for the operator"))
-        }
+        Moved::Lost(e) => match JOURNAL.fail(id, &e) {
+            Ok(_) => Err(format!("{e}; recorded in failed_icp_deposits for the operator")),
+            Err(j) => Err(format!("{e}; it stays pending, since the failed deposits could not be read to record it there: {j}")),
+        },
     }
 }
 
@@ -350,9 +370,9 @@ fn after_transfer(id: u64, moved: Moved) -> Result<u64, String> {
 /// before the marks existed has none.
 fn begin_transfer(id: u64, again: bool) -> Result<PendingIcpDeposit, String> {
     if again {
-        JOURNAL.update(id, |p| p.uncertain = true);
+        JOURNAL.update(id, |p| p.uncertain = true)?;
     }
-    JOURNAL.begin_attempt(id).ok_or_else(|| format!("no pending ICP deposit {id}"))
+    JOURNAL.begin_attempt(id)?.ok_or_else(|| format!("no pending ICP deposit {id}"))
 }
 
 /// Take pending deposit `id` as far as it will go: the transfer if its
@@ -361,7 +381,7 @@ fn begin_transfer(id: u64, again: bool) -> Result<PendingIcpDeposit, String> {
 /// attempt is waiting on one. `again` for a finish, which replays.
 async fn advance(id: u64, again: bool) -> Result<u64, String> {
     let _claim = claim(id)?;
-    let p = JOURNAL.get(id).ok_or_else(|| format!("no pending ICP deposit {id}"))?;
+    let p = JOURNAL.get(id)?.ok_or_else(|| format!("no pending ICP deposit {id}"))?;
     let block = match p.block_index {
         Some(b) => b,
         None => {
@@ -381,7 +401,7 @@ pub async fn deposit_from_icp(who: Principal, e8s: u64) -> Result<u64, String> {
     if e8s < MIN_DEPOSIT {
         return Err(format!("deposit at least {MIN_DEPOSIT} e8s (0.01 ICP)"));
     }
-    let id = JOURNAL.next_id();
+    let id = JOURNAL.next_id()?;
     let (ledger, cmc) = ids();
     // Recorded before anything moves, so no outcome goes unrecorded; the
     // ledger and CMC with it, so a later set_icp_ledgers cannot redirect it.
@@ -396,7 +416,7 @@ pub async fn deposit_from_icp(who: Principal, e8s: u64) -> Result<u64, String> {
         cmc,
         uncertain: false,
         in_flight: false,
-    });
+    })?;
     advance(id, false).await
 }
 
@@ -405,10 +425,10 @@ pub async fn deposit_from_icp(who: Principal, e8s: u64) -> Result<u64, String> {
 /// one else can spend this canister's cycles on retries. Credits the
 /// depositor; returns their balance.
 pub async fn finish_icp_deposit(caller: Principal, operator: bool, id: u64) -> Result<u64, String> {
-    match JOURNAL.get(id) {
+    match JOURNAL.get(id)? {
         Some(p) if p.who == caller || operator => advance(id, true).await,
         Some(_) => Err("only the depositor or an operator may finish this ICP deposit".into()),
-        None => match JOURNAL.settled(id).map(|c| c.who) {
+        None => match JOURNAL.settled(id)?.map(|c| c.who) {
             Some(who) if who == caller || operator => Ok(tenancy::get_account(&who).balance),
             _ => Err(format!("no pending ICP deposit {id}")),
         },
@@ -416,9 +436,10 @@ pub async fn finish_icp_deposit(caller: Principal, operator: bool, id: u64) -> R
 }
 
 /// Is deposit `id` one `who` made, pending or credited? What
-/// `finish_icp_deposit` asks of a caller who is no operator.
+/// `finish_icp_deposit` asks of a caller who is no operator. No one made
+/// a deposit in a list that cannot be read.
 pub fn is_depositor(id: u64, who: &Principal) -> bool {
-    JOURNAL.get(id).is_some_and(|p| p.who == *who) || JOURNAL.settled(id).is_some_and(|c| c.who == *who)
+    JOURNAL.get(id).is_ok_and(|p| p.is_some_and(|p| p.who == *who)) || JOURNAL.settled(id).is_ok_and(|c| c.is_some_and(|c| c.who == *who))
 }
 
 #[cfg(test)]
@@ -431,7 +452,7 @@ mod tests {
 
     fn pend(id: u64, block: Option<u64>, who: Principal) {
         let (ledger, cmc) = ids();
-        JOURNAL.add(PendingIcpDeposit { id, block_index: block, who, e8s: MIN_DEPOSIT, at_ns: 0, last_error: None, ledger, cmc, uncertain: false, in_flight: false });
+        JOURNAL.add(PendingIcpDeposit { id, block_index: block, who, e8s: MIN_DEPOSIT, at_ns: 0, last_error: None, ledger, cmc, uncertain: false, in_flight: false }).unwrap();
     }
 
     /// A deposit keeps the ledger and CMC it started with, and so does its
@@ -443,20 +464,20 @@ mod tests {
         let (old_ledger, old_cmc) = ids();
         set_ids(p(70), p(71));
         assert_eq!(ids(), (p(70), p(71)));
-        let d = JOURNAL.get(11).unwrap();
+        let d = JOURNAL.get(11).unwrap().unwrap();
         assert_eq!((d.ledger, d.cmc), (old_ledger, old_cmc));
-        JOURNAL.fail(11, "lost");
-        let f = &failed()[0];
+        JOURNAL.fail(11, "lost").unwrap();
+        let f = &failed().unwrap()[0];
         assert_eq!((f.ledger, f.cmc), (old_ledger, old_cmc));
     }
 
     #[test]
     fn ids_are_unique_even_within_one_instant() {
         crate::clock::set_test_now(1_000);
-        let (a, b) = (JOURNAL.next_id(), JOURNAL.next_id());
+        let (a, b) = (JOURNAL.next_id().unwrap(), JOURNAL.next_id().unwrap());
         assert_eq!((a, b), (1_000, 1_001));
         crate::clock::set_test_now(5_000);
-        assert_eq!(JOURNAL.next_id(), 5_000);
+        assert_eq!(JOURNAL.next_id().unwrap(), 5_000);
     }
 
     #[test]
@@ -469,7 +490,7 @@ mod tests {
         // and reports the balance rather than an error.
         assert_eq!(settle(7, Notified::Cycles(3_000)).unwrap(), before + 3_000);
         assert_eq!(tenancy::get_account(&who).balance, before + 3_000);
-        assert!(pending().is_empty());
+        assert!(pending().unwrap().is_empty());
         assert!(settle(99, Notified::Cycles(1)).is_err());
     }
 
@@ -490,7 +511,7 @@ mod tests {
         let held = claim(23).unwrap();
         let e = futures::executor::block_on(advance(23, true)).unwrap_err();
         assert!(e.contains("is being finished by an earlier call"), "{e}");
-        assert_eq!(JOURNAL.get(23).unwrap().last_error, None);
+        assert_eq!(JOURNAL.get(23).unwrap().unwrap().last_error, None);
         drop(held);
     }
 
@@ -500,13 +521,13 @@ mod tests {
         pend(8, Some(80), who);
         let err = settle(8, Notified::Retry("Processing".into())).unwrap_err();
         assert!(err.contains("finish_icp_deposit(8)"), "{err}");
-        assert_eq!(JOURNAL.get(8).unwrap().last_error.as_deref(), Some("Processing"));
+        assert_eq!(JOURNAL.get(8).unwrap().unwrap().last_error.as_deref(), Some("Processing"));
         pend(9, Some(90), who);
         assert!(settle(9, Notified::Refunded("too small".into())).unwrap_err().contains("refunded"));
         pend(10, Some(100), who);
         assert!(settle(10, Notified::Permanent("too old".into())).unwrap_err().contains("failed_icp_deposits"));
-        assert_eq!(pending().iter().map(|p| p.id).collect::<Vec<_>>(), vec![8]);
-        let f = failed();
+        assert_eq!(pending().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![8]);
+        let f = failed().unwrap();
         assert_eq!((f.len(), f[0].id, f[0].block_index, f[0].error.as_str()), (1, 10, Some(100), "too old"));
         assert_eq!(tenancy::get_account(&who).balance, 0);
     }
@@ -521,13 +542,13 @@ mod tests {
     #[test]
     fn a_transfer_refused_outright_drops_the_deposit_and_a_block_is_kept() {
         pend(31, None, p(65));
-        JOURNAL.begin_attempt(31).unwrap();
+        JOURNAL.begin_attempt(31).unwrap().unwrap();
         assert_eq!(after_transfer(31, Moved::Refused("InsufficientAllowance".into())), Err("InsufficientAllowance".into()));
-        assert!(JOURNAL.get(31).is_none());
+        assert!(JOURNAL.get(31).unwrap().is_none());
         pend(32, None, p(65));
-        JOURNAL.begin_attempt(32).unwrap();
+        JOURNAL.begin_attempt(32).unwrap().unwrap();
         assert_eq!(after_transfer(32, block(320)), Ok(320));
-        let d = JOURNAL.get(32).unwrap();
+        let d = JOURNAL.get(32).unwrap().unwrap();
         assert_eq!((d.block_index, d.in_flight), (Some(320), false));
     }
 
@@ -537,17 +558,17 @@ mod tests {
     #[test]
     fn a_refusal_after_an_unknown_outcome_keeps_the_deposit() {
         pend(33, None, p(66));
-        JOURNAL.begin_attempt(33).unwrap();
+        JOURNAL.begin_attempt(33).unwrap().unwrap();
         assert!(after_transfer(33, Moved::Unknown("reply lost".into())).unwrap_err().contains("finish_icp_deposit(33)"));
-        JOURNAL.begin_attempt(33).unwrap();
+        JOURNAL.begin_attempt(33).unwrap().unwrap();
         let e = after_transfer(33, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
-        let still = JOURNAL.get(33).unwrap();
+        let still = JOURNAL.get(33).unwrap().unwrap();
         assert!(still.uncertain && !still.in_flight);
         assert_eq!(still.last_error.as_deref(), Some("TemporarilyUnavailable"));
-        JOURNAL.begin_attempt(33).unwrap();
+        JOURNAL.begin_attempt(33).unwrap().unwrap();
         assert_eq!(after_transfer(33, block(330)), Ok(330));
-        assert_eq!(JOURNAL.get(33).unwrap().block_index, Some(330));
+        assert_eq!(JOURNAL.get(33).unwrap().unwrap().block_index, Some(330));
     }
 
     /// An attempt whose reply an upgrade dropped leaves the deposit
@@ -555,19 +576,19 @@ mod tests {
     #[test]
     fn an_attempt_cut_off_before_its_reply_leaves_the_deposit_uncertain() {
         pend(34, None, p(67));
-        assert!(JOURNAL.begin_attempt(34).unwrap().in_flight);
+        assert!(JOURNAL.begin_attempt(34).unwrap().unwrap().in_flight);
         // The upgrade: the reply is never handled.
-        assert!(JOURNAL.begin_attempt(34).unwrap().uncertain);
+        assert!(JOURNAL.begin_attempt(34).unwrap().unwrap().uncertain);
         assert!(after_transfer(34, Moved::Refused("BadFee".into())).is_err());
-        assert!(JOURNAL.get(34).is_some(), "kept for a replay that finds its block");
+        assert!(JOURNAL.get(34).unwrap().is_some(), "kept for a replay that finds its block");
         // A block index past u64 is an unknown outcome, never a credit.
         pend(35, None, p(67));
-        JOURNAL.begin_attempt(35).unwrap();
+        JOURNAL.begin_attempt(35).unwrap().unwrap();
         assert!(after_transfer(35, Moved::Block(Nat::from(u128::MAX))).unwrap_err().contains("out of range"));
-        assert!(JOURNAL.get(35).unwrap().uncertain);
+        assert!(JOURNAL.get(35).unwrap().unwrap().uncertain);
         // Past the dedup window: the operator's.
         assert!(after_transfer(35, Moved::Lost("too old".into())).unwrap_err().contains("failed_icp_deposits"));
-        assert!(failed().iter().any(|f| f.id == 35));
+        assert!(failed().unwrap().iter().any(|f| f.id == 35));
     }
 
     /// A deposit stored before the attempt marks existed has neither. A
@@ -579,14 +600,49 @@ mod tests {
         let old = r#"{"id":36,"block_index":null,"who":"aaaaa-aa","e8s":1000000,"at_ns":0,"last_error":"reply lost","ledger":"aaaaa-aa","cmc":"aaaaa-aa"}"#;
         let d: PendingIcpDeposit = serde_json::from_str(old).unwrap();
         assert!(!d.uncertain && !d.in_flight);
-        JOURNAL.add(d);
+        JOURNAL.add(d).unwrap();
         assert!(begin_transfer(36, true).unwrap().uncertain);
         let e = after_transfer(36, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
-        assert!(JOURNAL.get(36).is_some());
+        assert!(JOURNAL.get(36).unwrap().is_some());
         pend(37, None, p(68));
         assert!(!begin_transfer(37, false).unwrap().uncertain);
         assert_eq!(after_transfer(37, Moved::Refused("InsufficientAllowance".into())), Err("InsufficientAllowance".into()));
-        assert!(JOURNAL.get(37).is_none());
+        assert!(JOURNAL.get(37).unwrap().is_none());
+    }
+
+    /// A list of deposits that does not decode is a refusal wherever it is
+    /// read, never an empty list: no cycles are credited on it, and the
+    /// deposit stays pending with its block for a later finish.
+    #[test]
+    fn deposits_that_do_not_decode_are_a_refusal_and_never_written_over() {
+        let who = p(80);
+        pend(9_080, Some(800), who);
+        let before = tenancy::get_account(&who).balance;
+        crate::kv::set_bytes(CREDITED_KEY, b"{".to_vec());
+        let e = settle(9_080, Notified::Cycles(5)).unwrap_err();
+        assert!(e.contains(CREDITED_KEY) && e.contains("does not decode"), "{e}");
+        assert_eq!(tenancy::get_account(&who).balance, before, "nothing credited");
+        assert_eq!(JOURNAL.get(9_080).unwrap().unwrap().block_index, Some(800), "still pending, with its block");
+        crate::kv::remove(CREDITED_KEY);
+        crate::kv::set_bytes(FAILED_KEY, b"{".to_vec());
+        let e = settle(9_080, Notified::Permanent("too old".into())).unwrap_err();
+        assert!(e.contains("too old") && e.contains("stays pending") && e.contains(FAILED_KEY), "{e}");
+        assert!(JOURNAL.get(9_080).unwrap().is_some());
+        crate::kv::remove(FAILED_KEY);
+        let good = crate::kv::get_bytes(PENDING_KEY).unwrap();
+        crate::kv::set_bytes(PENDING_KEY, b"oops".to_vec());
+        assert!(pending().unwrap_err().contains(PENDING_KEY));
+        let e = settle(9_080, Notified::Retry("Processing".into())).unwrap_err();
+        assert!(e.contains("Processing") && e.contains(PENDING_KEY), "{e}");
+        assert!(settle(9_080, Notified::Cycles(5)).is_err());
+        assert!(after_transfer(9_080, Moved::Block(Nat::from(1u64))).is_err());
+        assert!(begin_transfer(9_080, true).is_err());
+        assert!(futures::executor::block_on(finish_icp_deposit(who, true, 9_080)).is_err());
+        assert!(!is_depositor(9_080, &who));
+        assert_eq!(crate::kv::get_bytes(PENDING_KEY), Some(b"oops".to_vec()));
+        assert_eq!(tenancy::get_account(&who).balance, before);
+        crate::kv::set_bytes(PENDING_KEY, good);
+        assert_eq!(settle(9_080, Notified::Cycles(5)), Ok(before + 5));
     }
 }

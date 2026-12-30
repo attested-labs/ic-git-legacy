@@ -36,6 +36,13 @@ jobs:
         run: cargo test --locked -q -p authority_canister -p git_canister -p governor_canister -p ic-governor -p ic-git-authority -p ic-git-git -p ic-git-common -p ic-git-types -p ic-git-compiler -p ic-custody -p ic-evm-signer -p ic-git-serve -p site_canister
       - name: Wasm build
         run: ./tools/build-site-host.sh && cargo build --locked -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister
+      # The authority's `bench` feature (canisters/authority/src/bench.rs):
+      # no release is built with it, and the steps above are without it,
+      # so nothing else here would see it stop compiling. Its tests hold
+      # authority.did with bench.did (tools/bench-did.sh) to what that
+      # build exports, and the ingress rules to it.
+      - name: The bench feature
+        run: cargo test --locked -q -p authority_canister --features bench && cargo check --locked -q --target wasm32-unknown-unknown -p authority_canister --features bench
 
   # The dependency gate: RustSec advisories, one version of each crate,
   # licences, crates.io only. deny.toml says why each check is there and

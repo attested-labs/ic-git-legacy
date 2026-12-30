@@ -103,8 +103,10 @@ owner, each role its own places (a member moves to a role that has a
 place; until 2026-12 one limit of 32 held both, and an owner, who adds
 writers alone even on a governed repo, could fill it with writers and
 keep a vote from adding a voter); a deploy's `source_path`
-and a site's root of at most 512 bytes, in the configs and in a pending
-policy change that names one; at most 8 pending policy changes for each
+and a site's root of at most 512 bytes, with no control character in
+them (since 2026-12, for a path set from then on: a newline in one names
+no file, and read as text of its own wherever the path was shown), in
+the configs and in a pending policy change that names one; at most 8 pending policy changes for each
 approver, so 264 at the very most; at most eight domains. Until 2026-11
 the members and the paths had no limit, and with them neither had the
 pending changes.
@@ -645,6 +647,16 @@ it.
   deposit in one wallet session, the withdrawal, and a finish button for
   each transfer not yet settled, and lists the recent charges.
 
+The balances, the holds on them and the transfers in flight (gas,
+cycles and ICP deposits alike) are stored values, and one that does not
+decode is never read as an empty one: every call that reads it is
+refused with an error naming the key it is under, and writes nothing
+over it, until an operator has put it right. The queries that list them
+(`gas_holds`, `pending_gas_transfers`, `failed_gas_transfers`, and
+those of the cycles and ICP deposits) reject with the same error. Until
+2026-12 such a value read as no holds or no transfers, and the next
+write forgot what was there.
+
 A cycles balance is not refundable yet; that needs the reverse of the
 ledger flow. A gas balance is, being the same asset going back.
 
@@ -693,10 +705,15 @@ repo's commit, each a record kept for good and, with one vote required,
 an entry in the approved set the git side is sent whole. A commit a
 forced push left behind takes no new ballots; the ones it has stay on
 record. Ballots are still kept for as long as the repo is: on a commit of
-the repo, which a push paid for.
+the repo, which a push paid for. The one end is to the ballots of
+principals who vote no longer: past 132 ballots on one commit
+(`MAX_BALLOTS`) the oldest of theirs are dropped, and none of an
+approver's.
 
-What the ballots are counted for has an end. Every ballot, and every
-change of the threshold or the voters, counts the approved set again and
+What the ballots are counted for has an end. A ballot moves its own
+commit in the approved set (`note_ballot`); a change of the threshold or
+the voters, and a ballot that finds the list below full, counts the set
+again and
 sends it to the git side whole; until 2026-11 that was over every commit
 the repo had ever taken a ballot on, so one ballot's work grew with the
 repo's whole past. A repo now counts at most 200 commits: the 100
@@ -1187,7 +1204,10 @@ themselves sole approver, and push anything:
   from the repo's record, which every call on the repo reads, and the
   rent tick reads for every repo (a page of them a message; until
   2026-12 `create_repo` read them all too, for a label an index now
-  holds, and the tick rewrote every one in a single message): kept in it until
+  holds, as `my_repos`, the check before an install into a canister not
+  the repo's own, and a change of operators did, which read indexes of
+  a principal's repos and of the app canisters now; and the tick
+  rewrote every one in a single message): kept in it until
   2026-12, they let a repo's approvers grow it to some 160 KB for
   nothing. A `SiteRoot` is applied by the git side, which keeps the site
   config: one it did not take (it was away, or frozen for the move)
@@ -1253,6 +1273,17 @@ What a site serves is the files of its served commit, each with the
 headers that bind it to the commit (`X-Ic-Git-Repo`, `X-Ic-Git-Commit`,
 `X-Ic-Git-Path`). Two things a whole web app needs come with it
 (docs/LARGE_SITES.md, sections 2 and 4).
+
+Every answer of a site also says `X-Content-Type-Options: nosniff`
+(since 2026-12), at the canister's host and at a site's domain: a page,
+a chunk, the redirect to a site's root, a miss, a refusal. It is among
+the headers each certificate covers (crates/serve `CERTIFIED_HEADERS`),
+so a replica cannot leave it off. A browser then takes a file for what
+its content type says, and the types are by file name (crates/serve
+`content_type`): a script is `.js` or `.mjs`, a stylesheet `.css`, and
+one served under another name is not run or applied. The git canister
+reads no `_headers`, so a site that needs another value for a path has
+it at a site host (section "Site hosts").
 
 A file past one answer, 1,900,000 bytes (crates/git/src/site.rs
 `MAX_BODY`), is served in chunks of that size, each certified on its
@@ -1609,8 +1640,9 @@ registrar, as the Curve frontend's was in 2022 -- can write the record.
 So the proof alone names only a domain that is nobody's yet. Before the
 authority charges or looks anything up, it asks the git side whose each
 name a list adds is (`get_domain_site`, a public query of the git
-canister: the repo that holds the name, and the nearest domain above it
-that a site holds), and refuses the list unless (tenancy.rs `may_name`):
+canister: the repo that holds the name, the nearest domain above it
+that a site holds, and the names under it that sites hold), and refuses
+the list unless (tenancy.rs `may_name`):
 
 - a name a site holds is held by a site of the same account as the repo
   naming it. Another account's site names it once its holder has given
@@ -1620,15 +1652,23 @@ that a site holds), and refuses the list unless (tenancy.rs `may_name`):
   that holder's account. The holder of a domain so holds every name
   under it: a hijacker of its DNS can move none of them and make no new
   one. The verifying extensions lean on this where they learn a name's
-  site from its host (docs/EXTENSION.md, "Zones").
+  site from its host (docs/EXTENSION.md, "Zones");
+- a domain above a name a site holds (`example.com` above
+  `app.example.com`) is named by a site of that holder's account.
+  Otherwise a hijacker of the domain's DNS would name it, nobody's as it
+  was, and by the rule before hold every name under it from then on: the
+  holder of `app.example.com` could name no other, nor its own apex.
+  Until 2026-12 the proof alone named such a domain. The git side lists
+  the sites with names under a domain, 32 at most; above that many an
+  operator names it, since a full list may leave another account's out.
 
 What is judged must still hold when the domains change, since the proofs
 are looked up in between and other calls land meanwhile. The authority
 judges the names again, as the accounts are then, in the message that
 sends the list; and it sends whose each name was when it asked, which
 the git side holds to what is so in the message that changes the domains
-(git site.rs `set_domains_as_seen`), refusing the list if a name, or the
-nearest held domain above it, changed hands. So of two accounts that
+(git site.rs `set_domains_as_seen`), refusing the list if a name, the
+nearest held domain above it, or the held names under it changed hands. So of two accounts that
 name one free domain at the same time, the first to land keeps it. A
 list refused so is refunded its fee, not its lookups, and may be sent
 again.
@@ -1637,7 +1677,7 @@ An operator's call may do either, proven as any call is, as an operator
 may take a domain off any site: it is how a domain whose holder is gone
 is handed on, and how a name under ic-git's own domain is given to a
 tenant's site. A repo with no owner is of no account: only an operator
-names a held name, or a name under one, for it. If whose a name is
+names a held name, or a name under or above one, for it. If whose a name is
 cannot be read (a git canister from before `get_domain_site`), the list
 is refused and nothing charged. Until 2026-12 a held domain moved to
 any site with its proof, and anyone named a name under one: a domain's
@@ -1982,6 +2022,19 @@ wallet never signs this canister blind. Until this existed, no console
 write to the canister could be signed at all: the wallet asked, got "no
 such method", and stopped.
 
+The arguments are the asking dapp's to choose, so the text shown of them
+is held to what cannot read as words of the canister's own. The
+authority describes a call only if its repository name is one a repo can
+have, its target is `app` or a canister's id, its install mode, role and
+domains are ones the call takes, and its path or site root has no
+control character, double quote, backslash, or character that breaks or
+reorders a line; each path is shown in quotes. A call that fails any of
+these gets no description, so the wallet does not sign it, and is still
+open to a caller who signs its own calls (dfx, a script). Until 2026-12
+a name or a path was shown as it came, and a path with a quote or a
+newline in it could close the sentence it was shown in and begin
+another.
+
 Reinstall is the one destructive control, and it is built to be hard to
 do by accident: a red button opens a box naming the configured deploy
 target (which is normally the app canister, but `set_wasm_deploy` takes
@@ -2093,7 +2146,10 @@ request. What stays the list's word is the count and who has voted.
   `measure_compile`, `run_wasm`, `run_wat`: they compile and run what
   the caller sends on the canister's cycles, and until 2026-11 anyone
   could call them; a worker authorizes its coordinator for
-  `compile_module`), and the EVM and Solana operator calls
+  `compile_module`; from 2026-12 the bench and the compiler workers are
+  in a build with the `bench` cargo feature only, which no release is,
+  so a released authority has none of these methods), and the EVM and
+  Solana operator calls
   (`evm_set_config`, `evm_send`, `evm_deploy`, `sol_set_config`, ...). Before
   v0.3.1 the bench, the EVM and Solana calls and the seeding calls that
   wrote objects and refs by hand (`put_object`, `set_ref`; removed
