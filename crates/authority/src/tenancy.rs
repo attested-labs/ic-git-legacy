@@ -1080,9 +1080,12 @@ fn index_people_and_app(repo: &str, prev: Option<&RepoMeta>, m: &RepoMeta) {
     }
 }
 
-/// Index the repos made before the indexes, in the first call that reads
-/// one: the one walk of every repo they replace.
-fn index_people_once() {
+/// Index the repos made before the indexes: the one walk of every repo
+/// they replace. Made in the upgrade that brings them (the canister's
+/// post_upgrade) and by an update that reads one, never left to a query,
+/// whose writes are not kept: `repos_of`, which queries call, walks the
+/// records itself until this has run.
+pub fn index_people_once() {
     if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_some() {
         return;
     }
@@ -1978,7 +1981,9 @@ pub fn proposals(repo: &str) -> Vec<Proposal> {
 
 /// Repos a principal owns or is a member of.
 pub fn repos_of(p: &Principal) -> Vec<String> {
-    index_people_once();
+    if crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() {
+        return crate::records::repo_meta_all::<RepoMeta>().into_iter().filter(|(_, m)| people(m).contains(p)).map(|(name, _)| name).collect();
+    }
     let prefix = format!("{PEOPLE}{p}:");
     crate::kv::keys_with_prefix(&prefix).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect()
 }
@@ -3283,6 +3288,12 @@ mod tests {
             crate::kv::remove(&key);
         }
         crate::kv::remove(PEOPLE_INDEXED);
+        // Not indexed, a read walks the records and writes nothing, as a
+        // query must; the upgrade indexes.
+        same("before they are indexed");
+        assert!(crate::kv::get_json::<bool>(PEOPLE_INDEXED).is_none() && crate::kv::keys_with_prefix(PEOPLE).is_empty());
+        index_people_once();
+        assert!(!crate::kv::keys_with_prefix(PEOPLE).is_empty());
         same("indexed again from the records");
         assert_eq!(app_holder(&alices_app).as_deref(), Some("t-victim"));
         // An entry whose repo no longer names the canister holds nothing.
