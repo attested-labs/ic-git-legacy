@@ -203,7 +203,7 @@ pub fn set_pricing(p: Pricing) {
 #[cfg(not(any(test, feature = "testing")))]
 pub fn arm_rent_timer() {
     ic_cdk_timers::set_timer_interval(std::time::Duration::from_secs(3600), || async {
-        let _ = charge_rent_all();
+        let _ = charge_rent().await;
         refresh_allowance_covers(now_ns());
         let _ = crate::funding::top_up_git().await;
         let _ = crate::funding::top_up_site_hosts().await;
@@ -450,6 +450,10 @@ pub fn meta(repo: &str) -> Option<RepoMeta> {
 fn save_meta(repo: &str, m: &RepoMeta) {
     let prev = meta(repo);
     crate::records::repo_meta_set(repo, m);
+    // A repo's label is its own from its first record on (`label_holder`).
+    if let (None, Some(label)) = (&prev, &m.label) {
+        crate::kv::set_json(&label_key(label), &repo);
+    }
     let (push, votes, approvers) = mirrored(m);
     let was = prev.as_ref().map(mirrored);
     if was.as_ref().map(|w| &w.0) != Some(&push) {
@@ -989,10 +993,8 @@ fn reservation_key(name: &str) -> String {
 /// The repo, or the name reserved for one, that holds `label` at this
 /// side.
 fn label_holder(label: &str) -> Option<String> {
-    let repo = crate::records::repo_meta_all::<RepoMeta>()
-        .into_iter()
-        .find(|(_, m)| m.label.as_deref() == Some(label))
-        .map(|(name, _)| name);
+    index_labels_once();
+    let repo: Option<String> = crate::kv::get_json(&label_key(label));
     repo.or_else(|| {
         crate::kv::keys_with_prefix(RESERVED)
             .into_iter()
@@ -1000,6 +1002,32 @@ fn label_holder(label: &str) -> Option<String> {
             .find(|(_, r)| r.label == label)
             .map(|(name, _)| name)
     })
+}
+
+/// The repo that holds each label, under this prefix and the label:
+/// written with a repo's first record (`save_meta`), and never removed,
+/// as a repo never is. Until 2026-12 every `create_repo` decoded every
+/// repo's record to look for the label, for a flat fee.
+const LABELS: &str = "tenancy:label:";
+/// Set once the repos made before the index are in it.
+const LABELS_INDEXED: &str = "tenancy:labels-indexed";
+
+fn label_key(label: &str) -> String {
+    format!("{LABELS}{label}")
+}
+
+/// Index the labels of the repos made before the index, in the first
+/// call that asks for one: the one walk of every repo it replaces.
+fn index_labels_once() {
+    if crate::kv::get_json::<bool>(LABELS_INDEXED).is_some() {
+        return;
+    }
+    for (name, m) in crate::records::repo_meta_all::<RepoMeta>() {
+        if let Some(label) = m.label {
+            crate::kv::set_json(&label_key(&label), &name);
+        }
+    }
+    crate::kv::set_json(LABELS_INDEXED, &true);
 }
 
 fn reservation(name: &str) -> Option<Reservation> {
@@ -2205,6 +2233,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         // stops being an operator, rent covers what was pushed meanwhile.
         // An ownerless repo has no one to charge them to.
         if !c.refused && m.owner.is_some() {
+            first_bytes(&mut m);
             m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
             save_meta(repo, &m);
         }
@@ -2243,6 +2272,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
             }
             Err(Balance(e)) => return Err(e),
         }
+        first_bytes(&mut m);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
         save_meta(repo, &m);
     }
@@ -2777,20 +2807,100 @@ pub fn rent_owed(m: &RepoMeta) -> u64 {
     rent_due(&pricing(), m.storage_bytes, m.rent_paid_to_ns, now_ns())
 }
 
-/// Settle rent on every tenant repo up to now. An owner who cannot cover it
+/// A repo that holds no bytes owes no rent, and the rent tick leaves it
+/// alone (`charge_rent_page`), its clock where it was. So the clock starts
+/// when the first bytes arrive: they are owed for from now, not from the
+/// last tick that moved it.
+fn first_bytes(m: &mut RepoMeta) {
+    if m.storage_bytes == 0 {
+        m.rent_paid_to_ns = m.rent_paid_to_ns.max(now_ns());
+    }
+}
+
+/// The repos one message of the rent tick settles. A repo is a record
+/// decoded, and for one that owes, an account and a record written: a
+/// few hundred thousand instructions, so a page is well inside a message
+/// whatever the table holds.
+pub const RENT_PAGE: usize = 500;
+
+/// Where the rent tick is in the table: the last repo it settled, kept
+/// between its messages. None between ticks.
+const RENT_CURSOR: &str = "tenancy:rent-cursor";
+
+thread_local! {
+    static RENT_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Settle rent on every tenant repo, a page a message (`RENT_PAGE`), with
+/// a message boundary between pages. Until 2026-12 one message decoded
+/// and rewrote every repo, every hour: past some hundred thousand repos,
+/// which cost their makers a creation fee each and nothing after, that
+/// message would have passed its instruction limit and trapped at every
+/// tick, and the funding after it with it. One tick at a time; a tick
+/// that ends early (a refused boundary, an upgrade) is taken up where it
+/// stopped by the next. Returns (repos charged, cycles collected).
+pub async fn charge_rent() -> (u32, u64) {
+    let Some(_tick) = crate::turn::Flag::take(&RENT_TICK) else { return (0, 0) };
+    let (mut charged, mut collected) = (0u32, 0u64);
+    loop {
+        let after: Option<String> = crate::kv::get_json(RENT_CURSOR);
+        let (next, c, got) = charge_rent_page(after.as_deref(), RENT_PAGE);
+        charged += c;
+        collected = collected.saturating_add(got);
+        match next {
+            Some(last) => crate::kv::set_json(RENT_CURSOR, &last),
+            None => {
+                crate::kv::remove(RENT_CURSOR);
+                break;
+            }
+        }
+        if crate::deploy::commit_point().await.is_err() {
+            break;
+        }
+    }
+    // A repo that fell behind, or caught up, has its push policy marked:
+    // the git side refuses its pushes, or takes them again.
+    crate::mirrors::flush_soon();
+    (charged, collected)
+}
+
+/// `charge_rent` in one message, for a table known to be small (tests).
+pub fn charge_rent_all() -> (u32, u64) {
+    let (mut after, mut charged, mut collected) = (None::<String>, 0u32, 0u64);
+    loop {
+        let (next, c, got) = charge_rent_page(after.as_deref(), RENT_PAGE);
+        charged += c;
+        collected = collected.saturating_add(got);
+        match next {
+            Some(last) => after = Some(last),
+            None => break,
+        }
+    }
+    crate::mirrors::flush_soon();
+    (charged, collected)
+}
+
+/// Settle rent on the repos after `after`, at most `limit`, up to now:
+/// the last one settled where there may be more, the repos charged and
+/// the cycles collected. An owner who cannot cover it
 /// pays what they have and the repo goes delinquent, and its rent clock
 /// moves only as far as that payment reaches: the rest stays owed, grows
 /// with the time the bytes are held, and is taken by the tick after a
 /// deposit, which clears the repo once it is paid in full. Until 2026-11
 /// the clock moved to now whatever was paid, so what a delinquent repo
-/// did not pay was forgiven, and any deposit cleared it. Returns (repos
-/// charged, cycles collected).
-pub fn charge_rent_all() -> (u32, u64) {
+/// did not pay was forgiven, and any deposit cleared it.
+///
+/// A repo that holds no bytes and is not behind owes nothing and has
+/// nothing to change: it is read and not written (`first_bytes` starts
+/// its clock). Until 2026-12 every repo's record was rewritten at every
+/// tick, to move a clock nothing was owed on.
+fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, u64) {
     let p = pricing();
     let now = now_ns();
     let mut charged = 0u32;
     let mut collected = 0u64;
-    for (name, mut m) in crate::records::repo_meta_all::<RepoMeta>() {
+    let (page, next) = crate::records::repo_meta_page::<RepoMeta>(after, limit);
+    for (name, mut m) in page {
         if exempt(&m) {
             // Keep the rent clock running, so an owner who stops being an
             // operator pays from then on, not back to the repo's creation.
@@ -2798,6 +2908,9 @@ pub fn charge_rent_all() -> (u32, u64) {
                 m.rent_paid_to_ns = now;
                 save_meta(&name, &m);
             }
+            continue;
+        }
+        if m.storage_bytes == 0 && !m.delinquent {
             continue;
         }
         let owner = m.owner.expect("non-exempt repo has an owner");
@@ -2834,10 +2947,7 @@ pub fn charge_rent_all() -> (u32, u64) {
     // Rent is for the bytes the git canister holds: it funds the git
     // canister.
     crate::funding::earn(collected);
-    // A repo that fell behind, or caught up, has its push policy marked:
-    // the git side refuses its pushes, or takes them again.
-    crate::mirrors::flush_soon();
-    (charged, collected)
+    (next, charged, collected)
 }
 
 /// Public view of a repo's tenancy state.
@@ -3402,6 +3512,76 @@ mod tests {
         mark_governed("t-handover", &op).unwrap();
         app_made_for("t-handover", alice);
         assert_eq!(app_handover_owed("t-handover"), None);
+    }
+
+    /// The rent tick in pages settles what one pass over the table did,
+    /// whatever the page: every repo once, in pages that end where the
+    /// next begins. And a repo with no bytes is read, not written: its
+    /// clock starts with its first bytes.
+    #[test]
+    fn the_rent_tick_in_pages_settles_every_repo_once() {
+        let owner = p(221);
+        let pr = pricing();
+        credit(&owner, 10 * pr.create_repo + 1_000_000_000_000);
+        let names: Vec<String> = (0..7).map(|i| format!("t-page-{i}")).collect();
+        for n in &names {
+            create_repo(n, &owner, false).unwrap();
+        }
+        // Three hold bytes, four hold none.
+        for n in &names[..3] {
+            charge_push(n, 1_000_000).unwrap();
+        }
+        let made = meta(&names[5]).unwrap().rent_paid_to_ns;
+        set_test_now(now_ns() + YEAR_NS as u64);
+        let due = rent_due(&pr, 1_000_000, meta(&names[0]).unwrap().rent_paid_to_ns, now_ns());
+        assert!(due > 0);
+        let before = balance(&owner);
+        // Pages of two.
+        let (mut after, mut pages, mut seen) = (None::<String>, 0, 0);
+        loop {
+            let (page, _) = crate::records::repo_meta_page::<RepoMeta>(after.as_deref(), 2);
+            seen += page.iter().filter(|(n, _)| names.contains(n)).count();
+            let (next, _, _) = charge_rent_page(after.as_deref(), 2);
+            pages += 1;
+            match next {
+                Some(last) => after = Some(last),
+                None => break,
+            }
+        }
+        assert!(pages >= 4 && seen == 7, "{pages} pages met {seen} of the seven");
+        assert_eq!(balance(&owner), before - 3 * due, "each repo with bytes charged once");
+        for n in &names[..3] {
+            assert_eq!(meta(n).unwrap().rent_paid_to_ns, now_ns());
+        }
+        assert_eq!(meta(&names[5]).unwrap().rent_paid_to_ns, made, "a repo with no bytes is not written");
+        // Its first bytes start its clock: a year held empty is owed nothing.
+        charge_push(&names[5], 1_000_000).unwrap();
+        assert_eq!(meta(&names[5]).unwrap().rent_paid_to_ns, now_ns());
+        let before = balance(&owner);
+        charge_rent_all();
+        assert_eq!(balance(&owner), before, "nothing is owed yet, by any of them");
+    }
+
+    /// A label's holder is read off the index, which the first ask fills
+    /// with the repos made before it; a repo made since is in it from its
+    /// first record.
+    #[test]
+    fn a_labels_holder_is_read_off_the_index() {
+        let owner = p(222);
+        credit(&owner, 10 * pricing().create_repo);
+        create_repo("t-label-old", &owner, false).unwrap();
+        let old = meta("t-label-old").unwrap().label.unwrap();
+        // As a canister upgraded to the index has it: the repo, no entry.
+        crate::kv::remove(&label_key(&old));
+        crate::kv::remove(LABELS_INDEXED);
+        assert_eq!(label_holder(&old).as_deref(), Some("t-label-old"), "indexed by the first ask");
+        assert!(crate::kv::get_json::<bool>(LABELS_INDEXED).is_some());
+        create_repo("t-label-new", &owner, false).unwrap();
+        let new = meta("t-label-new").unwrap().label.unwrap();
+        assert_eq!(crate::kv::get_json::<String>(&label_key(&new)).as_deref(), Some("t-label-new"));
+        assert_eq!(label_holder(&new).as_deref(), Some("t-label-new"));
+        assert_eq!(label_holder("no-such-label"), None);
+        assert!(create_repo("t-label-new", &owner, false).is_err());
     }
 
     #[test]

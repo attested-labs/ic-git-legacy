@@ -30,7 +30,7 @@
 use crate::store::{self, ObjectType, Oid};
 use candid::{CandidType, Principal};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The longest title, in bytes.
 pub const MAX_TITLE: usize = 200;
@@ -52,14 +52,7 @@ pub const PUSH_WALK: usize = 2_000;
 /// Commits `open` loads at most to see that the head is not in the base
 /// already, and a read to say whether it is.
 pub const READ_WALK: usize = 2_000;
-/// The most bytes of stored commits one such walk reads, the commit that
-/// passes it included. A commit's stored value is read whole to reach its
-/// parent lines (the store has no read of part of a value), and one may
-/// be as large as an object goes (64 MiB of message): 2,000 of ordinary
-/// size are under a megabyte, and 2,000 of the largest would be more
-/// than a message can read. The push's look runs after its charge,
-/// unmetered, so this bounds it whatever the commits hold.
-pub const WALK_BYTES: u64 = 64 << 20;
+pub use crate::graph::WALK_BYTES;
 
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum PullState {
@@ -218,7 +211,22 @@ impl Reach {
             self.commits -= 1;
             let stored = store::get_object_stored(at);
             self.bytes += stored.as_ref().map_or(0, |s| s.zlib().len() as u64);
-            let parents = stored.filter(|s| s.object_type == ObjectType::Commit).and_then(|s| s.parents()).unwrap_or_default();
+            // A commit's parent lines count as its stored bytes do, and
+            // none is read past the bound: a commit of a megabyte of them
+            // is a few kilobytes of store.
+            let (mut lines, mut within) = (0u64, crate::graph::within(WALK_BYTES.saturating_sub(self.bytes)));
+            let read = stored.filter(|s| s.object_type == ObjectType::Commit).map(|s| {
+                s.parents_metered(usize::MAX, &mut |n| {
+                    lines += n as u64;
+                    within(n)
+                })
+            });
+            self.bytes += lines;
+            let parents = match read {
+                Some(Err(_)) => return None,
+                Some(Ok(parents)) => parents.unwrap_or_default(),
+                None => Vec::new(),
+            };
             self.parents.insert(*at, parents);
         }
         self.parents.get(at).map(Vec::as_slice)
@@ -233,20 +241,18 @@ impl Reach {
 /// read through) rather than at a bound.
 fn reached(from: Oid, targets: &BTreeSet<Oid>, reach: &mut Reach) -> (BTreeSet<Oid>, bool) {
     let mut found = BTreeSet::new();
-    let mut queue: VecDeque<Oid> = [from].into();
-    let mut seen: BTreeSet<Oid> = BTreeSet::new();
-    while let Some(at) = queue.pop_front() {
+    // The walk reads through `reach`, which keeps each commit's parents
+    // for the walks from the push's other bases.
+    let mut walk = crate::graph::Ancestors::stored([from], false);
+    while let Some(at) = walk.next() {
         if targets.contains(&at) {
             found.insert(at);
         }
         if found.len() == targets.len() {
             return (found, true);
         }
-        if !seen.insert(at) {
-            continue;
-        }
         match reach.parents_of(&at) {
-            Some(parents) => queue.extend(parents.iter().copied()),
+            Some(parents) => walk.queue(parents.iter().copied()),
             None => return (found, false),
         }
     }
