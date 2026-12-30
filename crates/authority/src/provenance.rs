@@ -58,12 +58,12 @@ pub async fn tip_record(repo: &str) -> Result<Record, String> {
 /// asks: a balance that covers the publish before anything is asked for,
 /// and the bytes carried once they are here, not refunded.
 async fn resolve(repo: &str, kind: RecordKind) -> Result<Record, String> {
-    crate::tenancy::covers_action(repo, crate::tenancy::pricing().evm_action, "registry publish")?;
+    let payer = crate::tenancy::covers_action(repo, crate::tenancy::pricing().evm_action, "registry publish")?;
     let attested = crate::to_git::record_artifact(repo, kind.clone())
         .await
         .map_err(|f| format!("the git side did not answer ({f}); nothing was charged, ask again"))??;
     let carried = attested.artifact.blob.len() + attested.artifact.proof.iter().map(Vec::len).sum::<usize>();
-    crate::tenancy::charge_carried(repo, carried as u64, "record artifact")?;
+    crate::tenancy::charge_carried(payer, carried as u64, "record artifact")?;
     checked(repo, &kind, attested)
 }
 

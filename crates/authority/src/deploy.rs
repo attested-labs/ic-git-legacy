@@ -1111,11 +1111,11 @@ fn is_current(repo: &str, st: &DeployStatus) -> bool {
 /// fails before its broadcast and is refunded whole, had 32 MiB staged
 /// and carried on every call.
 pub async fn release_job(repo: &str) -> Result<(Oid, Job), String> {
-    crate::tenancy::covers_action(repo, price_now(repo), "deploy")?;
+    let payer = crate::tenancy::covers_action(repo, price_now(repo), "deploy")?;
     let r = crate::to_git::release_job(repo)
         .await
         .map_err(|f| format!("the git side did not answer ({f}); nothing was charged, ask again"))??;
-    crate::tenancy::charge_carried(repo, carried(&r.job), "deploy job")?;
+    crate::tenancy::charge_carried(payer, carried(&r.job), "deploy job")?;
     Ok((parse_oid(&r.commit)?, r.job))
 }
 
@@ -1332,14 +1332,27 @@ mod tests {
         // A balance short of what was carried: what it has is taken, and
         // the action is refused.
         let have = crate::tenancy::balance(&owner);
-        let e = crate::tenancy::charge_carried(repo, have / pr.push_per_byte + 1, "deploy job").unwrap_err();
+        let e = crate::tenancy::charge_carried(Some(owner), have / pr.push_per_byte + 1, "deploy job").unwrap_err();
         assert!(e.contains("carried from the git side") && e.contains("were taken"), "{e}");
         assert_eq!(crate::tenancy::balance(&owner), 0);
 
         // An operator's repo pays for neither.
         crate::tenancy::test_repo("freejob");
-        assert_eq!(crate::tenancy::covers_action("freejob", u64::MAX, "deploy"), Ok(()));
-        assert_eq!(crate::tenancy::charge_carried("freejob", u64::MAX, "deploy job"), Ok(()));
+        assert_eq!(crate::tenancy::covers_action("freejob", u64::MAX, "deploy"), Ok(None));
+        assert_eq!(crate::tenancy::charge_carried(None, u64::MAX, "deploy job"), Ok(()));
+
+        // The payer is the owner when the job was asked for: a repo that
+        // changed hands while the git side answered leaves its new owner's
+        // balance alone.
+        let next = Principal::from_slice(&[74; 8]);
+        crate::tenancy::credit(&owner, pr.ic_deploy);
+        crate::tenancy::credit(&next, pr.ic_deploy);
+        let payer = crate::tenancy::covers_action(repo, pr.ic_deploy, "deploy").unwrap();
+        assert_eq!(payer, Some(owner));
+        block_on(crate::tenancy::transfer_repo(repo, &owner, false, next)).unwrap();
+        crate::tenancy::charge_carried(payer, 1000, "deploy job").unwrap();
+        assert_eq!(crate::tenancy::balance(&next), pr.ic_deploy, "the new owner paid nothing");
+        assert_eq!(crate::tenancy::balance(&owner), pr.ic_deploy - pr.push_per_byte * 1000);
     }
 
     /// A configured repo requiring one vote, its owner, and two commits
