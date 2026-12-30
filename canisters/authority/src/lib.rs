@@ -1616,6 +1616,75 @@ mod tests {
         assert_eq!(ingress::stale(did, RULES), Vec::<String>::new());
     }
 
+    /// The methods the Rust exports and `authority.did` leaves out on purpose,
+    /// each with its reason. None today: every method is in the file.
+    const HIDDEN: &[&str] = &[];
+
+    /// `authority.did` is written by hand, and it is what dfx, tools/governor.sh,
+    /// the console and a wallet encode with: it says what the Rust says,
+    /// method for method and type for type. Until 2026-12 only its method
+    /// names were held to anything (the ingress rules, above), so a type
+    /// changed in the Rust and not in the file passed.
+    #[test]
+    fn the_did_is_the_service() {
+        let drift = did_drift(include_str!("../authority.did"), &super::__export_service(), HIDDEN);
+        assert_eq!(drift, Vec::<String>::new(), "canisters/authority/authority.did is not what the Rust exports");
+    }
+
+    /// Where the service the Rust exports and the committed `.did` part:
+    /// a method one side has and the other has not, a method whose type
+    /// is not the same on both, the init argument. `hidden` names the
+    /// methods the Rust exports and the `.did` leaves out on purpose;
+    /// one that is listed there and is not such a method is reported
+    /// too, so the list cannot go stale. The types are compared as
+    /// candid compares them (candid::types::subtype::equal, what
+    /// candid_parser's service_equal runs), each method by itself so
+    /// that every difference is named, not the first alone.
+    fn did_drift(did: &str, rust: &str, hidden: &[&str]) -> Vec<String> {
+        use candid::types::{subtype::equal, Type, TypeInner};
+        use candid_parser::utils::CandidSource;
+        use std::collections::{BTreeMap, HashSet};
+        let (mut env, theirs) = CandidSource::Text(did).load().expect("the .did parses");
+        let (env2, ours) = CandidSource::Text(rust).load().expect("the export parses");
+        let theirs = theirs.expect("the .did has a service");
+        let ours = env.merge_type(env2, ours.expect("the export has a service"));
+        let split = |t: &Type| match env.trace_type(t).expect("a service").as_ref() {
+            TypeInner::Class(args, service) => (args.clone(), service.clone()),
+            _ => (Vec::new(), t.clone()),
+        };
+        let methods = |t: &Type| env.as_service(t).expect("a service").iter().cloned().collect::<BTreeMap<String, Type>>();
+        let ((init_did, service_did), (init_rust, service_rust)) = (split(&theirs), split(&ours));
+        let (in_did, in_rust) = (methods(&service_did), methods(&service_rust));
+        let same = |a: &Type, b: &Type| equal(&mut HashSet::new(), &env, a, b);
+        let mut out = Vec::new();
+        if init_did.len() != init_rust.len() || init_did.iter().zip(&init_rust).any(|(a, b)| same(a, b).is_err()) {
+            out.push(format!("init: the .did takes ({}), the Rust ({})", list(&init_did), list(&init_rust)));
+        }
+        for (name, t) in &in_rust {
+            match in_did.get(name) {
+                Some(_) if hidden.contains(&name.as_str()) => out.push(format!("{name}: listed as hidden, and in the .did")),
+                Some(d) => {
+                    if let Err(e) = same(d, t) {
+                        out.push(format!("{name}: the .did says {d}, the Rust {t} ({e})"));
+                    }
+                }
+                None if hidden.contains(&name.as_str()) => {}
+                None => out.push(format!("{name}: in the Rust, not in the .did")),
+            }
+        }
+        for name in in_did.keys().filter(|n| !in_rust.contains_key(*n)) {
+            out.push(format!("{name}: in the .did, not in the Rust"));
+        }
+        for name in hidden.iter().filter(|n| !in_rust.contains_key(**n)) {
+            out.push(format!("{name}: listed as hidden, not in the Rust"));
+        }
+        out
+    }
+
+    fn list(types: &[candid::types::Type]) -> String {
+        types.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")
+    }
+
     /// A query that reads more than one record has the guard that keeps
     /// it from running as an update.
     #[test]

@@ -28,3 +28,9 @@ ic-certification = "4.0.1"
 sha2 = "0.10"
 # A blob's id is checked as git checks it, refusing a detected collision.
 sha1-checked = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+# The service the Rust exports is checked against the committed .did
+# (the_did_is_the_service). Tests only: nothing of it is in the module.
+# It asks for the candid the lock already names (0.10.42).
+candid_parser = "0.4.4"
