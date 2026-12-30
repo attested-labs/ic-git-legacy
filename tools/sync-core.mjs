@@ -18,10 +18,11 @@
 //     block: check E's walk. Until 2026-12 it was pasted in by hand and
 //     held to the core's by tools/loader-test.mjs alone.
 // It also copies extension/content.js, the content script both extensions
-// share, and extension/site-hosts.js, which both workers load, to
-// extension-firefox/.
-// Edits go to core/verifier.js, extension/content.js and
-// extension/site-hosts.js, and are synced
+// share, and extension/site-hosts.js and extension/shared.js, which both
+// workers load, to extension-firefox/. Until 2026-12 what is in shared.js
+// was written out in each background.js, and the two had drifted.
+// Edits go to core/verifier.js, extension/content.js,
+// extension/site-hosts.js and extension/shared.js, and are synced
 // from here; core/bls12-381.js is regenerated, never edited.
 //
 // The core is also a package other projects carry a copy of (ic-vote's
@@ -94,6 +95,7 @@ whole('extension/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/content.js', readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8'));
 whole('extension-firefox/site-hosts.js', readFileSync(new URL('../extension/site-hosts.js', import.meta.url), 'utf8'));
+whole('extension-firefox/shared.js', readFileSync(new URL('../extension/shared.js', import.meta.url), 'utf8'));
 const stale = copies.filter(c => c.now !== c.want);
 
 // --- the release list (core/RELEASES) ---

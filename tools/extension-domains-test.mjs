@@ -75,10 +75,12 @@ const upgraded = (rules, url, type) => rules.some(r => r.action.type === 'upgrad
 for (const pkg of ['extension', 'extension-firefox']) {
   const manifest = JSON.parse(read('../' + pkg + '/manifest.json'));
   const rules = JSON.parse(read('../' + pkg + '/rules.json'));
-  const worker = read('../' + pkg + '/background.js');
-  assert.match(worker, /Object\.entries\(Verifier\.DEFAULTS\.domains\)/, pkg + '/background.js does not read the core\'s domains');
+  // The worker: what both share (shared.js), then its own.
+  const worker = read('../' + pkg + '/shared.js') + read('../' + pkg + '/background.js');
+  assert.match(read('../' + pkg + '/shared.js'), /Object\.entries\(Verifier\.DEFAULTS\.domains\)/, pkg + '/shared.js does not read the core\'s domains');
+  assert.doesNotMatch(read('../' + pkg + '/background.js'), /Object\.entries\(Verifier\.DEFAULTS\.domains\)/, pkg + '/background.js reads the domains itself, not from shared.js');
   for (const [d] of DOMAINS) {
-    assert.ok(!worker.includes(d), pkg + '/background.js names ' + d + ' itself');
+    assert.ok(!worker.includes(d), pkg + '/shared.js or background.js names ' + d + ' itself');
     assert.ok(manifest.host_permissions.includes('https://' + d + '/*'), pkg + ': no host permission for ' + d);
     for (const cs of manifest.content_scripts) assert.ok(cs.matches.includes('https://' + d + '/*'), pkg + ': ' + cs.js + ' does not run at ' + d);
 
@@ -116,7 +118,7 @@ for (const pkg of ['extension', 'extension-firefox']) {
   // depth, and only those names.
   assert.match(read('../' + pkg + '/site-hosts.js'), /Verifier\.DEFAULTS\.zones/, pkg + '/site-hosts.js does not read the core\'s zones');
   for (const z of ZONES) {
-    assert.ok(!worker.includes(z), pkg + '/background.js names ' + z + ' itself');
+    assert.ok(!worker.includes(z), pkg + '/shared.js or background.js names ' + z + ' itself');
     assert.ok(manifest.host_permissions.includes('https://*.' + z + '/*'), pkg + ': no host permission for the names under ' + z);
     for (const cs of manifest.content_scripts) assert.ok(cs.matches.includes('https://*.' + z + '/*'), pkg + ': ' + cs.js + ' does not run at the names under ' + z);
     for (const n of ['app.' + z, 'a.b.' + z, 'x--y.' + z]) {
@@ -206,11 +208,11 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
 {
   const run = (file, end, names) => {
     const src = read(file);
-    const a = src.indexOf('const HOSTS'), b = src.indexOf(end);
+    const a = src.indexOf('const { HOSTS'), b = src.indexOf(end);
     assert.ok(a >= 0 && b > a, file + ': the definitions');
-    // After site-hosts.js, which both workers load first; it knows no site
-    // host here.
-    return new Function('Verifier', 'chrome', 'browser', read('../extension/site-hosts.js') + '\n' + src.slice(a, b) + '\nreturn { ' + names.join(', ') + ' };')(Verifier, {}, { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} }, storage: { local: { get: async () => ({}), set: async () => {} } } });
+    // After site-hosts.js and shared.js, which both workers load first;
+    // site-hosts.js knows no site host here.
+    return new Function('Verifier', 'chrome', 'browser', read('../extension/site-hosts.js') + '\n' + read('../extension/shared.js') + '\n' + src.slice(a, b) + '\nreturn { ' + names.join(', ') + ' };')(Verifier, {}, { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} }, storage: { local: { get: async () => ({}), set: async () => {} } } });
   };
   const chrome = run('../extension/background.js', '// Session rule ids: one per page', ['siteOf', 'entryRegex']);
   const firefox = run('../extension-firefox/background.js', '// --- state', ['siteOf', 'FILTER']);

@@ -15,8 +15,8 @@ const repo = new URL('../', import.meta.url).pathname;
 const dir = mkdtempSync(join(tmpdir(), 'core-releases-'));
 const FILES = ['tools/sync-core.mjs', 'core/verifier.js', 'core/bls12-381.js', 'core/RELEASES', 'loader/index.html',
   'browser/index.html', 'tools/verify.mjs',
-  'extension/verifier.js', 'extension/bls12-381.js', 'extension/content.js', 'extension/site-hosts.js',
-  'extension-firefox/verifier.js', 'extension-firefox/bls12-381.js', 'extension-firefox/content.js', 'extension-firefox/site-hosts.js'];
+  'extension/verifier.js', 'extension/bls12-381.js', 'extension/content.js', 'extension/site-hosts.js', 'extension/shared.js',
+  'extension-firefox/verifier.js', 'extension-firefox/bls12-381.js', 'extension-firefox/content.js', 'extension-firefox/site-hosts.js', 'extension-firefox/shared.js'];
 for (const f of FILES) { mkdirSync(join(dir, f, '..'), { recursive: true }); cpSync(join(repo, f), join(dir, f)); }
 const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 git('init', '-q', '-b', 'main');

@@ -411,15 +411,16 @@ await step('reading the known hosts again forgets one the git canister no longer
   assert.ok(api.dynamic.length > 0 && api.dynamic.every(r => !JSON.stringify(r).includes(ID)), 'its rules are still there');
 });
 
-// Each worker's definitions, after site-hosts.js, knowing ID as a site host.
+// Each worker's definitions, after site-hosts.js and shared.js, knowing ID
+// as a site host.
 const worker = (file, end, names) => {
   const src = read(file);
-  const a = src.indexOf('const HOSTS'), b = src.indexOf(end);
+  const a = src.indexOf('const { HOSTS'), b = src.indexOf(end);
   assert.ok(a >= 0 && b > a, file + ': the definitions');
   const stub = { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } },
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
     storage: { local: { get: async () => ({ siteHosts: { [ID]: { repo: 'web', since: 1 } } }), set: async () => {} } } };
-  return new Function('Verifier', 'chrome', 'browser', read('extension/site-hosts.js') + '\n' + src.slice(a, b) + '\nreturn { SiteHosts, ' + names.join(', ') + ' };')(Verifier, stub, stub);
+  return new Function('Verifier', 'chrome', 'browser', read('extension/site-hosts.js') + '\n' + read('extension/shared.js') + '\n' + src.slice(a, b) + '\nreturn { SiteHosts, ' + names.join(', ') + ' };')(Verifier, stub, stub);
 };
 await step('Chrome: a known site host\'s root is its site\'s entrypoint, an origin of its own, checked where it is', async () => {
   const w = worker('extension/background.js', '// Session rule ids: one per page', ['siteOf', 'siteUrl', 'entryRegex', 'isSiteHost', 'own', 'keyOf', 'siteKey']);
@@ -450,7 +451,7 @@ await step('Chrome: the pinned policy at a site host carries no sandbox and is a
   const src = read('extension/background.js');
   assert.match(src, /action: isSiteHost\(host\) \? csp\('append', policy\) : csp\('set', sandboxed\(policy\)\)/);
   assert.match(src, /options: \(\) => \(\{ provider: twoRpcs, providerOnly: true, providerName: 'two RPCs' \}\)/);
-  assert.match(src, /importScripts\('bls12-381\.js', 'verifier\.js', 'site-hosts\.js'\)/);
+  assert.match(src, /importScripts\('bls12-381\.js', 'verifier\.js', 'site-hosts\.js', 'shared\.js'\)/);
   assert.match(src, /chrome\.webRequest\.onHeadersReceived\.addListener\(d => \{[\s\S]*?\}, \{ urls: \['https:\/\/\*\.icp0\.io\/\*'\], types: \['main_frame'\] \}, \['responseHeaders'\]\);/);
 });
 
@@ -482,7 +483,7 @@ await step('Firefox: the claims listener is the first header listener, so its st
   assert.match(src, /options: \(\) => \(\{ provider: twoRpcs, providerOnly: true, providerName: 'two RPCs' \}\)/, 'a site host is read without the two endpoints');
 });
 
-await step('the manifests: Chrome asks for icp0.io, webRequest and scripting, Firefox for scripting; both load site-hosts.js before the worker', async () => {
+await step('the manifests: Chrome asks for icp0.io, webRequest and scripting, Firefox for scripting; both load site-hosts.js, then shared.js, before the worker', async () => {
   const c = JSON.parse(read('extension/manifest.json'));
   for (const p of ['webRequest', 'scripting', 'declarativeNetRequest', 'browsingData', 'storage']) assert.ok(c.permissions.includes(p), 'Chrome: ' + p);
   assert.ok(c.host_permissions.includes('https://*.icp0.io/*'));
@@ -491,8 +492,9 @@ await step('the manifests: Chrome asks for icp0.io, webRequest and scripting, Fi
   assert.ok(f.permissions.includes('scripting'));
   assert.ok(f.host_permissions.includes('https://*.icp0.io/*'));
   const s = f.background.scripts;
-  assert.ok(s.indexOf('verifier.js') < s.indexOf('site-hosts.js') && s.indexOf('site-hosts.js') < s.indexOf('background.js'), s.join(', '));
+  assert.deepEqual(s, ['bls12-381.js', 'verifier.js', 'site-hosts.js', 'shared.js', 'background.js']);
   assert.equal(read('extension-firefox/site-hosts.js'), read('extension/site-hosts.js'), 'the two copies differ: node tools/sync-core.mjs');
+  assert.equal(read('extension-firefox/shared.js'), read('extension/shared.js'), 'the two copies differ: node tools/sync-core.mjs');
   assert.equal(c.version, f.version);
 });
 

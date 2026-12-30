@@ -160,9 +160,9 @@ const lastBadge = (log, tabId) => {
 };
 const load = (file, names, store = {}, extra = {}) => {
   const log = [];
-  // Each worker loads site-hosts.js first (Chrome's importScripts, the
-  // Firefox manifest's background scripts).
-  const src = read(file.replace(/[^/]+$/, 'site-hosts.js')) + '\n' + read(file);
+  // Each worker loads site-hosts.js and then shared.js first (Chrome's
+  // importScripts, the Firefox manifest's background scripts).
+  const src = read(file.replace(/[^/]+$/, 'site-hosts.js')) + '\n' + read(file.replace(/[^/]+$/, 'shared.js')) + '\n' + read(file);
   const ret = '\nreturn { ' + names.map(n => n + ': typeof ' + n + ' === "undefined" ? undefined : ' + n).join(', ') + ' };';
   const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log, store, extra), api(log, store, extra), () => {});
   return { w, log, store };
@@ -843,6 +843,125 @@ await stepAsync('Chrome: a name that becomes a site\'s, or another\'s, has the p
   store.sites[w.keyOf(SITE_HOST, 'web')] = { host: SITE_HOST, repo: 'web', path: '', ruleId: 100, status: 'verified' };
   await w.nameAt(NAME, true);
   assert.ok(store.sites[w.keyOf(SITE_HOST, 'web')], 'a name that is whose it was forgets its site\'s pages');
+});
+
+// --- one copy (shared.js) ---
+// What the two workers do alike was written out in each until 2026-12, and
+// had drifted in two places; the next three steps hold each to the
+// behaviour chosen, and the fourth holds the one copy.
+
+await stepAsync('Firefox: a name that becomes a site\'s, or another\'s, has the pages kept for those sites forgotten, as in Chrome, and its origin cleared once', async () => {
+  const ZONE = Verifier.DEFAULTS.zones[0], NAME = 'app.' + ZONE;
+  const store = {};
+  const { w, log } = hosted('extension-firefox/background.js', ['nameAt', 'keyOf', 'SiteHosts', 'Verifier'], 'web', false, store);
+  await w.SiteHosts.ready;
+  store.sites = { [w.keyOf(SITE_HOST, 'web')]: { host: SITE_HOST, repo: 'web', path: '', status: 'verified' }, [w.keyOf(SITE_HOST, 'web', 'earn/')]: { host: SITE_HOST, repo: 'web', path: 'earn/', status: 'verified' },
+    [w.keyOf(git, 'kept')]: { host: git, repo: 'kept', path: '', status: 'verified' } };
+  w.Verifier.siteAtDomain = async () => ({ ok: true, unread: false, repo: 'web', siteHost: SITE_HOST, checks: [] });
+  log.length = 0;
+  await w.nameAt(NAME);
+  assert.deepEqual(Object.keys(store.sites), [w.keyOf(git, 'kept')], 'the pages kept for the site stay');
+  const cleared = log.filter(([p]) => p === 'api.browsingData.remove').map(([, a]) => JSON.stringify(a[0]));
+  assert.ok(cleared.some(c => c.includes(NAME)), 'the name\'s origin was not cleared: ' + cleared);
+  // Asked again with the same answer: nothing is forgotten.
+  store.sites[w.keyOf(SITE_HOST, 'web')] = { host: SITE_HOST, repo: 'web', path: '', status: 'verified' };
+  await w.nameAt(NAME, true);
+  assert.ok(store.sites[w.keyOf(SITE_HOST, 'web')], 'a name that is whose it was forgets its site\'s pages');
+  // It is no site's any more: what was kept for the site it was goes.
+  w.Verifier.siteAtDomain = async () => ({ ok: false, unread: false, repo: null, siteHost: null, checks: [{ id: 'Z1', ok: false, label: 'the git canister names the site', detail: 'no site holds it' }] });
+  await w.nameAt(NAME, true);
+  assert.deepEqual(Object.keys(store.sites), [w.keyOf(git, 'kept')]);
+});
+
+await stepAsync('Firefox: when a pinned domain\'s repo is found at a site host, every page kept for the repo is forgotten, as in Chrome', async () => {
+  const store = { sites: {} };
+  const local = { clearedDomains: Object.keys(Verifier.DEFAULTS.domains) };
+  const { w } = load('extension-firefox/background.js', ['resolveRepo', 'settled', 'keyOf', 'siteOf', 'SiteHosts'], store, {
+    'api.storage.local.get': k => (k in local ? { [k]: structuredClone(local[k]) } : {}),
+    'api.storage.local.set': o => { Object.assign(local, structuredClone(o)); },
+    'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [], 'api.tabs.query': () => [],
+  });
+  await w.SiteHosts.ready;
+  const g = Verifier.DEFAULTS.git;
+  store.sites[w.keyOf(g, PINNED_REPO)] = { host: g, repo: PINNED_REPO, path: '' };
+  store.sites[w.keyOf(g, PINNED_REPO, 'earn/')] = { host: g, repo: PINNED_REPO, path: 'earn/' };
+  store.sites[w.keyOf(g, 'other')] = { host: g, repo: 'other', path: '' };
+  Verifier.siteHostOf = async () => SITE_HOST;
+  Verifier.readSiteHost = async () => ({ siteHost: true, repo: PINNED_REPO, commit: 'c'.repeat(40), controllers: [g], checks: [] });
+  try {
+    await w.resolveRepo(PINNED_REPO, true);
+    assert.equal(w.SiteHosts.hostFor(PINNED_REPO), SITE_HOST);
+    assert.deepEqual(Object.keys(store.sites), [w.keyOf(g, 'other')]);
+    assert.equal(w.siteOf('https://' + PINNED_DOMAIN + '/').host, SITE_HOST, 'the domain is not read at its site host');
+    // The same answer again forgets nothing; nor does a URL being settled.
+    store.sites[w.keyOf(SITE_HOST, PINNED_REPO)] = { host: SITE_HOST, repo: PINNED_REPO, path: '' };
+    await w.resolveRepo(PINNED_REPO, true);
+    await w.settled('https://' + PINNED_DOMAIN + '/x');
+    assert.ok(store.sites[w.keyOf(SITE_HOST, PINNED_REPO)]);
+  } finally { delete Verifier.siteHostOf; delete Verifier.readSiteHost; }
+});
+
+step('both: what a tab is told of a site passes on why a name is no site\'s, as Firefox\'s copy did, and nothing else of the site', () => {
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const { w } = load(file, ['summary']);
+    const site = { repo: 'r', commit: 'c'.repeat(40), checks: [{ id: 'R', ok: true }], via: 'two RPCs', policyError: null, backends: [], warning: '', text: 'the page', policy: 'p', hash: 'h', ruleId: 100 };
+    assert.deepEqual(w.summary(site, false), { repo: 'r', commit: 'c'.repeat(40), checks: site.checks, via: 'two RPCs', policyError: null, backends: [], warning: '', openAnyway: true }, file);
+    assert.equal(w.summary(site, true).openAnyway, false, file + ': "open anyway" at an origin of the site\'s own');
+    assert.equal(w.summary({ ...site, openAnyway: false }, false).openAnyway, false, file);
+    assert.equal(w.summary({ why: 'the git canister names the site: no site holds it' }, true).why, 'the git canister names the site: no site holds it', file);
+    assert.ok(!('why' in w.summary({ ...site, why: { toString: () => 'x' } }, false)), file + ': a why that is no text');
+  }
+});
+
+step('both: each worker takes what the two share from shared.js, and keeps no copy of its own', () => {
+  const Shared = ['HOSTS', 'isSiteHost', 'own', 'originOf', 'PINNED_DOMAINS', 'DOMAINS', 'hostOfDomain', 'RPCS', 'REFRESH_MINUTES', 'SITE_SANDBOX', 'sandboxed', 'twoRpcs',
+    'exclusive', 'load', 'save', 'PAGES', 'siteUrl', 'keyOf', 'siteOf', 'allowedKey', 'allowed', 'summary', 'shown', 'looks', 'answeredByWorker', 'checked',
+    'nameAt', 'resolveRepo', 'settled', 'clearOnce', 'clearAll', 'refresh', 'setup'];
+  assert.equal(read('extension-firefox/shared.js'), read('extension/shared.js'), 'the two copies differ: node tools/sync-core.mjs');
+  const exported = /\n  return \{([^}]*)\};\n\}\)\(\);\n$/.exec(read('extension/shared.js'));
+  assert.ok(exported, 'shared.js: what it gives was not found');
+  assert.deepEqual(exported[1].split(',').map(x => x.trim()).filter(Boolean).sort(), [...Shared].sort());
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const src = read(file);
+    for (const name of [...Shared, 'entryUrl', 'stateQueue']) {
+      assert.doesNotMatch(src, new RegExp('^(?:const|let|var|(?:async )?function) ' + name + '\\b', 'm'), file + ' defines ' + name + ' itself');
+    }
+    // Its own of what the shared upkeep needs, given once, as it starts.
+    assert.match(src, /\nShared\.setup\(\{ clearOrigin, clearWorkers, forgetSites, verifySite \}\);\n$/, file);
+    // The listeners and the alarm the two share are set in shared.js alone.
+    assert.doesNotMatch(src, /runtime\.onInstalled|runtime\.onStartup|alarms\./, file + ' sets a listener shared.js sets');
+    // And every check of a site goes through the one reading of the
+    // registry and the one judging of the backends.
+    assert.doesNotMatch(src, /Verifier\.verify\(/, file + ' calls the core\'s verify itself');
+  }
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const { log } = load(file, []);
+    const set = p => log.filter(([q]) => q === p).length;
+    assert.equal(set('api.runtime.onInstalled.addListener'), 2, file);
+    assert.equal(set('api.runtime.onStartup.addListener'), 2, file);
+    assert.equal(set('api.alarms.onAlarm.addListener'), 1, file);
+    assert.equal(set('api.alarms.get'), 1, file);
+  }
+});
+
+await stepAsync('both: the refresh asks again where each domain is served and checks each kept site\'s entrypoint, through the worker\'s own check', async () => {
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const g = Verifier.DEFAULTS.git;
+    const store = { sites: { [g + '/a']: { host: g, repo: 'a', path: '', ruleId: 100 }, [g + '/a\nx/']: { host: g, repo: 'a', path: 'x/', ruleId: 101 }, [g + '/b']: { host: g, repo: 'b', path: '', ruleId: 102 } } };
+    const { log } = load(file, [], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [], 'api.tabs.query': () => [] });
+    const alarm = log.find(([p]) => p === 'api.alarms.onAlarm.addListener')[1][0];
+    const asked = [], verified = [];
+    const was = { siteHostOf: Verifier.siteHostOf, verify: Verifier.verify };
+    Verifier.siteHostOf = async repo => { asked.push(repo); return null; };
+    Verifier.verify = async o => { verified.push(o.repo + ':' + (o.path || '')); return { verified: false, checks: [], host: o.host }; };
+    try {
+      assert.equal(await alarm({ name: 'another' }), undefined);
+      assert.deepEqual([asked, verified], [[], []], file + ': another alarm refreshed');
+      await alarm({ name: 'refresh' });
+      assert.deepEqual(asked, [...new Set(Object.values(Verifier.DEFAULTS.domains))], file);
+      assert.deepEqual(verified.sort(), ['a:', 'b:'], file + ': each entrypoint once, no other page');
+    } finally { Object.assign(Verifier, was); }
+  }
 });
 
 if (failed) { console.log('\n' + failed + ' failed'); process.exit(1); }
