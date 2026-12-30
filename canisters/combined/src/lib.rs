@@ -2076,8 +2076,9 @@ fn evm_get_registry() -> Option<String> {
 #[ic_cdk::update]
 async fn evm_registry_publish(repo: String) -> Result<evm::TxOutcome, String> {
     tenancy::can_admin(&repo, &caller(), operator())?;
-    // Resolve the record before charging: a publish that cannot happen costs
-    // nothing.
+    // Resolve the record before charging the publish: one that cannot
+    // happen costs the bytes its artifact carried across, and no more
+    // (provenance::resolve).
     evm::require_publish_target()?;
     let record = provenance::tip_record(&repo).await?;
     publish_checked(&repo, &record).await
