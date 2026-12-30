@@ -1095,7 +1095,9 @@ The kind is each entry's `<category>`; the actor, when there is one, its
 and outcomes (docs/GOVERNOR.md, "Following it") and the `ic-git#canister`
 record. Each feed keeps its newest 200 events; the records themselves are
 elsewhere (`get_deploy_history`, the registry, the governor's `log`), so
-a feed tells you to look, it is not what you check.
+a feed tells you to look, it is not what you check. A feed is served as
+at most 1.5 MB of Atom: one whose events, escaped, come to more (reasons
+and paths full of `&` or `"`) is served as its newest entries that fit.
 
 ## App canisters
 

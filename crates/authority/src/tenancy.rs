@@ -2070,6 +2070,17 @@ pub enum Vote {
     Object,
 }
 
+impl Vote {
+    /// The vote as the feed and the JSON API say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vote::Approve => "approve",
+            Vote::Reject => "reject",
+            Vote::Object => "object",
+        }
+    }
+}
+
 impl From<Vote> for Decision {
     fn from(v: Vote) -> Self {
         match v {

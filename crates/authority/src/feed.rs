@@ -26,6 +26,13 @@ use crate::tenancy::{self, Vote};
 
 /// The most events kept per feed.
 pub const MAX_EVENTS: usize = 200;
+/// The most bytes of Atom a feed is served as, under the 2 MiB a reply
+/// may be. A feed's stored events are under 600 KB at the worst, but an
+/// '&' or a '"' is five or six bytes once escaped, and a reason or a
+/// path may be all of them: a voter could fill a feed that no longer
+/// fitted a reply, and was then not served at all (audit 2026-12-21, a
+/// low). Such a feed is served as its newest entries that fit.
+pub const MAX_FEED_BYTES: usize = 1_500_000;
 /// How often ic-git asks the governor what changed.
 #[cfg_attr(test, allow(dead_code))]
 pub const GOVERNOR_POLL_SECS: u64 = 300;
@@ -173,14 +180,6 @@ fn count_text(approvals: u32, objections: u32, required: u32) -> String {
     }
 }
 
-fn decision_text(decision: Vote) -> &'static str {
-    match decision {
-        Vote::Approve => "approve",
-        Vote::Reject => "reject",
-        Vote::Object => "object",
-    }
-}
-
 /// `reason` as the ballot stores it (`tenancy::ballot_reason`): trimmed,
 /// and an empty one is none. The feed takes the caller's text, so without
 /// this a reason padded with whitespace -- accepted, since the 1 KB bound
@@ -254,9 +253,9 @@ pub fn ballot(repo: &str, who: &Principal, commit: &str, decision: Vote, reason:
     // that twice.
     let mut events = vec![new(
         "ballot",
-        format!("{} commit {}", decision_text(decision), short(commit)),
+        format!("{} commit {}", decision.as_str(), short(commit)),
         with_reason(
-            format!("{who} voted {} on {commit}: now {}", decision_text(decision), count_text(t.approvals, t.objections, t.required)),
+            format!("{who} voted {} on {commit}: now {}", decision.as_str(), count_text(t.approvals, t.objections, t.required)),
             reason,
         ),
         Some(commit.to_string()),
@@ -278,9 +277,9 @@ pub fn ballot(repo: &str, who: &Principal, commit: &str, decision: Vote, reason:
 pub fn policy_ballot(repo: &str, who: &Principal, change: &str, decision: Vote, reason: Option<&str>, t: &ic_multisig::Tally) {
     let mut events = vec![new(
         "policy",
-        format!("{} policy change: {change}", decision_text(decision)),
+        format!("{} policy change: {change}", decision.as_str()),
         with_reason(
-            format!("{who} voted {} on \"{change}\": now {}", decision_text(decision), count_text(t.approvals, t.objections, t.required)),
+            format!("{who} voted {} on \"{change}\": now {}", decision.as_str(), count_text(t.approvals, t.objections, t.required)),
             reason,
         ),
         Some(change.to_string()),
@@ -512,9 +511,9 @@ fn reconcile(m: &mut Mirror, open: &[GovProposal], pages: &[GovLogPage]) -> Vec<
             out.push(New {
                 at_ns: b.at_ns,
                 kind: "ballot",
-                title: format!("{} proposal {id}", decision_text(b.decision)),
+                title: format!("{} proposal {id}", b.decision.as_str()),
                 detail: with_reason(
-                    format!("{} voted {} on proposal {id} ({})", b.approver, decision_text(b.decision), change.describe()),
+                    format!("{} voted {} on proposal {id} ({})", b.approver, b.decision.as_str(), change.describe()),
                     b.reason.as_deref(),
                 ),
                 subject: Some(id.to_string()),
@@ -740,19 +739,25 @@ fn atom(feed: &Feed, events: &[Event], canister: &str, base: &str) -> String {
     ));
     s.push_str(&format!("  <updated>{}</updated>\n", rfc3339(updated)));
     s.push_str("  <author><name>ic-git</name></author>\n");
+    const END: &str = "</feed>\n";
     for e in events.iter().rev() {
-        s.push_str("  <entry>\n");
-        s.push_str(&format!("    <id>{}:{}</id>\n", esc(&id), e.seq));
-        s.push_str(&format!("    <title>{}</title>\n", esc(&e.title)));
-        s.push_str(&format!("    <updated>{}</updated>\n", rfc3339(e.at_ns)));
+        let mut entry = String::from("  <entry>\n");
+        entry.push_str(&format!("    <id>{}:{}</id>\n", esc(&id), e.seq));
+        entry.push_str(&format!("    <title>{}</title>\n", esc(&e.title)));
+        entry.push_str(&format!("    <updated>{}</updated>\n", rfc3339(e.at_ns)));
         if let Some(a) = &e.actor {
-            s.push_str(&format!("    <author><name>{}</name></author>\n", esc(a)));
+            entry.push_str(&format!("    <author><name>{}</name></author>\n", esc(a)));
         }
-        s.push_str(&format!("    <category term=\"{}\"/>\n", esc(&e.kind)));
-        s.push_str(&format!("    <content type=\"text\">{}</content>\n", esc(&e.detail)));
-        s.push_str("  </entry>\n");
+        entry.push_str(&format!("    <category term=\"{}\"/>\n", esc(&e.kind)));
+        entry.push_str(&format!("    <content type=\"text\">{}</content>\n", esc(&e.detail)));
+        entry.push_str("  </entry>\n");
+        // Newest first, so what does not fit is the oldest.
+        if s.len() + entry.len() + END.len() > MAX_FEED_BYTES {
+            break;
+        }
+        s.push_str(&entry);
     }
-    s.push_str("</feed>\n");
+    s.push_str(END);
     s
 }
 
@@ -830,6 +835,34 @@ mod tests {
     #[test]
     fn escapes_xml_and_drops_control_characters() {
         assert_eq!(esc("a<b>&\"c\"\u{1}d\n"), "a&lt;b&gt;&amp;&quot;c&quot; d\n");
+    }
+
+    /// A feed is served whole while it fits a reply, and as its newest
+    /// entries when its text, escaped, would not.
+    #[test]
+    fn a_feed_too_long_for_a_reply_is_served_as_its_newest_entries() {
+        let event = |seq: u64, fill: &str| Event {
+            seq,
+            at_ns: seq,
+            kind: "policy".into(),
+            title: format!("approve policy change: {}", fill.repeat(512)),
+            detail: format!("voted on \"{}\". Reason: {}", fill.repeat(512), fill.repeat(1024)),
+            subject: None,
+            actor: None,
+        };
+        let feed = Feed::Repo("feed-long".into());
+        let plain: Vec<Event> = (0..MAX_EVENTS as u64).map(|i| event(i, "a")).collect();
+        let whole = atom(&feed, &plain, "aaaaa-aa", "https://x");
+        assert_eq!(whole.matches("<entry>").count(), MAX_EVENTS, "the largest feed of plain text is served whole");
+        assert!(whole.len() < MAX_FEED_BYTES / 2);
+
+        let escaped: Vec<Event> = (0..MAX_EVENTS as u64).map(|i| event(i, "&")).collect();
+        let cut = atom(&feed, &escaped, "aaaaa-aa", "https://x");
+        let entries = cut.matches("<entry>").count();
+        assert!(cut.len() <= MAX_FEED_BYTES && entries < MAX_EVENTS && entries > MAX_EVENTS / 2, "{} bytes, {entries} entries", cut.len());
+        assert!(cut.ends_with("  </entry>\n</feed>\n"));
+        assert!(cut.contains(&format!(":{}</id>", MAX_EVENTS - 1)) && !cut.contains(":0</id>"), "the newest, not the oldest");
+        assert_eq!(cut.matches("</entry>").count(), entries, "whole entries only");
     }
 
     /// What `esc` writes is text XML 1.0 can carry: every character of it
