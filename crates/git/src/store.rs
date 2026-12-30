@@ -95,6 +95,12 @@ thread_local! {
         StableBTreeMap::init(crate::memory::get(crate::memory::MEM_TOKEN_INDEX)),
     );
 
+    /// oid -> its pack type code, for the objects shown whole
+    /// (`shown_whole`).
+    static WHOLE: RefCell<StableBTreeMap<Oid, u8, Memory>> = RefCell::new(
+        StableBTreeMap::init(crate::memory::get(crate::memory::MEM_WHOLE)),
+    );
+
 }
 
 // --- objects ----------------------------------------------------------------
@@ -506,6 +512,23 @@ pub fn get_object(oid: &Oid) -> Option<Vec<u8>> {
     canonical.extend_from_slice(header.as_bytes());
     canonical.extend_from_slice(&content);
     Some(canonical)
+}
+
+/// The type of an object shown whole: one a walk of some repo's refs
+/// read (pack::history_in), so everything it reaches is in the store. A
+/// ref is set only to a tip whose every object is there, and nothing is
+/// ever taken out of the store, so what was whole once is whole for
+/// good, whichever repo's ref showed it: the mark is of the store, not
+/// of a repo. A walk that asks what is there stops at one, with no read
+/// of its value. An object with no mark is not known to lack anything;
+/// it has not been walked since the marks began (2026-12).
+pub fn shown_whole(oid: &Oid) -> Option<ObjectType> {
+    WHOLE.with(|w| w.borrow().get(oid)).and_then(ObjectType::from_pack_code)
+}
+
+/// Mark `oid`, an object of this type that a ref reaches, shown whole.
+pub fn show_whole(oid: &Oid, object_type: ObjectType) {
+    WHOLE.with(|w| w.borrow_mut().insert(*oid, object_type as u8));
 }
 
 pub fn has_object(oid: &Oid) -> bool {

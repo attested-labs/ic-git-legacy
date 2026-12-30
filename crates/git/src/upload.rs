@@ -503,7 +503,7 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
             // push's check stops there, receive.rs `Walk::connected`).
             let tips: Vec<Oid> = store::list_refs(repo).into_iter().map(|(_, o)| o).chain(staged_tips(repo)).collect();
             let mut work = |n: usize| meter.work(n, 0);
-            let seen = pack::history_in(pack::Objects::STORE, &tips, &mut work)?.into_keys().collect();
+            let seen = pack::history_in(&tips, &mut work)?.into_keys().collect();
             Walk { queue: vec![tip], seen, ..Walk::default() }
         }
     };
@@ -523,7 +523,9 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
             walk.queue.push(oid);
             break;
         }
-        if walk.seen.contains(&oid) {
+        // What the walk has read, and what an earlier walk of some
+        // repo's refs showed whole (`store::shown_whole`).
+        if walk.seen.contains(&oid) || store::shown_whole(&oid).is_some() {
             continue;
         }
         if walk.seen.len() >= most {
