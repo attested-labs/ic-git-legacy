@@ -905,9 +905,20 @@ deltas) in batches of up to 1.8 MB, four requests at a time (`--jobs`),
 and an object too large for one request in parts. It then has the tip
 staged and runs `git push`. Run again after any failure, it sends only
 what is still missing. It waits when the owner's hourly allowance holds
-a charge back, and for up to an hour when the cover does not stretch to
-a request (`insufficient balance for push`); `--no-push` stops once the
+a charge back (for as long as the answer says, an hour at most at a
+time), and for up to an hour when the cover does not stretch to a
+request (`insufficient balance for push`); `--no-push` stops once the
 tip is staged.
+
+The token can be given in `IC_GIT_TOKEN` in place of the URL, which
+keeps it out of the tool's command line as `ps` shows it; either way
+`git push` is given the URL without it, and the token as an
+`Authorization` header for that URL in git's environment
+(`http.<url>.extraHeader`). An `http:` URL is taken only for this
+machine (`localhost`, a name under `.localhost`, `127.0.0.1`, `[::1]`):
+anywhere else the token would go in clear, and the tool refuses before
+it sends anything. What the canister or a gateway answers, and what git
+prints, is printed with its control characters escaped (`\u001b`).
 
 Every request is a receive-pack request (`POST /<repo>.git/git-receive-pack`)
 with no commands, so it is a push in all but moving a ref: the same
