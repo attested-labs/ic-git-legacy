@@ -5,7 +5,7 @@ onto the Internet Computer because someone ran `git push`, with no CI runner,
 no build server and no deploy key anywhere in the chain.
 
 ```
-git push  ->  ic-git canister  ->  deploy queue  ->  install_code  ->  app canister
+git push  ->  ic-git (git canister, authority)  ->  deploy queue  ->  install_code  ->  app canister
              (the git remote)     (reads app.wasm      (management
                                    from the commit)     canister)
 ```
@@ -18,7 +18,7 @@ push that is queued, held for votes, or failed is named as such, not
 credited. Its source and its compiled `app.wasm` are both in the pushed
 commit, so the repo browser shows exactly what was deployed.
 
-The ic-git canister id, its HTTP origin and the repo name are compiled into
+The git canister's id, its HTTP origin and the repo name are compiled into
 the module (`build.sh --git-canister --git-origin --repo`, read with `env!`
 in `lib.rs`), so a build for a local replica describes the local replica and
 a bare `cargo build` refuses rather than describing mainnet.
@@ -26,7 +26,7 @@ a bare `cargo build` refuses rather than describing mainnet.
 ## Run it
 
 ```sh
-demo/hello/setup.sh --network local                          # local replica
+tools/local-up.sh && demo/hello/setup.sh --network local     # local replica (after dfx start)
 demo/hello/setup.sh --network ic --identity <operator>       # mainnet
 ```
 

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Stand up the deploy-on-push demo: a repo on the ic-git canister, an app
-# canister of its own, and a `git push` that deploys into it.
+# Stand up the deploy-on-push demo: a repo on ic-git, an app canister of
+# its own, and a `git push` that deploys into it. ic-git is two canisters:
+# the authority takes the repo, the app canister and the deploy; the git
+# canister takes the push (locally, tools/local-up.sh installs both).
 #
 #   demo/hello/setup.sh [--network local|ic] [--identity NAME] [--repo NAME]
 #
 # Every step is idempotent, so a failed run can be repeated. The caller must
 # be an ic-git operator (see list_authorized) or a tenant with a funded
 # balance; an operator's repo is exempt from charges and its app canister is
-# created from the ic-git canister's own cycles.
+# created from the authority's own cycles.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -35,8 +37,8 @@ say() { printf '\n== %s\n' "$*"; }
 ok_text() { sed -n 's/.*Ok = "\([^"]*\)".*/\1/p'; }
 ok_principal() { sed -n 's/.*Ok = principal "\([^"]*\)".*/\1/p'; }
 
-git_id=$("${dfxc[@]}" id git)
-say "ic-git canister: $git_id (network $network)"
+git_id=$("${dfxc[@]}" id git_canister)
+say "ic-git: authority $("${dfxc[@]}" id authority), git canister $git_id (network $network)"
 
 # The `raw.` gateway is the one git talks to: the certifying gateway rejects
 # a dynamic smart-HTTP response (README, "Quick start").
@@ -56,7 +58,7 @@ wasm_sha=$(shasum -a 256 dist/app.wasm | cut -d' ' -f1)
 echo "app.wasm $(wc -c < dist/app.wasm) bytes, sha256 $wasm_sha"
 
 say "repo '$repo'"
-out=$("${dfxc[@]}" call git create_repo "(\"$repo\")" 2>&1 || true)
+out=$("${dfxc[@]}" call authority create_repo "(\"$repo\")" 2>&1 || true)
 case "$out" in
   *"Ok"*)            echo "created" ;;
   *"already exists"*) echo "already exists" ;;
@@ -64,10 +66,10 @@ case "$out" in
 esac
 
 say "app canister"
-info=$("${dfxc[@]}" call git get_repo_info "(\"$repo\")" 2>&1)
+info=$("${dfxc[@]}" call authority get_repo_info "(\"$repo\")" 2>&1)
 app=$(echo "$info" | sed -n 's/.*app_canister = opt principal "\([^"]*\)".*/\1/p')
 if [ -z "$app" ]; then
-  out=$("${dfxc[@]}" call git create_app_canister "(\"$repo\", $app_cycles : nat64)" 2>&1)
+  out=$("${dfxc[@]}" call authority create_app_canister "(\"$repo\", $app_cycles : nat64)" 2>&1)
   app=$(echo "$out" | ok_principal)
   [ -n "$app" ] || { echo "create_app_canister failed: $out" >&2; exit 1; }
   echo "created $app"
@@ -76,11 +78,11 @@ else
 fi
 
 say "point the deploy at it"
-"${dfxc[@]}" call git set_wasm_deploy "(\"$repo\", \"app\", \"app.wasm\")" >/dev/null
+"${dfxc[@]}" call authority set_wasm_deploy "(\"$repo\", \"app\", \"app.wasm\")" >/dev/null
 echo "app.wasm in the pushed commit -> $app"
 
 say "push token"
-token=$("${dfxc[@]}" call git create_push_token "(\"$repo\", null, null)" 2>&1 | ok_text)
+token=$("${dfxc[@]}" call git_canister create_push_token "(\"$repo\", null, null)" 2>&1 | ok_text)
 [ -n "$token" ] || { echo "create_push_token failed" >&2; exit 1; }
 echo "minted"
 
@@ -115,7 +117,7 @@ say "deploy"
 # run's result would otherwise pass while this push is still queued.
 deployed=0
 for _ in $(seq 1 30); do
-  st=$("${dfxc[@]}" call git get_deploy_status "(\"$repo\")" 2>&1 || true)
+  st=$("${dfxc[@]}" call authority get_deploy_status "(\"$repo\")" 2>&1 || true)
   case "$st" in
     *"commit = \"$commit\""*"ok = true"*|*"ok = true"*"commit = \"$commit\""*)
       echo "$st" | sed -n 's/.*message = "\([^"]*\)".*/deployed: \1/p'
