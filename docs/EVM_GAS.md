@@ -120,7 +120,7 @@ signature and the outcalls. `evm_gas` is retired.
    it did under the threshold: it is the chain's own state, which the
    odd provider shares, so one provider timing out does not leave the
    nonce taken by a transaction no node holds.
-   A nonce too low is not such a refusal, agreed or not: it says a transaction of the address holds the nonce, and the address has one signer, so it may be this one (every replica of the RPC canister's subnet posts the transaction to each provider, and where the first is mined before the rest arrive, the rest are told the nonce is used). Its outcome is unknown: the hold stays, the receipt is read, and the nonce is stepped past. Where it was an earlier transaction, the hold goes back whole once a finalized transaction has used the nonce and this one has no receipt (below).
+   A nonce too low is not such a refusal, from every provider or from one: it says a transaction of the address holds the nonce, and the address has one signer, so it may be this one (every replica of the RPC canister's subnet posts the transaction to each provider, and where the first is mined before the rest arrive, the rest are told the nonce is used). Its outcome is unknown: the hold stays, the receipt is read, and the nonce is stepped past. Where it was an earlier transaction, the hold goes back whole once a finalized transaction has used the nonce and this one has no receipt (below).
    The receipt polls run about 28 minutes. A hold still open after them
    is looked at again only when it decides a send: when the payer's
    balance, or the float with every hold, would refuse a new one with

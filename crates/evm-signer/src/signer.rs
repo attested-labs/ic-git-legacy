@@ -1109,7 +1109,12 @@ impl Signer {
                 // balance short), which the odd provider shares, so that one
                 // timing out leaves it definite. NonceTooLow is the one such
                 // answer that does not say the transaction is nowhere (below).
-                if let Some(status) = agreed_refusal(&results) {
+                // One provider saying so is enough, as one acceptance is:
+                // two that refuse it for the balance do not outvote a third
+                // that says the nonce is used.
+                if results.iter().any(|(_, r)| matches!(r, RpcResult::Ok(s) if may_be_this_one(s))) {
+                    SendRawTransactionStatus::NonceTooLow
+                } else if let Some(status) = agreed_refusal(&results) {
                     status
                 } else {
                     let maybe_sent = results
