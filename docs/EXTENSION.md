@@ -87,8 +87,8 @@ either, so it is held to less than a page on the git canister's host:
 A domain that is neither pinned nor under a zone (below) is not covered:
 nothing of the extension runs there. Pinning one takes a package release
 (the manifest's host permission and content scripts, and the static
-rules below, which `tools/extension-domains-test.mjs` holds to the
-core's lists).
+rules below, which `node tools/extension-rules.mjs` writes from the
+core's lists and `tools/extension-domains-test.mjs` holds to them).
 
 ### Zones: names learned from their site hosts
 
@@ -635,6 +635,19 @@ decoded as other text.
 
 ### Both
 
+- What the two workers do alike is one file, `shared.js`, which each
+  loads before its own `background.js` (after `verifier.js` and
+  `site-hosts.js`): which hosts and domains are covered and what URL is
+  a site's, the one reading of the registry and judging of the backends,
+  what a tab is told, the badge states both have, where a name or a
+  pinned domain is served, the clearing of an origin once, and the
+  refresh. Each worker hands it what only its browser has
+  (`Shared.setup`). It is written in `extension/` and copied to
+  `extension-firefox/` by `tools/sync-core.mjs`, whose `--check` CI
+  runs. Until 2026-12 each worker had its own copy, and the two had
+  drifted: Chrome's did not pass on why a name is no site's, and
+  Firefox's did not forget the pages kept for a site when a name or a
+  pinned domain changed hands. Both now do both.
 - Verified state is refreshed every ten minutes and rechecked on each
   visit; a failure is never reused -- the next visit checks again.
 - `/site/<repo>` (no slash) is redirected to `/site/<repo>/` before it
@@ -894,6 +907,18 @@ given `--chrome` and `--firefox`, every case below in each browser.
   pages and on every other response at each domain; each
   worker's own `siteOf`, run against Chrome's entrypoint rule; and the
   console's home to the domain pinned to `ic-git`.
+- `node tools/extension-rules.mjs --check` holds each package's
+  `rules.json`, and its manifest's `host_permissions` and content
+  script `matches`, to what the tool writes from `Verifier.DEFAULTS`
+  (the two canisters, the pinned domains, the zones); it also fails
+  when a worker's own copy of a word the rules use (the no-script
+  policy, the stripped headers, the IC's API) differs. The files are
+  committed as written, so a package still loads and is read with no
+  build step. `node tools/extension-rules-test.mjs` holds the tool
+  itself, on a scratch copy: a file edited by hand or a pin changed in
+  the core fails the check, a second domain and a domain that is no
+  zone get the rules they should, and Firefox's rules are Chrome's 6,
+  7, 8, 9, 11, 12 and 13.
 - `node tools/extension-site-hosts-test.mjs` holds both packages to
   what they promise about site hosts, offline. It covers:
   - which URLs are a site host's, and which its entrypoint;

@@ -94,6 +94,7 @@ jobs:
           node tools/sync-core.mjs --check --base origin/main
           node tools/extension-sums.mjs --check extension extension-firefox
           node tools/vendor-bls.mjs --check
+          node tools/extension-rules.mjs --check
       - name: Offline tests
         run: |
           node tools/certified-test.mjs
@@ -107,6 +108,7 @@ jobs:
           node tools/extension-domains-test.mjs
           node tools/extension-hosts-test.mjs
           node tools/extension-site-hosts-test.mjs
+          node tools/extension-rules-test.mjs
           node tools/console-routes-test.mjs
           node tools/console-names-test.mjs
           node tools/console-objects-test.mjs

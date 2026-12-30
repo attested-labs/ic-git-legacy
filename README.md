@@ -112,6 +112,12 @@ extension/              the Chrome extension: checks ic-git sites as they load
 extension-firefox/      the Firefox extension: holds each page until what
                         arrived is the recorded page (docs/EXTENSION.md;
                         tools/extension-firefox-test.mjs drives it)
+extension/shared.js     what the two workers do alike, written once and copied
+                        to extension-firefox/ by tools/sync-core.mjs
+tools/extension-rules.mjs
+                        writes each package's rules.json and its manifest's
+                        host lists from the core's pins (Verifier.DEFAULTS);
+                        --check in CI; tools/extension-rules-test.mjs holds it
 tools/extension-sums.mjs
                         each extension package's file list (SHA256SUMS), whose
                         hash is its registry record; also how a user checks
