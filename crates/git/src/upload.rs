@@ -27,7 +27,9 @@
 //!   the push advertisement (smart_http.rs), so git sends nothing it
 //!   reaches, and taken by the push's connectivity check as history it
 //!   may stop at (receive.rs `Walk::connected`). The ref still moves only
-//!   by a push.
+//!   by a push. What the walk shows whole it marks so in the store as it
+//!   goes (`store::shown_whole`), and a later walk, this repo's or
+//!   another's, an upload's or a push's, stops there.
 //!
 //! A part, a walk and a staged tip are heap state: an upgrade drops them,
 //! and a client stages again and resends the parts of an object not yet
@@ -45,7 +47,6 @@
 //! none of these: a push certificate signs commands, and these have none
 //! (signed_push.rs refuses an unsigned request before it is read).
 
-use crate::object;
 use crate::pack;
 use crate::smart_http::{pkt_line, FLUSH_PKT};
 use crate::store::{self, ObjectType, Oid};
@@ -166,10 +167,30 @@ struct Held {
     generation: u64,
 }
 
+/// An object a walk has read and is still under: one that names objects
+/// not yet shown whole (`store::shown_whole`), which the walk has gone
+/// on to.
+#[derive(Clone)]
+struct Open {
+    oid: Oid,
+    object_type: ObjectType,
+    /// The objects it names that had no mark when it was read, each
+    /// once.
+    unmarked: Vec<Oid>,
+    /// How long the walk's queue was when it was read, the objects it
+    /// names not yet on it: the walk is done under it when the queue is
+    /// no longer than this again.
+    at: usize,
+}
+
 /// A walk of a tip's objects (`ic-stage`), as far as it has come.
 #[derive(Clone, Default)]
 pub struct Walk {
+    /// What is still to be read, the last first: an object's own are
+    /// read before what was queued ahead of it.
     queue: Vec<Oid>,
+    /// The objects the walk is under, the outermost first (`Open`).
+    open: Vec<Open>,
     seen: BTreeSet<Oid>,
     missing: Vec<Oid>,
     /// When it last walked an object: what it is kept by (`IDLE_NS`) and
@@ -517,7 +538,21 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
     // Natively (tests) a step ends at a number of objects read.
     #[cfg(not(target_arch = "wasm32"))]
     let (limit, mut taken) = (STEP_OBJECTS.with(|s| s.get()), 0usize);
-    while let Some(oid) = walk.queue.pop() {
+    loop {
+        // The walk is done under an object once the queue is back to
+        // what it was when the object was read. It is whole if each
+        // object it names is marked by now, and is marked so itself:
+        // the mark rests on the store holding it, which the read showed,
+        // and on those marks, and on nothing this walk keeps. One that
+        // names an object still missing, or one whose own are, is left
+        // unmarked, and a later walk reads it again.
+        while walk.open.last().is_some_and(|o| walk.queue.len() <= o.at) {
+            let done = walk.open.pop().expect("a last one");
+            if done.unmarked.iter().all(|kid| store::shown_whole(kid).is_some()) {
+                store::show_whole(&done.oid, done.object_type);
+            }
+        }
+        let Some(oid) = walk.queue.pop() else { break };
         #[cfg(not(target_arch = "wasm32"))]
         let spent = taken >= limit;
         #[cfg(target_arch = "wasm32")]
@@ -526,8 +561,9 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
             walk.queue.push(oid);
             break;
         }
-        // What the walk has read, and what an earlier walk of some
-        // repo's refs showed whole (`store::shown_whole`).
+        // What the walk has read, and what a walk before it showed
+        // whole (`store::shown_whole`): history the refs reach, a
+        // directory or a file an earlier upload or push brought.
         if walk.seen.contains(&oid) || store::shown_whole(&oid).is_some() {
             continue;
         }
@@ -550,36 +586,34 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
         }
         meter.work(stored.zlib().len(), 0)?;
         walk.seen.insert(oid);
+        // A file is whole as it is: the store holds it, and it names
+        // nothing. Marked here, it is not loaded again to learn it is a
+        // file, by this repo's next upload or push or by another's.
         if stored.object_type == ObjectType::Blob {
+            store::show_whole(&oid, ObjectType::Blob);
             continue;
         }
         let content = stored.content_metered(&mut |n| meter.work(n, 0))?;
-        let hex = store::oid_hex(&oid);
-        match stored.object_type {
-            ObjectType::Commit => {
-                let refs = object::commit_refs(&content).map_err(|e| format!("commit {hex}: {e}"))?;
-                walk.queue.push(refs.tree);
-                walk.queue.extend(refs.parents);
-            }
-            // One stored before 2026-12 that names no object on its
-            // first line leads nowhere (`object::tag_target`).
-            ObjectType::Tag => walk.queue.extend(object::tag_target(&content)),
-            ObjectType::Tree => {
-                // Every entry is queued and read by the type it is stored
-                // as, whatever its mode says: a blob's mode on a stored
-                // tree or commit is that object, whose own objects must be
-                // here too, as a push's check and a clone follow them
-                // (pack.rs `children`). A submodule's commit is not this
-                // repo's.
-                for entry in object::tree_entries(&content).map_err(|e| format!("tree {hex}: {e}"))? {
-                    if object::is_gitlink_mode(&entry.mode) || walk.seen.contains(&entry.oid) {
-                        continue;
-                    }
-                    walk.queue.push(entry.oid);
-                }
-            }
-            ObjectType::Blob => {}
+        // What it names, as a push's check and a clone follow it
+        // (pack.rs `children`): a commit's tree and parents; a tag's
+        // object, or nothing for one stored before 2026-12 that names
+        // none on its first line; a tree's entries, each read by the
+        // type it is stored as, whatever its mode says (a blob's mode on
+        // a stored tree or commit is that object, whose own objects must
+        // be here too), but a submodule's commit, which is not this
+        // repo's.
+        let names = pack::children(stored.object_type, &content).map_err(|e| format!("{} {}: {e}", stored.object_type.as_str(), store::oid_hex(&oid)))?;
+        let mut unmarked: Vec<Oid> = names.into_iter().filter(|kid| store::shown_whole(kid).is_none()).collect();
+        unmarked.sort_unstable();
+        unmarked.dedup();
+        if unmarked.is_empty() {
+            // Each object it names is whole, so it is.
+            store::show_whole(&oid, stored.object_type);
+            continue;
         }
+        let at = walk.queue.len();
+        walk.queue.extend(unmarked.iter().filter(|kid| !walk.seen.contains(*kid)));
+        walk.open.push(Open { oid, object_type: stored.object_type, unmarked, at });
     }
     let staged = walk.queue.is_empty() && walk.missing.is_empty();
     // A walk begun counts as having walked: its tip is held, and read.
@@ -703,26 +737,7 @@ mod tests {
 
     /// A pack of whole objects, as a client of uploads sends one.
     fn pack_of(objects: &[(ObjectType, &[u8])]) -> Vec<u8> {
-        let mut pack = b"PACK".to_vec();
-        pack.extend_from_slice(&2u32.to_be_bytes());
-        pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
-        for (t, content) in objects {
-            let mut size = content.len() as u64;
-            let mut byte = ((*t as u8) << 4) | (size & 0x0F) as u8;
-            size >>= 4;
-            while size > 0 {
-                pack.push(byte | 0x80);
-                byte = (size & 0x7F) as u8;
-                size >>= 7;
-            }
-            pack.push(byte);
-            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            std::io::Write::write_all(&mut enc, content).unwrap();
-            pack.extend_from_slice(&enc.finish().unwrap());
-        }
-        let digest: [u8; 20] = Sha1::digest(&pack).into();
-        pack.extend_from_slice(&digest);
-        pack
+        pack::whole_pack_for_tests(objects)
     }
 
     /// A request: its line (none for a batch), the flush, its payload.
@@ -1098,6 +1113,88 @@ mod tests {
         assert_eq!(stage(), format!("ic-stage {hex} missing {}", store::oid_hex(&lost_oid)));
         send("mode", &batch(&[(ObjectType::Blob, lost)]));
         assert_eq!(stage(), format!("ic-stage {hex} staged"));
+    }
+
+    /// A walk marks what it shows whole as it goes
+    /// (`store::shown_whole`): a file as it is read, anything else once
+    /// every object it names is marked. The marks of a walk that is
+    /// stopped between steps are right as far as they go, and what one
+    /// walk marked the next does not read: a second tip that changes a
+    /// small file is staged without the large one being loaded, and the
+    /// push that sets a branch to it reads nothing.
+    #[test]
+    fn a_walk_marks_what_it_shows_whole_as_it_goes() {
+        fresh("walk-marks");
+        let h = history();
+        send("walk-marks", &batch(&h.small));
+        send("walk-marks", &batch(&[(ObjectType::Blob, h.big.clone())]));
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(0), "a batch is stored, and shows nothing whole");
+        set_step_objects_for_tests(1);
+        let stage = |tip: &Oid| line_of(&send("walk-marks", &request(Some(&format!("ic-stage {}", store::oid_hex(tip))), b""))).to_string();
+        let mut marks = vec![0];
+        while stage(&h.first).contains(" walking ") {
+            marks.push(pack::marks_are_sound_for_tests().expect("right at every step"));
+        }
+        // Five objects: a mark more at most steps, and none taken back.
+        assert!(marks.windows(2).all(|w| w[0] <= w[1]) && marks.len() >= 4, "{marks:?}");
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(5));
+        assert_eq!((store::shown_whole(&h.first), store::shown_whole(&h.big_oid)), (Some(ObjectType::Commit), Some(ObjectType::Blob)));
+
+        // The second tip: its commit, its root and the file it changes
+        // are read, and the large file and the directory are not.
+        set_step_objects_for_tests(usize::MAX);
+        let before = store::loaded_for_tests();
+        assert_eq!(stage(&h.tip), format!("ic-stage {} staged", store::oid_hex(&h.tip)));
+        let loaded = store::loaded_for_tests() - before;
+        assert!(loaded < 1_000, "{loaded} of {}", h.big.len());
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(8));
+        // And the push of it reads nothing of the store to check it.
+        let mut body = pkt_line(format!("{} {} refs/heads/main\0 report-status\n", "0".repeat(40), store::oid_hex(&h.tip)).as_bytes());
+        body.extend_from_slice(FLUSH_PKT);
+        let push = receive::parse_request(&body).unwrap();
+        let before = store::loaded_for_tests();
+        let checked = receive::prepare("walk-marks", &push, &body, &mut |_| Ok(())).ok().unwrap();
+        assert_eq!(store::loaded_for_tests(), before);
+        assert!(String::from_utf8(receive::handle("walk-marks", push, checked).report).unwrap().contains("ok refs/heads/main"));
+    }
+
+    /// A walk marks nothing that lacks anything: a tree that names a
+    /// file the store does not hold, and the commit over it, have no
+    /// mark while the file is missing, though what else the tree names
+    /// has one. Once the file is sent the tip is staged, and the marks
+    /// are right; the tree and the commit, which the walk was done with
+    /// before the file came, wait for the next walk that reads them.
+    #[test]
+    fn a_walk_marks_nothing_that_lacks_an_object() {
+        fresh("walk-lacks");
+        let (here, lost) = (b"here\n".to_vec(), b"sent late\n".to_vec());
+        let (here_oid, lost_oid) = (oid(ObjectType::Blob, &here), oid(ObjectType::Blob, &lost));
+        let top = tree(&[("100644", "here.txt", &here_oid), ("100644", "lost.txt", &lost_oid)]);
+        let top_oid = oid(ObjectType::Tree, &top);
+        let c = commit(&top_oid, None, "lacks");
+        let tip = oid(ObjectType::Commit, &c);
+        send("walk-lacks", &batch(&[(ObjectType::Blob, here), (ObjectType::Tree, top), (ObjectType::Commit, c)]));
+        let hex = store::oid_hex(&tip);
+        let stage = || line_of(&send("walk-lacks", &request(Some(&format!("ic-stage {hex}")), b""))).to_string();
+        for _ in 0..2 {
+            assert_eq!(stage(), format!("ic-stage {hex} missing {}", store::oid_hex(&lost_oid)));
+            assert_eq!((store::shown_whole(&tip), store::shown_whole(&top_oid), store::shown_whole(&lost_oid)), (None, None, None));
+            assert_eq!(store::shown_whole(&here_oid), Some(ObjectType::Blob));
+            assert_eq!(pack::marks_are_sound_for_tests(), Ok(1));
+        }
+        send("walk-lacks", &batch(&[(ObjectType::Blob, lost)]));
+        assert_eq!(stage(), format!("ic-stage {hex} staged"));
+        assert_eq!(store::shown_whole(&lost_oid), Some(ObjectType::Blob));
+        assert_eq!(store::shown_whole(&top_oid), None);
+        assert_eq!(pack::marks_are_sound_for_tests(), Ok(2));
+        // A walk begun again from a tip over the same tree reads the
+        // tree, finds each object it names marked, and marks it.
+        let c2 = commit(&top_oid, Some(&tip), "over");
+        let over = oid(ObjectType::Commit, &c2);
+        send("walk-lacks", &batch(&[(ObjectType::Commit, c2)]));
+        assert_eq!(line_of(&send("walk-lacks", &request(Some(&format!("ic-stage {}", store::oid_hex(&over))), b""))), format!("ic-stage {} staged", store::oid_hex(&over)));
+        assert_eq!((store::shown_whole(&top_oid), store::shown_whole(&over)), (Some(ObjectType::Tree), Some(ObjectType::Commit)));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
     }
 
     /// A staged tip is kept a day, and no repo holds more than

@@ -88,7 +88,11 @@ pub fn parse_request(body: &[u8]) -> Result<UploadPackRequest, String> {
 /// is one for every repo, held that commit for another repo: then the
 /// push went through and every clone carried the submodule's whole
 /// history with it.
-fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String> {
+///
+/// This is what "whole" is of (`store::shown_whole`): the one reading of
+/// what an object reaches, for a push's check, a clone, an upload's walk
+/// and the marks.
+pub(crate) fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String> {
     Ok(match object_type {
         ObjectType::Blob => Vec::new(),
         ObjectType::Commit => {
@@ -206,7 +210,8 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
 /// because the walk has it in hand: a push that sets a branch to one of
 /// these learns that it is a commit from here, and reads no value again
 /// to learn it (receive.rs `check_one`).
-/// No tree and no blob is read. Whatever a ref reaches was whole when the
+/// No tree and no blob is read (a tree or a blob a ref or a tag names
+/// is itself, and no further). Whatever a ref reaches was whole when the
 /// ref was set, and nothing is ever taken out of the store, so reaching
 /// one of these is reaching objects that are all there. A tip the store
 /// does not hold is skipped. Read from the store alone, never a push's
@@ -243,25 +248,92 @@ pub fn history_in(tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, 
 
 /// Is everything `new` reaches in `objects`? The walk stops at `known`
 /// and at the store's marks (`store::shown_whole`), objects already shown
-/// to be whole, and on success adds what it visited to `known`; a `new`
-/// that is marked is known by its mark, with no walk. Nothing is marked
-/// here: what a push brings is in the store only once the push is
-/// applied, and the next walk of the refs marks it (`history_in`).
+/// to be whole: a commit's history, a directory the push left as it was,
+/// a file it left as it was, none of which is read. On success it adds
+/// what it visited to `known` and answers with it, nearest `new` first;
+/// a `new` that is marked is known by its mark, with no walk.
+///
+/// Nothing is marked here: what a push brings is in the store only once
+/// the push is applied. What the walk visited is the caller's to mark
+/// then (`show_whole`), and only of a walk that found nothing missing:
+/// each object it visited was read, from the pack or the store, and each
+/// object that one names (`children`) was visited too, or known, or
+/// marked, so once the pack is stored the store holds everything each of
+/// them reaches. A walk that finds an object missing answers with none
+/// of what it visited.
+///
 /// `known` is shared: a push's commands share one `known`, so each walks
 /// only what the ones before it did not, and a tip one of them walked is
-/// not read again, by this or for its type. `Err` and `Ok(Err)` as for
-/// `reachable_in`.
-pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, ObjectType>, work: &mut store::Work) -> Result<Result<(), String>, String> {
+/// not read again, by this or for its type. It holds what is whole once
+/// the pack is stored and nothing else: the history the refs reach
+/// (`history_in`) and what the walks before this one visited. `Err` and
+/// `Ok(Err)` as for `reachable_in`.
+pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, ObjectType>, work: &mut store::Work) -> Result<Result<Vec<(Oid, ObjectType)>, String>, String> {
     if let Some(object_type) = store::shown_whole(new) {
         known.insert(*new, object_type);
-        return Ok(Ok(()));
+        return Ok(Ok(Vec::new()));
     }
     let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid) || store::shown_whole(oid).is_some(), true, work)? {
         Ok(visited) => visited,
         Err(e) => return Ok(Err(e)),
     };
-    known.extend(visited);
-    Ok(Ok(()))
+    known.extend(visited.iter().copied());
+    Ok(Ok(visited))
+}
+
+/// The instructions a push's message may have taken when the marking of
+/// what it walked stops (`show_whole`). The marks are made once the pack
+/// is stored, which is after the push is charged, so they are work
+/// nobody is charged for: a stable write for each object the push's
+/// walks visited, which the push paid to read. They stop here, well
+/// short of what a message holds, with the pack's store and the refs'
+/// moves in the same message.
+pub const MARK_INSTRUCTIONS: u64 = 10_000_000_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Natively (tests): how many marks one `show_whole` makes.
+    static MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_marks_for_tests(n: usize) {
+    MARKS.with(|m| m.set(n));
+}
+
+/// Mark shown whole (`store::shown_whole`) what a push's connectivity
+/// walks visited (`connected_in`), now that its pack is stored: how many
+/// were marked. From here on a walk stops at each: the next push reads
+/// what it brings and what it changes, not the tree its tip shares with
+/// the one before. Until 2026-12 a push inflated every directory of its
+/// tip and loaded every file's stored value to learn its type, changed
+/// or not: one that changed a small file beside 50 files of 2.9 MB read
+/// 2.8 MB of the store.
+///
+/// `walked` is in the walks' order, each tip first and what is nearest
+/// it next, and the marks are made in that order until the message has
+/// taken `MARK_INSTRUCTIONS`. Any part of them is right, since each
+/// object is whole on its own account (`connected_in`), so stopping
+/// short leaves no wrong mark, only objects the next walk that meets
+/// them reads again, and marks then. The nearest are the ones worth
+/// most: a walk that stops at a directory never asks about what is
+/// under it.
+pub fn show_whole(walked: &[(Oid, ObjectType)]) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    let most = MARKS.with(|m| m.get());
+    let mut marked = 0;
+    for (oid, object_type) in walked {
+        #[cfg(not(target_arch = "wasm32"))]
+        let spent = marked >= most;
+        #[cfg(target_arch = "wasm32")]
+        let spent = counter() >= MARK_INSTRUCTIONS;
+        if spent {
+            break;
+        }
+        store::show_whole(oid, *object_type);
+        marked += 1;
+    }
+    marked
 }
 
 #[cfg(test)]
@@ -271,7 +343,24 @@ fn history(tips: &[Oid]) -> BTreeMap<Oid, ObjectType> {
 
 #[cfg(test)]
 fn connected(new: &Oid, known: &mut BTreeMap<Oid, ObjectType>) -> Result<(), String> {
-    connected_in(Objects::STORE, new, known, &mut |_| Ok(())).and_then(|c| c)
+    connected_in(Objects::STORE, new, known, &mut |_| Ok(())).and_then(|c| c).map(|_| ())
+}
+
+/// Is every mark right (tests)? Each is of an object the store holds, of
+/// the type the mark says, with everything it reaches. Read from the
+/// store alone, with no mark believed.
+#[cfg(test)]
+pub(crate) fn marks_are_sound_for_tests() -> Result<usize, String> {
+    let marks = store::marks_for_tests();
+    for (oid, code) in &marks {
+        let hex = store::oid_hex(oid);
+        let stored = store::get_object_stored(oid).ok_or(format!("{hex} is marked and not held"))?;
+        if stored.object_type as u8 != *code {
+            return Err(format!("{hex} is marked as type {code} and is a {}", stored.object_type.as_str()));
+        }
+        reachable(&[*oid], &BTreeSet::new(), true).map_err(|e| format!("{hex} is marked: {e}"))?;
+    }
+    Ok(marks.len())
 }
 
 // --- pack format ------------------------------------------------------------
@@ -882,6 +971,24 @@ pub fn small_pack_large_store_for_tests() -> (Oid, Vec<u8>) {
     let digest: [u8; 20] = Sha1::digest(&pack).into();
     pack.extend_from_slice(&digest);
     (base, pack)
+}
+
+/// A pack of whole objects, none of them stored (tests): what a client
+/// sends of objects the store has not seen.
+#[cfg(test)]
+pub(crate) fn whole_pack_for_tests(objects: &[(ObjectType, &[u8])]) -> Vec<u8> {
+    let mut pack = b"PACK".to_vec();
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    for (object_type, content) in objects {
+        push_entry_header(&mut pack, *object_type as u8, content.len() as u64);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, content).unwrap();
+        pack.extend_from_slice(&enc.finish().unwrap());
+    }
+    let digest: [u8; 20] = Sha1::digest(&pack).into();
+    pack.extend_from_slice(&digest);
+    pack
 }
 
 #[cfg(test)]
