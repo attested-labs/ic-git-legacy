@@ -796,7 +796,7 @@ fn set_pricing(p: tenancy::Pricing) -> Result<(), String> {
 /// what was sent). Returns (repos charged, cycles collected).
 #[ic_cdk::update(guard = "is_admin")]
 async fn charge_rent_now() -> (u32, u64) {
-    let rent = tenancy::charge_rent_all();
+    let rent = tenancy::charge_rent().await;
     let _ = funding::top_up_git().await;
     let _ = funding::top_up_site_hosts().await;
     rent

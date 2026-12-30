@@ -1174,7 +1174,9 @@ themselves sole approver, and push anything:
   ballots and all. Each approver holds at most 8 pending changes that
   way, so one voter can fill no one else's slots. They are kept apart
   from the repo's record, which every call on the repo reads, and the
-  rent tick and `create_repo` read for every repo: kept in it until
+  rent tick reads for every repo (a page of them a message; until
+  2026-12 `create_repo` read them all too, for a label an index now
+  holds, and the tick rewrote every one in a single message): kept in it until
   2026-12, they let a repo's approvers grow it to some 160 KB for
   nothing. A `SiteRoot` is applied by the git side, which keeps the site
   config: one it did not take (it was away, or frozen for the move)
