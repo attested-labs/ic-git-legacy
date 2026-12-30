@@ -402,6 +402,24 @@ on a line after its author, passed the fast-forward check and moved the
 deploy branch back, and a site could serve a tree git did not show its
 reviewers.
 
+An annotated tag likewise: its object is the one on its first line
+(crates/types/src/tag.rs, which every reader here goes through), and a
+push that brings a tag not in git's form is refused, in a pack or in an
+upload's parts: a first line that is not `object` and an id (`a tag
+does not start with its object`, `a tag's object id is malformed`), no
+`type` line after it or no `tag` line after that, or a second `object`,
+`type` or `tag` line in the header (`a tag names more than one
+object`). What follows the header's empty line is the message, a
+signature with it, and is free text. Until 2026-12 a tag was not
+checked, and one reader took the first `object` line of the header
+wherever it stood while another took the first line alone, so the walk
+of what a push must bring and the walk of what the refs reach could
+follow one tag to two places (an audit finding). A tag stored before
+then is read the same one way: the object on its first line, or, where
+that line names none, nothing at all; such a tag is an object that
+leads nowhere (a clone is sent the tag alone, and a rev that names it
+is refused as naming no commit).
+
 A push's checks cost what the push brings. Every command is checked for
 objects it reaches that the store does not hold, and an update for being
 a fast-forward; the commands of one push share that work: the history
@@ -978,11 +996,30 @@ none of these requests: a push certificate signs commands, and they
 have none (signed_push.rs refuses an unsigned request before it is
 read). Uploads to such a repo wait on a certificate for them.
 
-Each push still walks the repo's whole commit history: its connectivity
-check gathers every commit the refs reach before it walks what the push
-brings (receive.rs `Walk::connected`). That walk is part of the read the
-push pays for, and is held to the read's 30 billion instructions, which
-bounds how long a history a repo can take pushes to.
+A push's connectivity check reads what the push brings and what it
+changes, and stops at what an earlier walk showed whole (store.rs
+`shown_whole`, a stable map of marks, of the store and not of a repo,
+since nothing is ever taken out of the store): a commit and its
+history, a directory the push left as it was, a file it left as it was.
+The marks are made of objects the store holds, never of ones a push
+only carries: for the commits and tags the refs reach, as a push's
+check reads them (pack.rs `history_in`); for what a push's check
+walked, once its pack is stored (pack.rs `show_whole`); and for what an
+upload's walk reads, a file as it is read and anything else once every
+object it names is marked (upload.rs `stage`). Marking what a push
+walked is work after its charge, a stable write an object, and stops
+once the message has taken 10 billion instructions
+(`MARK_INSTRUCTIONS`), the tip and what is nearest it first; what it
+leaves unmarked is read again by the next push that meets it, and
+marked then. An object with no mark lacks nothing for that: it is
+walked. Until 2026-12 each push walked the repo's whole commit history,
+inflated every directory of its tip and loaded every file's stored
+value to learn its type: a push that changed one small file beside 50
+files of 2.9 MB read 2.8 MB of the store. The first push to a repo
+after the marks began still does, once, within the read's 30 billion
+instructions; a repo whose tip is more than that is walked by an
+upload's `ic-stage` of a new tip, which goes on over as many requests
+as it takes and keeps its marks from each.
 
 Measured 2026-12-10 on a local replica, the split canisters, with the
 benchmark of docs/LARGE_SITES.md (curve-frontend's default branch:

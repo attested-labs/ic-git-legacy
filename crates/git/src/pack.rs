@@ -88,7 +88,11 @@ pub fn parse_request(body: &[u8]) -> Result<UploadPackRequest, String> {
 /// is one for every repo, held that commit for another repo: then the
 /// push went through and every clone carried the submodule's whole
 /// history with it.
-fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String> {
+///
+/// This is what "whole" is of (`store::shown_whole`): the one reading of
+/// what an object reaches, for a push's check, a clone, an upload's walk
+/// and the marks.
+pub(crate) fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String> {
     Ok(match object_type {
         ObjectType::Blob => Vec::new(),
         ObjectType::Commit => {
@@ -97,7 +101,10 @@ fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String>
             out.extend(refs.parents);
             out
         }
-        ObjectType::Tag => vec![object::tag_target(content)?],
+        // A tag stored before 2026-12 whose first line names no object
+        // has no child: it leads nowhere, to this walk as to the walk of
+        // the refs (`object::tag_target`).
+        ObjectType::Tag => object::tag_target(content).into_iter().collect(),
         ObjectType::Tree => object::tree_entries(content)?
             .into_iter()
             .filter(|e| !object::is_gitlink_mode(&e.mode))
@@ -203,7 +210,8 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
 /// because the walk has it in hand: a push that sets a branch to one of
 /// these learns that it is a commit from here, and reads no value again
 /// to learn it (receive.rs `check_one`).
-/// No tree and no blob is read. Whatever a ref reaches was whole when the
+/// No tree and no blob is read (a tree or a blob a ref or a tag names
+/// is itself, and no further). Whatever a ref reaches was whole when the
 /// ref was set, and nothing is ever taken out of the store, so reaching
 /// one of these is reaching objects that are all there. A tip the store
 /// does not hold is skipped. Read from the store alone, never a push's
@@ -240,25 +248,92 @@ pub fn history_in(tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, 
 
 /// Is everything `new` reaches in `objects`? The walk stops at `known`
 /// and at the store's marks (`store::shown_whole`), objects already shown
-/// to be whole, and on success adds what it visited to `known`; a `new`
-/// that is marked is known by its mark, with no walk. Nothing is marked
-/// here: what a push brings is in the store only once the push is
-/// applied, and the next walk of the refs marks it (`history_in`).
+/// to be whole: a commit's history, a directory the push left as it was,
+/// a file it left as it was, none of which is read. On success it adds
+/// what it visited to `known` and answers with it, nearest `new` first;
+/// a `new` that is marked is known by its mark, with no walk.
+///
+/// Nothing is marked here: what a push brings is in the store only once
+/// the push is applied. What the walk visited is the caller's to mark
+/// then (`show_whole`), and only of a walk that found nothing missing:
+/// each object it visited was read, from the pack or the store, and each
+/// object that one names (`children`) was visited too, or known, or
+/// marked, so once the pack is stored the store holds everything each of
+/// them reaches. A walk that finds an object missing answers with none
+/// of what it visited.
+///
 /// `known` is shared: a push's commands share one `known`, so each walks
 /// only what the ones before it did not, and a tip one of them walked is
-/// not read again, by this or for its type. `Err` and `Ok(Err)` as for
-/// `reachable_in`.
-pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, ObjectType>, work: &mut store::Work) -> Result<Result<(), String>, String> {
+/// not read again, by this or for its type. It holds what is whole once
+/// the pack is stored and nothing else: the history the refs reach
+/// (`history_in`) and what the walks before this one visited. `Err` and
+/// `Ok(Err)` as for `reachable_in`.
+pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, ObjectType>, work: &mut store::Work) -> Result<Result<Vec<(Oid, ObjectType)>, String>, String> {
     if let Some(object_type) = store::shown_whole(new) {
         known.insert(*new, object_type);
-        return Ok(Ok(()));
+        return Ok(Ok(Vec::new()));
     }
     let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid) || store::shown_whole(oid).is_some(), true, work)? {
         Ok(visited) => visited,
         Err(e) => return Ok(Err(e)),
     };
-    known.extend(visited);
-    Ok(Ok(()))
+    known.extend(visited.iter().copied());
+    Ok(Ok(visited))
+}
+
+/// The instructions a push's message may have taken when the marking of
+/// what it walked stops (`show_whole`). The marks are made once the pack
+/// is stored, which is after the push is charged, so they are work
+/// nobody is charged for: a stable write for each object the push's
+/// walks visited, which the push paid to read. They stop here, well
+/// short of what a message holds, with the pack's store and the refs'
+/// moves in the same message.
+pub const MARK_INSTRUCTIONS: u64 = 10_000_000_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Natively (tests): how many marks one `show_whole` makes.
+    static MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_marks_for_tests(n: usize) {
+    MARKS.with(|m| m.set(n));
+}
+
+/// Mark shown whole (`store::shown_whole`) what a push's connectivity
+/// walks visited (`connected_in`), now that its pack is stored: how many
+/// were marked. From here on a walk stops at each: the next push reads
+/// what it brings and what it changes, not the tree its tip shares with
+/// the one before. Until 2026-12 a push inflated every directory of its
+/// tip and loaded every file's stored value to learn its type, changed
+/// or not: one that changed a small file beside 50 files of 2.9 MB read
+/// 2.8 MB of the store.
+///
+/// `walked` is in the walks' order, each tip first and what is nearest
+/// it next, and the marks are made in that order until the message has
+/// taken `MARK_INSTRUCTIONS`. Any part of them is right, since each
+/// object is whole on its own account (`connected_in`), so stopping
+/// short leaves no wrong mark, only objects the next walk that meets
+/// them reads again, and marks then. The nearest are the ones worth
+/// most: a walk that stops at a directory never asks about what is
+/// under it.
+pub fn show_whole(walked: &[(Oid, ObjectType)]) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    let most = MARKS.with(|m| m.get());
+    let mut marked = 0;
+    for (oid, object_type) in walked {
+        #[cfg(not(target_arch = "wasm32"))]
+        let spent = marked >= most;
+        #[cfg(target_arch = "wasm32")]
+        let spent = counter() >= MARK_INSTRUCTIONS;
+        if spent {
+            break;
+        }
+        store::show_whole(oid, *object_type);
+        marked += 1;
+    }
+    marked
 }
 
 #[cfg(test)]
@@ -268,7 +343,24 @@ fn history(tips: &[Oid]) -> BTreeMap<Oid, ObjectType> {
 
 #[cfg(test)]
 fn connected(new: &Oid, known: &mut BTreeMap<Oid, ObjectType>) -> Result<(), String> {
-    connected_in(Objects::STORE, new, known, &mut |_| Ok(())).and_then(|c| c)
+    connected_in(Objects::STORE, new, known, &mut |_| Ok(())).and_then(|c| c).map(|_| ())
+}
+
+/// Is every mark right (tests)? Each is of an object the store holds, of
+/// the type the mark says, with everything it reaches. Read from the
+/// store alone, with no mark believed.
+#[cfg(test)]
+pub(crate) fn marks_are_sound_for_tests() -> Result<usize, String> {
+    let marks = store::marks_for_tests();
+    for (oid, code) in &marks {
+        let hex = store::oid_hex(oid);
+        let stored = store::get_object_stored(oid).ok_or(format!("{hex} is marked and not held"))?;
+        if stored.object_type as u8 != *code {
+            return Err(format!("{hex} is marked as type {code} and is a {}", stored.object_type.as_str()));
+        }
+        reachable(&[*oid], &BTreeSet::new(), true).map_err(|e| format!("{hex} is marked: {e}"))?;
+    }
+    Ok(marks.len())
 }
 
 // --- pack format ------------------------------------------------------------
@@ -700,6 +792,12 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         if object_type == ObjectType::Tree {
             ic_git_types::tree::check(&content).map_err(|e| format!("tree {}: {e}", store::oid_hex(&oid)))?;
         }
+        // And a tag: its object is on its first line and nowhere else,
+        // or a reader that looked further would follow another
+        // (ic_git_types::tag).
+        if object_type == ObjectType::Tag {
+            ic_git_types::tag::check(&content).map_err(|e| format!("tag {}: {e}", store::oid_hex(&oid)))?;
+        }
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
@@ -873,6 +971,24 @@ pub fn small_pack_large_store_for_tests() -> (Oid, Vec<u8>) {
     let digest: [u8; 20] = Sha1::digest(&pack).into();
     pack.extend_from_slice(&digest);
     (base, pack)
+}
+
+/// A pack of whole objects, none of them stored (tests): what a client
+/// sends of objects the store has not seen.
+#[cfg(test)]
+pub(crate) fn whole_pack_for_tests(objects: &[(ObjectType, &[u8])]) -> Vec<u8> {
+    let mut pack = b"PACK".to_vec();
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    for (object_type, content) in objects {
+        push_entry_header(&mut pack, *object_type as u8, content.len() as u64);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, content).unwrap();
+        pack.extend_from_slice(&enc.finish().unwrap());
+    }
+    let digest: [u8; 20] = Sha1::digest(&pack).into();
+    pack.extend_from_slice(&digest);
+    pack
 }
 
 #[cfg(test)]
@@ -1171,6 +1287,108 @@ mod tests {
             let forged = store::put_object(ObjectType::Tree, &forged);
             let e = prepare(&build_pack(&[(old, ObjectType::Blob), (new, ObjectType::Blob), (good, ObjectType::Tree), (forged, ObjectType::Tree)])).err().unwrap_or_default();
             assert!(e.contains(&format!("tree {}", store::oid_hex(&forged))) && e.contains(why), "{e}");
+        }
+    }
+
+    /// Nor a tag with two readings (`ic_git_types::tag`): its object is
+    /// on its first line, and a tag that names one anywhere else, or two,
+    /// or no type, was one object to the reader that looked through the
+    /// header and another, or none, to the one that read the first line.
+    /// The pack is refused, whether the store already holds the tag or
+    /// not, and one git writes goes through.
+    #[test]
+    fn a_pack_with_a_tag_of_two_readings_is_refused() {
+        let blob = store::put_object(ObjectType::Blob, b"tagged");
+        let (o, other) = (store::oid_hex(&blob), "44".repeat(20));
+        let good = store::put_object(ObjectType::Tag, format!("object {o}\ntype blob\ntag v\ntagger a <a@a> 0 +0000\n\nobject {other}\n").as_bytes());
+        assert!(prepare(&build_pack(&[(blob, ObjectType::Blob), (good, ObjectType::Tag)])).is_ok());
+        for (forged, why) in [
+            (format!("type blob\nobject {o}\ntag v\n\nan object that is not first\n"), "does not start with its object"),
+            (format!("object {o}\ntype blob\ntag v\nobject {other}\n\ntwo objects\n"), "names more than one object"),
+            (format!("object {o}\ntag v\n\nno type\n"), "does not name its object's type"),
+            (format!("object {}\ntype blob\ntag v\n\na short id\n", &o[..39]), "object id is malformed"),
+            (format!("object {}\ntype blob\ntag v\n\nnot hex\n", o.replace(|c: char| c.is_ascii_digit(), "x")), "object id is malformed"),
+            (format!("object {o}\ntype branch\ntag v\n\nno such type\n"), "which is no type of object"),
+            (format!("object {o}\ntype blob\n\nno name\n"), "does not give its name"),
+        ] {
+            let forged = store::put_object(ObjectType::Tag, forged.as_bytes());
+            let e = prepare(&build_pack(&[(blob, ObjectType::Blob), (forged, ObjectType::Tag)])).err().unwrap_or_default();
+            assert!(e.contains(&format!("tag {}", store::oid_hex(&forged))) && e.contains(why), "{e}");
+        }
+        // A type that is another than the object's own is not asked
+        // about: the check reads the tag alone, and every reader here
+        // follows the object by the type it is stored as.
+        let says_commit = store::put_object(ObjectType::Tag, format!("object {o}\ntype commit\ntag v\n").as_bytes());
+        assert!(prepare(&build_pack(&[(blob, ObjectType::Blob), (says_commit, ObjectType::Tag)])).is_ok());
+    }
+
+    /// The tags git itself writes come in: annotated, signed (the
+    /// signature is the end of the message, which is free text), a tag
+    /// of a tag, a tag of a blob. And every reader reads them alike.
+    #[test]
+    fn a_pack_of_tags_git_made_is_taken_and_read_one_way() {
+        let hex_pack: String = include_str!("../testdata/annotated-tags-pack.hex").lines().filter(|l| !l.starts_with('#')).collect();
+        ingest_pack(&hex::decode(hex_pack.trim()).unwrap()).unwrap();
+        let id = |hex: &str| store::parse_oid(hex).unwrap();
+        let (commit, blob) = (id("db4c2b0ce4759d49af2b6963f374c426cdc73d98"), id("587be6b4c3f93f93c489c0111bba5596147a26cb"));
+        let (v1, v2) = (id("d59750a1a8bf44059fb562dfcd06b5bf8d4919e1"), id("2fee48b5906b713b0d2b6d3628365eb22d02c22d"));
+        let (nested, onblob) = (id("239fc266807ba1e0d31b66aa4b453efa0c5309bc"), id("6060c2366b42c639f897284ffb7f8004dc49889f"));
+        for (tag, target) in [(v1, commit), (v2, commit), (nested, v2), (onblob, blob)] {
+            assert_eq!(readings(&tag), vec![Some(target); 4], "{}", store::oid_hex(&tag));
+        }
+        let signed = store::get_object_stored(&v2).unwrap().content();
+        assert!(signed.windows(27).any(|w| w == b"-----BEGIN SSH SIGNATURE---"));
+        // A clone that wants the tag of a tag is sent both tags, the
+        // commit, its tree and the blob.
+        assert_eq!(closure(&[nested], &[]).unwrap().len(), 5);
+    }
+
+    /// What each reader of a tag takes for its object: the one with the
+    /// content in hand, the one that inflates the first line, the walk
+    /// of what an object reaches (a push's check, a clone) and the walk
+    /// of a history that follows tags.
+    fn readings(tag: &Oid) -> Vec<Option<Oid>> {
+        let stored = store::get_object_stored(tag).unwrap();
+        let content = stored.content();
+        let mut walk = crate::graph::Ancestors::stored([*tag], true);
+        let first = walk.next().unwrap();
+        walk.read(&first);
+        vec![object::tag_target(&content), stored.tag_target(), children(ObjectType::Tag, &content).unwrap().first().copied(), walk.next()]
+    }
+
+    /// A tag stored before a push was held to git's form
+    /// (`ic_git_types::tag::check`) is read like any other, by every
+    /// reader: its object is the one on its first line, whatever the
+    /// rest of it is, and one whose first line is no object line names
+    /// nothing. Such a tag is an object that leads nowhere: a walk goes
+    /// no further, a clone is sent the tag alone, a ref may stay on it,
+    /// and nothing fails for its being there.
+    #[test]
+    fn a_tag_stored_before_the_check_has_one_reading_too() {
+        let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nold tags\n", store::oid_hex(&store::put_object(ObjectType::Tree, b""))).as_bytes());
+        let (o, other) = (store::oid_hex(&commit), "55".repeat(20));
+        // An object line first: that object, though the rest is not in
+        // git's form (and the object a second line names is not held).
+        for old in [format!("object {o}\n"), format!("object {o}\ntag old\n\nno type\n"), format!("object {o}\ntype commit\ntag old\nobject {other}\n\ntwo\n")] {
+            assert!(ic_git_types::tag::check(old.as_bytes()).is_err());
+            let tag = store::put_object(ObjectType::Tag, old.as_bytes());
+            assert_eq!(readings(&tag), vec![Some(commit); 4], "{old}");
+            assert_eq!(closure(&[tag], &[]).unwrap().len(), 3, "{old}");
+        }
+        // No object line first: no object, to any reader, though the
+        // header names one further on (which the reader of the whole
+        // header took until 2026-12) that the store does not hold.
+        for old in [format!("type commit\nobject {other}\ntag old\n\nlate\n"), format!("object {other} \ntype commit\ntag old\n"), "tag old\n\nnone\n".to_string(), String::new()] {
+            let tag = store::put_object(ObjectType::Tag, old.as_bytes());
+            assert_eq!(readings(&tag), vec![None; 4], "{old}");
+            // A clone is sent the tag and nothing under it.
+            assert_eq!(closure(&[tag], &[]).unwrap(), vec![(tag, ObjectType::Tag)], "{old}");
+            // A push that names it finds nothing missing, and the walk
+            // of the refs reads it and goes no further.
+            let mut known = BTreeMap::new();
+            assert_eq!(connected(&tag, &mut known), Ok(()));
+            assert_eq!(known, BTreeMap::from([(tag, ObjectType::Tag)]));
+            assert_eq!(history(&[tag]), BTreeMap::from([(tag, ObjectType::Tag)]));
         }
     }
 

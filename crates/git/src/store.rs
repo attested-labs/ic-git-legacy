@@ -95,7 +95,8 @@ thread_local! {
     );
 
     /// oid -> its pack type code, for the objects shown whole
-    /// (`shown_whole`).
+    /// (`shown_whole`): commits and tags since the marks began, trees
+    /// and blobs too since a push's walk stopped at them.
     static WHOLE: RefCell<StableBTreeMap<Oid, u8, Memory>> = RefCell::new(
         StableBTreeMap::init(crate::memory::get(crate::memory::MEM_WHOLE)),
     );
@@ -474,7 +475,11 @@ impl StoredObject {
     /// (`object <hex>`, which git requires first) without inflating the
     /// rest: a tag's message is the pusher's to make as long as a push
     /// carries, and a walk that follows tags (graph.rs) is not charged for
-    /// it. `None` for a tag whose first line names no object.
+    /// it. `None` for a tag whose first line names no object. The line
+    /// is read as every reader of a tag reads it
+    /// (`ic_git_types::tag::target`, which `object::tag_target` asks of
+    /// a tag's whole content): the two agree on every tag, one in git's
+    /// form and one stored before a push was held to it.
     pub fn tag_target(&self) -> Option<Oid> {
         self.tag_target_metered(&mut unmetered).unwrap_or(None)
     }
@@ -482,11 +487,9 @@ impl StoredObject {
     /// `tag_target`, metered as `parents_metered` is. `Err` when `work`
     /// stops the read.
     pub fn tag_target_metered(&self, work: &mut Work) -> Result<Option<Oid>, String> {
-        let mut line = [0u8; 48];
-        if Prefix::of(self.zlib()).read(&mut line, work)? < line.len() || !line.starts_with(b"object ") || line[47] != b'\n' {
-            return Ok(None);
-        }
-        Ok(std::str::from_utf8(&line[7..47]).ok().and_then(|hex| parse_oid(hex).ok()))
+        let mut line = [0u8; ic_git_types::tag::OBJECT_LINE];
+        let read = Prefix::of(self.zlib()).read(&mut line, work)?;
+        Ok(ic_git_types::tag::target(&line[..read]).and_then(|id| Oid::try_from(id.as_slice()).ok()))
     }
 
     /// The raw zlib(content) stream, pack-entry compatible.
@@ -544,21 +547,46 @@ pub fn get_object(oid: &Oid) -> Option<Vec<u8>> {
     Some(canonical)
 }
 
-/// The type of an object shown whole: one a walk of some repo's refs
-/// read (pack::history_in), so everything it reaches is in the store. A
-/// ref is set only to a tip whose every object is there, and nothing is
-/// ever taken out of the store, so what was whole once is whole for
-/// good, whichever repo's ref showed it: the mark is of the store, not
-/// of a repo. A walk that asks what is there stops at one, with no read
-/// of its value. An object with no mark is not known to lack anything;
-/// it has not been walked since the marks began (2026-12).
+/// The type of an object shown whole: one the store holds with
+/// everything it reaches (pack::children: a commit's tree and parents, a
+/// tag's object, a tree's entries but its submodules). A walk that asks
+/// what is there stops at one, with no read of its value: a commit's
+/// history is not walked again, a directory a push left as it was is not
+/// inflated, a file it left as it was is not loaded to learn it is a
+/// file.
+///
+/// Nothing is ever taken out of the store (no push, upload, import or
+/// repair removes an object, and none is deleted with its repo or its
+/// refs), so what was whole once is whole for good, whichever repo's
+/// walk showed it: the mark is of the store, not of a repo, and there is
+/// no unmarking. An object with no mark is not known to lack anything;
+/// no walk has shown it whole since the marks began (2026-12), and the
+/// next that meets it reads it.
+///
+/// A mark is made in three places, each for an object in the store at
+/// the time, and nowhere for one a push only carries: for what a walk of
+/// a repo's refs reads (pack::history_in: a ref is set only to a tip
+/// whose every object is there); for what a push's connectivity walks
+/// visited, once its pack is stored (pack::show_whole); and for what an
+/// upload's walk reads, a file as it is read and anything else once
+/// each object it names is marked (upload.rs `stage`).
 pub fn shown_whole(oid: &Oid) -> Option<ObjectType> {
     WHOLE.with(|w| w.borrow().get(oid)).and_then(ObjectType::from_pack_code)
 }
 
-/// Mark `oid`, an object of this type that a ref reaches, shown whole.
+/// Mark `oid`, an object of this type that the store holds with
+/// everything it reaches, shown whole. The caller has shown that
+/// (`shown_whole`): a wrong mark is a ref on history the store does not
+/// hold, for good.
 pub fn show_whole(oid: &Oid, object_type: ObjectType) {
     WHOLE.with(|w| w.borrow_mut().insert(*oid, object_type as u8));
+}
+
+/// Every mark (tests): for a check that each is of an object the store
+/// holds whole.
+#[cfg(test)]
+pub fn marks_for_tests() -> Vec<(Oid, u8)> {
+    WHOLE.with(|w| w.borrow().iter().map(|e| (*e.key(), e.value())).collect())
 }
 
 pub fn has_object(oid: &Oid) -> bool {
@@ -1249,6 +1277,15 @@ mod tests {
         assert_eq!(get_object_stored(&late).unwrap().tag_target(), None);
         let short = put_object(ObjectType::Tag, b"object 12\n");
         assert_eq!(get_object_stored(&short).unwrap().tag_target(), None);
+        // The id as git writes it, and the line's end after it.
+        for line in [format!("object {}\n", oid_hex(&target).to_uppercase()), format!("object {} \ntype blob\n", oid_hex(&target)), format!("object {}", oid_hex(&target))] {
+            let tag = put_object(ObjectType::Tag, line.as_bytes());
+            assert_eq!(get_object_stored(&tag).unwrap().tag_target(), None, "{line:?}");
+        }
+        // The first line alone is a tag's object, to this read as to
+        // the read of its whole content (`object::tag_target`).
+        let bare = put_object(ObjectType::Tag, format!("object {}\n", oid_hex(&target)).as_bytes());
+        assert_eq!(get_object_stored(&bare).unwrap().tag_target(), Some(target));
     }
 
     /// Ref names are held to git's own rules (check-ref-format), not only

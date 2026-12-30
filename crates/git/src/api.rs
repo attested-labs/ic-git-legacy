@@ -491,15 +491,17 @@ fn resolve_rev(repo: &str, rev: &str) -> Result<Oid, String> {
     peel(oid)
 }
 
-/// Follow annotated tags to the commit they name. A tag is inflated to
-/// read its target; what is not one is known by the type its stored
-/// value states, and is not inflated: a rev may name any object in the
-/// store by its id, a blob of the most an object may be included.
+/// Follow annotated tags to the commit they name. A tag's target is
+/// read off its first line (`StoredObject::tag_target`); what is not a
+/// tag is known by the type its stored value states, and is not
+/// inflated: a rev may name any object in the store by its id, a blob of
+/// the most an object may be included. A tag stored before 2026-12 that
+/// names no object on its first line peels to nothing, and is refused.
 fn peel(mut oid: Oid) -> Result<Oid, String> {
     for _ in 0..8 {
         let stored = store::get_object_stored(&oid).ok_or("object missing")?;
         match stored.object_type {
-            ObjectType::Tag => oid = object::tag_target(&stored.content())?,
+            ObjectType::Tag => oid = stored.tag_target().ok_or_else(|| format!("the tag {} names no object on its first line", store::oid_hex(&oid)))?,
             ObjectType::Commit => return Ok(oid),
             ty => return Err(format!("{} is a {}, not a commit", store::oid_hex(&oid), ty.as_str())),
         }
@@ -865,6 +867,12 @@ mod tests {
         let tag = |target: &Oid| store::put_object(ObjectType::Tag, format!("object {}\ntype commit\ntag t\n\nm\n", store::oid_hex(target)).as_bytes());
         assert_eq!(peel(tag(&tag(&c1))), Ok(c1));
         assert!(peel(tag(&blob)).unwrap_err().contains("is a blob"));
+        // A tag stored before a push's tags were held to git's form,
+        // its object named after its type: it names none, and peels to
+        // nothing, as every reader of it finds.
+        let old = store::put_object(ObjectType::Tag, format!("type commit\nobject {}\ntag t\n\nm\n", store::oid_hex(&c1)).as_bytes());
+        assert_eq!(peel(old), Err(format!("the tag {} names no object on its first line", store::oid_hex(&old))));
+        assert_eq!(get(&format!("/api/uninflated/commit/{}", store::oid_hex(&old))).status_code, 404);
 
         // A file past the single-response limit, by its stated size.
         let large = store::oid_of(ObjectType::Blob, b"a large file no read inflates");

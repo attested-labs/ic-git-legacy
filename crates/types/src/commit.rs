@@ -29,7 +29,7 @@ pub struct Header {
 
 /// The id on a line (without its newline) that is `prefix` and 40
 /// lowercase hex digits, and nothing else.
-fn id_line(line: &[u8], prefix: &[u8]) -> Option<[u8; 20]> {
+pub(crate) fn id_line(line: &[u8], prefix: &[u8]) -> Option<[u8; 20]> {
     let hex = line.strip_prefix(prefix)?;
     if hex.len() != 40 || !hex.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
         return None;
