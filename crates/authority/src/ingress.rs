@@ -3,7 +3,7 @@
 //! canister's tests hold the list to its `.did`.
 
 use candid::Principal;
-use ic_git_common::ingress::{Rule::{self, *}, CONSENT, MEMBER, READ, TENANT};
+use ic_git_common::ingress::{Rule::{self, *}, CONSENT, MEMBER, QUERY_ONLY, READ, TENANT};
 
 /// The git canister is a canister: its messages never come signed by a key.
 const GIT: Rule = NotIngress("only the git canister may call this");
@@ -115,45 +115,47 @@ pub const RULES: &[(&str, Rule)] = &[
     ("evm_registry_publish_site", MEMBER),
     // What a wallet asks before it signs.
     ("icrc21_canister_call_consent_message", CONSENT),
-    // The queries.
-    ("http_request", READ),
+    // The queries answered as queries alone: lists, histories, scans and
+    // HTTP, whose work grows with what the canister holds.
+    ("http_request", QUERY_ONLY),
+    ("get_mirrors_pending", QUERY_ONLY),
+    ("pending_cycles_deposits", QUERY_ONLY),
+    ("failed_cycles_deposits", QUERY_ONLY),
+    ("get_gas_charges", QUERY_ONLY),
+    ("gas_holds", QUERY_ONLY),
+    ("get_gas_totals", QUERY_ONLY),
+    ("get_gas_refills", QUERY_ONLY),
+    ("pending_gas_transfers", QUERY_ONLY),
+    ("failed_gas_transfers", QUERY_ONLY),
+    ("pending_icp_deposits", QUERY_ONLY),
+    ("failed_icp_deposits", QUERY_ONLY),
+    ("my_repos", QUERY_ONLY),
+    ("get_votes", QUERY_ONLY),
+    ("get_policy_proposals", QUERY_ONLY),
+    ("stranded_deposits", QUERY_ONLY),
+    ("get_deploy_history", QUERY_ONLY),
+    ("evm_deploy_history", QUERY_ONLY),
+    ("registry_pending_records", QUERY_ONLY),
+    // The queries of one record, which anyone may send as an update.
     ("dns_transform", READ),
     ("get_git_canister", READ),
-    ("get_mirrors_pending", READ),
     ("get_git_funding", READ),
     ("get_site_host_record", READ),
     ("cycle_balance", READ),
-    ("registry_pending_records", READ),
     ("list_authorized", READ),
-    ("pending_cycles_deposits", READ),
-    ("failed_cycles_deposits", READ),
-    ("pending_icp_deposits", READ),
-    ("failed_icp_deposits", READ),
     ("get_gas_ledger", READ),
     ("get_gas_account", READ),
-    ("get_gas_charges", READ),
-    ("gas_holds", READ),
-    ("get_gas_totals", READ),
     ("get_gas_float", READ),
-    ("get_gas_refills", READ),
-    ("pending_gas_transfers", READ),
-    ("failed_gas_transfers", READ),
-    ("stranded_deposits", READ),
     ("get_account", READ),
-    ("my_repos", READ),
     ("get_repo_info", READ),
-    ("get_votes", READ),
-    ("get_policy_proposals", READ),
     ("get_pricing", READ),
     ("get_compiler_workers", READ),
     ("get_deploy_config", READ),
     ("get_deploy_status", READ),
-    ("get_deploy_history", READ),
     ("deploy_queue_len", READ),
     ("get_evm_deploy_config", READ),
     ("get_evm_deploy_status", READ),
     ("evm_get_config", READ),
-    ("evm_deploy_history", READ),
     ("evm_next_nonce", READ),
     ("evm_get_registry", READ),
     ("names_get_config", READ),

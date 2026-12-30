@@ -780,6 +780,13 @@ fn every_method_has_its_ingress_rule() {
     assert_eq!(crate::ingress_rule("set_site"), Some(ic_git_common::ingress::MEMBER));
 }
 
+/// A query that reads more than one record has the guard that keeps it
+/// from running as an update, here as in the two canisters.
+#[test]
+fn a_query_answered_as_a_query_alone_is_guarded() {
+    assert_eq!(ic_git_common::ingress::unguarded(include_str!("lib.rs"), crate::ingress_rule), Vec::<String>::new());
+}
+
 /// Each side answers for its own tenants' calls: a repo's owner has
 /// standing for the authority's and the git side's, a stranger for
 /// neither.
