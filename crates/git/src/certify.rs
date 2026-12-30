@@ -1718,6 +1718,88 @@ mod tests {
         site::set_domains("box", vec![], vec![]).unwrap();
     }
 
+    /// Every site answer says `X-Content-Type-Options: nosniff`, once, and
+    /// its certificate covers it: a page, a chunk, the bare redirect, a
+    /// miss and a refusal, at the canister host and at the site's domain,
+    /// and the canister's own index, 404 and domains file beside them. An
+    /// answer the header was taken from is not the one certified, so a
+    /// gateway that checks refuses it. Until 2026-12 no answer here
+    /// carried it (audit 2026-12-21, a low).
+    #[test]
+    fn every_site_answer_says_nosniff_and_is_certified_so() {
+        let nosniff = |res: &HttpResponse| res.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("X-Content-Type-Options")).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        let without = |res: &HttpResponse| {
+            let mut bare = res.clone();
+            bare.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("X-Content-Type-Options"));
+            bare
+        };
+        for text in [cel_text(), full_text(), chunk_text()] {
+            assert!(text.contains("\"X-Content-Type-Options\""), "{text}");
+        }
+        store::create_repo("sniff").unwrap();
+        crate::mirror::ungated_for_tests("sniff");
+        site("sniff", b"<h1>sniff</h1>");
+        rebuild();
+        // Before a config: the no-site 404, and /site itself.
+        for url in ["/site/sniff/", "/site", "/site/"] {
+            let res = site::serve_url(url).unwrap();
+            assert_eq!(nosniff(&res), ["nosniff"], "{url}");
+            assert!(served_as_certified(url), "{url}");
+        }
+        site::set_config("sniff", String::new()).unwrap();
+        site::set_domains("sniff", vec!["sniff.example".into()], vec!["sniff.example".into()]).unwrap();
+        // At the canister host: pages, the bare redirect (308), misses.
+        for url in ["/site/sniff", "/site/sniff/", "/site/sniff/index.html", "/site/sniff/app/main.js", "/site/sniff/docs/", "/site/sniff/docs/a.txt", "/site/sniff/nope", "/site/sniff/app/"] {
+            let res = site::serve_url(url).unwrap();
+            assert_eq!(nosniff(&res), ["nosniff"], "{url}");
+            assert!(served_as_certified(url), "{url}");
+            let bare = without(&res);
+            let hash = Some(Sha256::digest(&bare.body).into());
+            let (_, c, _) = entry(url, HERE, "GET");
+            assert_ne!(here_cert(bare, hash), c, "{url}");
+        }
+        assert_eq!(site::serve_url("/site/sniff").unwrap().status_code, 308);
+        assert_eq!(site::serve_url("/site/sniff/nope").unwrap().status_code, 404);
+        // At the site's own domain: pages and its miss, for each method.
+        for sub in ["", "index.html", "app/main.js", "docs/", "nope"] {
+            let res = site::serve_at_domain("sniff", sub);
+            assert_eq!(nosniff(&res), ["nosniff"], "{sub:?}");
+            if sub != "nope" {
+                for method in METHODS {
+                    assert!(served_at_domain_as_certified("sniff", "sniff.example", method, sub), "{method} {sub:?}");
+                    let mut bare = without(&res);
+                    set_expression(&mut bare, full_text());
+                    let path = domain_url(sub);
+                    let hash = Some(Sha256::digest(&bare.body).into());
+                    let (_, c, _) = lookup(&path, Some("sniff.example"), method, 0).unwrap();
+                    assert_ne!(certify_full(method, &path, "sniff.example", &bare, hash), Some(c), "{method} {sub:?}");
+                }
+            }
+        }
+        // The canister's own answers beside them, and a site's refusals.
+        for res in [site::index_response(), site::not_found(), site::domains_response(), site::no_site(), site::miss("sniff"), site::too_large("sniff"), site::to_root("sniff")] {
+            assert_eq!(nosniff(&res), ["nosniff"], "{}", String::from_utf8_lossy(&res.body));
+        }
+        assert_eq!(nosniff(&canister_host_answer("/site/sniff/docs/a.txt").unwrap()), ["nosniff"], "a shadow");
+        site::set_domains("sniff", vec![], vec![]).unwrap();
+
+        // Each chunk of a file past one answer, certified for its Range.
+        big_site("sniffbig", "sniffbig.example");
+        rebuild();
+        for chunk in 0..3 {
+            let at_here = site::serve_url_chunk("/site/sniffbig/app.js", chunk).unwrap();
+            let at_domain = site::serve_at_domain_chunk("sniffbig", "app.js", chunk);
+            assert_eq!((at_here.status_code, nosniff(&at_here)), (206, vec!["nosniff".to_string()]), "{chunk}");
+            assert_eq!(nosniff(&at_domain), ["nosniff"], "{chunk}");
+            for method in METHODS {
+                assert!(chunk_certified("/site/sniffbig/app.js", HERE.unwrap(), method, chunk, &at_here), "{chunk} {method}");
+                assert!(!chunk_certified("/site/sniffbig/app.js", HERE.unwrap(), method, chunk, &without(&at_here)), "{chunk} {method}");
+                assert!(chunk_certified("/app.js", "sniffbig.example", method, chunk, &at_domain), "{chunk} {method}");
+                assert!(!chunk_certified("/app.js", "sniffbig.example", method, chunk, &without(&at_domain)), "{chunk} {method}");
+            }
+        }
+    }
+
     /// A site with a host of its own (site_hosts.rs) is served at its
     /// domains there. Here it has no entries at them, the domains file
     /// does not list them, a request at one is as at a domain no site

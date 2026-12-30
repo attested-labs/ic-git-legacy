@@ -379,8 +379,16 @@ pub fn not_found() -> HttpResponse {
 
 /// With the header that names what its certificate covers (certify.rs):
 /// on every answer of `serve` and on the pages beside it, before any is
-/// hashed.
+/// hashed. And with `X-Content-Type-Options: nosniff`
+/// (`ic_git_serve::headers::DEFAULTS`, as a site host's answers have it),
+/// which the certificate covers: a page, a chunk, a redirect, a miss or a
+/// refusal is taken by a browser for the type it says and no other, so a
+/// file of a bundle that is no script by its name (an upload, a JSON
+/// answer) is not run as one for what its bytes look like. Until 2026-12
+/// no site answer here said so (audit 2026-12-21, a low). Each answer
+/// passes here once.
 fn expressed(mut res: HttpResponse) -> HttpResponse {
+    ic_git_serve::headers::defaults(&mut res);
     res.headers.push(crate::certify::expression_header());
     res
 }

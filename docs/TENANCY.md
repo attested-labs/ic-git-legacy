@@ -1255,6 +1255,17 @@ headers that bind it to the commit (`X-Ic-Git-Repo`, `X-Ic-Git-Commit`,
 `X-Ic-Git-Path`). Two things a whole web app needs come with it
 (docs/LARGE_SITES.md, sections 2 and 4).
 
+Every answer of a site also says `X-Content-Type-Options: nosniff`
+(since 2026-12), at the canister's host and at a site's domain: a page,
+a chunk, the redirect to a site's root, a miss, a refusal. It is among
+the headers each certificate covers (crates/serve `CERTIFIED_HEADERS`),
+so a replica cannot leave it off. A browser then takes a file for what
+its content type says, and the types are by file name (crates/serve
+`content_type`): a script is `.js` or `.mjs`, a stylesheet `.css`, and
+one served under another name is not run or applied. The git canister
+reads no `_headers`, so a site that needs another value for a path has
+it at a site host (section "Site hosts").
+
 A file past one answer, 1,900,000 bytes (crates/git/src/site.rs
 `MAX_BODY`), is served in chunks of that size, each certified on its
 own, as DFINITY's asset certification serves them: the first chunk as a
