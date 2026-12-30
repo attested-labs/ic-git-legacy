@@ -349,6 +349,9 @@ fn part(repo: &str, oid: Oid, object_type: ObjectType, size: u64, offset: u64, p
         if object_type == ObjectType::Commit {
             ic_git_types::commit::parse(&content).map_err(|e| format!("commit {hex}: {e}"))?;
         }
+        if object_type == ObjectType::Tree {
+            ic_git_types::tree::check(&content).map_err(|e| format!("tree {hex}: {e}"))?;
+        }
         Some(store::stored_value_fast_metered(object_type, &content, &mut work)?)
     } else {
         None
@@ -870,6 +873,23 @@ mod tests {
         assert!(report.contains("ends past the object's 10 bytes"), "{report}");
         let report = send("parts", &request(Some(&format!("ic-part {wrong} blob {} 0", pack::MAX_OBJECT + 1)), b"1"));
         assert!(report.contains("the most is"), "{report}");
+    }
+
+    /// A tree sent in parts is held to git's form as one in a pack is
+    /// (`ic_git_types::tree`): a name twice is refused at the last part,
+    /// and nothing is stored.
+    #[test]
+    fn a_tree_of_two_readings_does_not_come_in_parts() {
+        fresh("trees");
+        let (a, b) = (oid(ObjectType::Blob, b"a"), oid(ObjectType::Blob, b"b"));
+        let twice = tree(&[("100644", "index.html", &a), ("100644", "index.html", &b)]);
+        let hex = store::oid_hex(&oid(ObjectType::Tree, &twice));
+        let report = send("trees", &request(Some(&format!("ic-part {hex} tree {} 0", twice.len())), &twice));
+        assert!(report.contains(&format!("unpack tree {hex}: it names 'index.html' twice")), "{report}");
+        assert!(!store::has_object(&oid(ObjectType::Tree, &twice)));
+        let once = tree(&[("100644", "app.js", &a), ("100644", "index.html", &b)]);
+        let hex = store::oid_hex(&oid(ObjectType::Tree, &once));
+        assert_eq!(line_of(&send("trees", &request(Some(&format!("ic-part {hex} tree {} 0", once.len())), &once))), format!("ic-part {hex} stored"));
     }
 
     /// Parts not added to within the hour are dropped; the object starts

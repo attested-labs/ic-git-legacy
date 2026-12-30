@@ -28,6 +28,12 @@ pub fn is_gitlink_mode(mode: &str) -> bool {
     mode == "160000"
 }
 
+/// A stored tree's entries, as they are. No push brings a tree that is not
+/// in git's form (`ic_git_types::tree::check`, asked at the pack read and
+/// the upload), so in one pushed since 2026-12 a name is there once and a
+/// directory's mode is `40000`; a tree stored before may still name one
+/// twice, and its readers differ on which entry they take (the first: the
+/// site, `oid_at_path`; the last: the diff).
 pub fn tree_entries(content: &[u8]) -> Result<Vec<TreeEntry>, String> {
     let mut out = Vec::new();
     let mut i = 0;
