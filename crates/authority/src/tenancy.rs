@@ -2177,9 +2177,12 @@ pub async fn vote(
 }
 
 /// May the deploy queue run this commit? Yes when the repo requires no votes
-/// (the default) or enough voters have approved.
+/// (the default) or enough voters have approved. No for a repo with no
+/// record: nothing says it requires no votes. Until 2026-12 that was a yes
+/// (audit 2026-12-21, a low), which only each caller's own check that the
+/// repo exists kept from being an approval of anything.
 pub fn approved(repo: &str, commit_hex: &str) -> bool {
-    let Some(m) = meta(repo) else { return true };
+    let Some(m) = meta(repo) else { return false };
     if m.required_votes == 0 {
         return true;
     }
@@ -3681,7 +3684,10 @@ mod tests {
         store::create_repo("t-unknown").unwrap();
         assert!(!repo_exists("t-unknown"));
         assert!(charge_push("t-unknown", 1).unwrap_err().contains("no such repo"));
+        // Nor is any commit of it approved: no record says it needs no votes.
+        assert!(!approved("t-unknown", &"ab".repeat(20)));
         test_repo("t-legacy");
+        assert!(approved("t-legacy", &"ab".repeat(20)), "a repo on record that requires no votes");
         let m = meta("t-legacy").unwrap();
         assert_eq!((m.owner, m.label.as_deref()), (None, Some("t-legacy")));
 

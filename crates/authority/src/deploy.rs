@@ -1390,6 +1390,11 @@ mod tests {
         assert!(!accept("made-up-name", parse_oid(&"2".repeat(40)).unwrap(), job));
         assert!(get_status("made-up-name").is_none() && queue_load().iter().all(|j| j.repo != "made-up-name"));
         assert!(crate::kv::get_json::<(u64, u32)>(&format!("{SUBMITTED_PREFIX}made-up-name")).is_none());
+        // Nor is a commit of it approved to install, should a job of one
+        // ever get that far.
+        assert!(still_approved("made-up-name", &"2".repeat(40), "installed").is_err());
+        held("made-up-name", &"2".repeat(40));
+        assert!(get_status("made-up-name").is_none());
     }
 
     /// An approval withdrawn after a deploy started stops its install: the
