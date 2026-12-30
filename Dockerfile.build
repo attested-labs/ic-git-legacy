@@ -59,10 +59,10 @@ RUN curl -fsSL -o /tmp/dfx.tar.gz \
 WORKDIR /build
 COPY . .
 
-# The committed canister_ids.json (ic) supplies the id, so this builds fully
-# offline. This runs the same cargo + ic-wasm pipeline dfx uses to install on
-# mainnet. build-env.sh sets the path remapping; sourcing it here rather than in
-# an ENV is what lets the native build reuse the same definition.
+# This runs the same cargo + ic-wasm pipeline dfx uses to install on
+# mainnet, fully offline. build-env.sh sets the path remapping; sourcing it
+# here rather than in an ENV is what lets the native build reuse the same
+# definition.
 #
 # The lockfile is enforced by `cargo fetch --locked`, not by an environment
 # variable. CARGO_NET_LOCKED is NOT a Cargo setting -- measured against cargo
@@ -80,11 +80,6 @@ RUN cargo fetch --locked --target wasm32-unknown-unknown \
     && cp target/wasm32-unknown-unknown/release/site_canister.wasm site_host.wasm \
     && cp target/site-host/site_host.wasm.gz site_host.wasm.gz \
     && sha256sum site_host.wasm site_host.wasm.gz | tee site_host.wasm.sha256 \
-    && dfx build --network ic git \
-    && sha256sum -c /tmp/Cargo.lock.sha256 \
-    && cp .dfx/ic/canisters/git/git.wasm combined_canister.wasm \
-    && gzip -9 -n -c combined_canister.wasm > combined_canister.wasm.gz \
-    && sha256sum combined_canister.wasm combined_canister.wasm.gz | tee combined_canister.wasm.sha256 \
     && dfx build --check authority \
     && sha256sum -c /tmp/Cargo.lock.sha256 \
     && cp .dfx/local/canisters/authority/authority.wasm authority_canister.wasm \
@@ -108,16 +103,14 @@ RUN cargo fetch --locked --target wasm32-unknown-unknown \
 # base image's, so the .gz is as reproducible as the .wasm. Both hashes are
 # printed; the on-chain hash matches the .gz line.
 #
-# The two modules the combined canister splits into (docs/CANISTER_SPLIT.md,
-# phase 3 step 12) are built next, by the same dfx pipeline: the authority
-# (authority_canister.wasm, for umobs after the cut) and the git canister
-# (git_canister.wasm, for the new canister). `dfx build --check` builds
-# without a canister id -- the git canister has none until it is created,
-# and the authority's is umobs' -- and the id reaches no byte of the module:
-# a --check build of the combined canister hashes the same as the --network
-# ic build above (measured at dfx 0.31.0), so the two hashes are what those
-# canisters will report once installed. Each is copied out and hashed
-# before the next build starts.
+# The two modules (docs/CANISTER_SPLIT.md) are built by the same dfx
+# pipeline: the authority (authority_canister.wasm, umobs) and the git
+# canister (git_canister.wasm, 34koz). `dfx build --check` builds without a
+# canister id, and the id reaches no byte of the module (measured at dfx
+# 0.31.0 against a --network ic build), so the two hashes are what those
+# canisters report once installed. Each is copied out and hashed before the
+# next build starts. Until 2026-12 a third module was built first, both
+# sides in one canister, which no mainnet canister ran after the cut.
 #
 # The governor (canisters/governor, docs/GOVERNANCE.md section 5) is built in
 # the same run, after ic-git's hashes are taken, with plain cargo: it carries
@@ -132,4 +125,4 @@ RUN cargo fetch --locked --target wasm32-unknown-unknown \
 ARG SOURCE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT}
 
-CMD ["cat", "/build/combined_canister.wasm.sha256", "/build/authority_canister.wasm.sha256", "/build/git_canister.wasm.sha256", "/build/governor.wasm.sha256", "/build/site_host.wasm.sha256"]
+CMD ["cat", "/build/authority_canister.wasm.sha256", "/build/git_canister.wasm.sha256", "/build/governor.wasm.sha256", "/build/site_host.wasm.sha256"]

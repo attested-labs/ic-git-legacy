@@ -2,9 +2,9 @@
 //! 12b): its principal (`GIT`), which an operator sets and which alone may
 //! call this side's git-facing endpoints; and the `GitSide` that sends it
 //! messages (`ic_git_types::wire`), one call each, except the release job
-//! and a record's artifact, whose replies come back in chunks. The combined build installs none of
-//! this: there the git side is `for_authority::Git`, in the same canister.
-//! The two-canister build (step 12c) installs `GIT_CANISTER` at init and
+//! and a record's artifact, whose replies come back in chunks. A test installs none of
+//! this: there the git side is `for_authority::Git`, in the same process.
+//! The canister installs `GIT_CANISTER` at init and
 //! upgrade and guards each git-facing endpoint (`charge_push`,
 //! `stage_job`, `submit_job`, `notify`) with `GIT.check_caller`.
 

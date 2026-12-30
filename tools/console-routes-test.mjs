@@ -16,7 +16,7 @@
 //   - the routes run before the git browser, which reads through them;
 //   - every method the console signs or queries on its own canisters is
 //     routed to one that has it: the git canister's methods in git.did,
-//     the rest in authority.did, and all of them in the combined build.
+//     the rest in authority.did.
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
@@ -25,12 +25,11 @@ const html = read('../browser/index.html');
 const block = (a, b) => html.slice(html.indexOf(a), html.indexOf(b));
 const Routes = new Function(block('// === routes ===', '// === end routes ===') + '\nreturn Routes;')();
 const ids = JSON.parse(read('../canister_ids.json'));
-const AUTH = ids.git.ic, GIT = ids.git_canister.ic;
+const AUTH = ids.authority.ic, GIT = ids.git_canister.ic;
 
 // A canister's service methods, as its .did declares them.
 const methods = did => new Set([...did.matchAll(/^\s*"?([a-z_0-9]+)"?\s*:\s*\(/gm)].map(m => m[1]));
 const git = methods(read('../canisters/git/git.did')), authority = methods(read('../canisters/authority/authority.did'));
-const combined = methods(read('../canisters/combined/combined.did'));
 
 const loc = (host, protocol = 'https:') => ({ hostname: host.replace(/:\d+$/, ''), host, protocol });
 const never = () => { throw new Error('asked'); };
@@ -133,7 +132,6 @@ for (const m of console_.matchAll(/IC\.query\(([^,]+), ('[a-z_0-9]+'|method)/g))
 for (const m of [...called, ...cfg]) {
   const want = Routes.canisterFor('git', 'authority', m);
   assert.ok((want === 'git' ? git : authority).has(m), m + ' is routed to the ' + want + ' canister, whose .did lacks it');
-  assert.ok(combined.has(m), m + ' is missing from the combined build');
 }
 for (const m of Routes.GIT_METHODS) assert.ok(git.has(m) && !authority.has(m), m + ' is listed as the git canister\'s, but authority.did has it too');
 assert.ok(called.size >= 20, 'found only ' + called.size + ' routed calls');

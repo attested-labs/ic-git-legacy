@@ -9,9 +9,8 @@
 //! write reached ic-git before this existed.
 //!
 //! Each side describes its own methods (`ic_git_authority::consent`,
-//! `ic_git_git::consent`), and a canister answers with whichever it holds:
-//! the two-canister builds each with one side's, the combined build with
-//! both. The list is closed. A method with no description gets
+//! `ic_git_git::consent`), and each canister answers with its own side's.
+//! The list is closed. A method with no description gets
 //! `UnsupportedCanisterCall`, so the wallet refuses it rather than showing a
 //! vague message; adding a method to the console means adding it to a
 //! side's list. The text describes what the call does to the caller's

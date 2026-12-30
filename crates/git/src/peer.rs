@@ -2,9 +2,9 @@
 //! step 12b): its principal (`AUTHORITY`), which this side takes at init
 //! and which alone may write the mirrors and ask what they govern; and the
 //! `AuthoritySide` that sends it messages (`ic_git_types::wire`), one call
-//! each, except a job, which goes in chunks. The combined build installs
+//! each, except a job, which goes in chunks. A test installs
 //! none of this: there the authority is `for_git::Authority`, in the same
-//! canister. The two-canister build (step 12c) installs
+//! process. The canister installs
 //! `AUTHORITY_CANISTER` at init and upgrade and guards each
 //! authority-facing endpoint (the mirror writes, `check_new_repo`,
 //! `create_repo`, `has_commit`, `standings`, `record_artifact`, `release_job`,

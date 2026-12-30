@@ -8,9 +8,8 @@
 # through the local gateway. Every check prints PASS or FAIL; the script
 # exits non-zero if any failed.
 #
-#   tools/e2e-local.sh                 # the whole pass, on the combined canister
-#   E2E_SPLIT=1 tools/e2e-local.sh     # the same flows across the two canisters
-#                                      # (docs/CANISTER_SPLIT.md, phase 3 step 12c)
+#   tools/e2e-local.sh                 # the whole pass, on the authority and
+#                                      # git canisters (docs/CANISTER_SPLIT.md)
 #   KEEP=1 tools/e2e-local.sh          # leave the network running after
 #   E2E_PORT=4960 tools/e2e-local.sh   # another port (default 4950)
 #   NAMES_REPO=../ic-name-service ...  # where ic-name-service is (optional)
@@ -46,25 +45,22 @@
 # second ic-git (docs/GOVERNOR.md: made immutable, an upgrade staged and
 # voted, the policy grown, an objection, a withdrawal, the handover); the
 # freeze and the copy (docs/CANISTER_SPLIT.md, step 13: the git side
-# frozen, its writes refused naming the cut, a git canister pulling every
-# record in pages, and both digests agreeing); the console's query-backed
-# reads through the page's own code, and the /api reads; and last, the cut
-# itself (step 16: the copy pulled afresh and governed, the combined
-# canister upgraded to the authority build, the copy named, every mirror
-# rewritten, the copy thawed and pushed to, and the old URLs redirected:
-# a site in curl, a remote in git, which fetches through it).
+# frozen, its writes refused naming the cut, a second git canister pulling
+# every record in pages, and both digests agreeing); the console's
+# query-backed reads through the page's own code, and the /api reads; and
+# last, the old host's URLs (step 16.6: the authority redirects the remotes
+# and sites it served before the cut: a site in curl, a remote in git,
+# which fetches through it).
 #
-# E2E_SPLIT=1 runs the user flows against the authority and git canisters
-# instead: the git canister is governed before the authority names it (the
-# setter's rule), each side refuses the other's messages from anyone else,
-# a job larger than a message crosses in chunks, deploy_now's job comes back
-# staged, each canister is upgraded in place (the git canister by its
-# governor), and a second authority is upgraded while a mirror write its
-# stopped git canister has not taken is still pending, which post_upgrade
-# leaves to the retry. The freeze and the copy, the upgrade from BASE_REF and the
-# governor's own section run only on the combined canister: the first two
-# are the cut's rehearsal, the third the governor's, and none changes
-# with the split.
+# The flows run against the authority and git canisters: the git canister
+# is governed before the authority names it (the setter's rule), each side
+# refuses the other's messages from anyone else, a job larger than a
+# message crosses in chunks, deploy_now's job comes back staged, each
+# canister is upgraded in place (the git canister by its governor), and a
+# second authority is upgraded while a mirror write its stopped git
+# canister has not taken is still pending, which post_upgrade leaves to
+# the retry. Until 2026-12 a default run used a third build, both sides in
+# one canister, which no deployment ran after the cut of 2026-11.
 #
 # Not covered: wallet writes (OISY signs mainnet only), the EVM leg (no EVM
 # RPC locally), ICP recovery paths (lost reply, refund), expiry by time.
@@ -76,7 +72,6 @@ PORT=${E2E_PORT:-4950}
 KEEP=${KEEP:-0}
 # What the status of a deploy whose source nests too deeply says.
 DEEP_OUTCOME=${DEEP_OUTCOME:-nested too deeply}
-SPLIT=${E2E_SPLIT:-0}
 # The release a mainnet upgrade starts from: by default the newest tag. Set
 # it to what mainnet actually runs (tools/check-module-hash.sh says whether
 # that is a recorded release).
@@ -135,14 +130,14 @@ call() {
 }
 ok_text() { sed -n 's/.*Ok = "\([^"]*\)".*/\1/p'; }
 # ic WHO METHOD ARGS...: the call, to whichever canister has the method.
-# One canister has them all; with E2E_SPLIT the git canister has the
+# The git canister has the
 # methods of GIT_METHODS (read from the two candid files once they are
 # known, below) and the authority the rest (docs/CANISTER_SPLIT.md, step
 # 12, "Where the endpoints land").
 GIT_METHODS=
 ic() {
   local who=$1 m=$2; shift 2
-  if [ "$SPLIT" = 1 ] && [[ "$GIT_METHODS" != *" $m "* ]]; then
+  if [[ "$GIT_METHODS" != *" $m "* ]]; then
     call "$who" authority "$m" "$@"
   else
     call "$who" git "$m" "$@"
@@ -178,23 +173,17 @@ section "build"
 # The site host module first: the git canister carries it (crates/git/
 # build.rs, docs/LARGE_SITES.md, section 1).
 (cd "$ROOT" && ./tools/build-site-host.sh)
-(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister)
+(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister)
 REL=$ROOT/target/wasm32-unknown-unknown/release
-# A second build of the git and combined canisters: the same code,
-# carrying another site host module (the same wasm gzipped at another
-# level, so another hash), which "a site host, upgraded" upgrades to and
-# back. It is made in the same target directory, so the first build is
-# kept in $WORK.
-cp "$REL/combined_canister.wasm" "$REL/git_canister.wasm" "$WORK/"
+# A second build of the git canister: the same code, carrying another site
+# host module (the same wasm gzipped at another level, so another hash),
+# which "a site host, upgraded" upgrades to and back. It is made in the
+# same target directory, so the first build is kept in $WORK.
+cp "$REL/git_canister.wasm" "$WORK/"
 gzip -1 -n -c "$REL/site_canister.wasm" >"$WORK/site_host_variant.wasm.gz"
-(cd "$ROOT" && IC_GIT_SITE_HOST_WASM="$WORK/site_host_variant.wasm.gz" cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p git_canister)
-cp "$REL/combined_canister.wasm" "$WORK/combined_canister_variant.wasm"
+(cd "$ROOT" && IC_GIT_SITE_HOST_WASM="$WORK/site_host_variant.wasm.gz" cargo build -q --target wasm32-unknown-unknown --release -p git_canister)
 cp "$REL/git_canister.wasm" "$WORK/git_canister_variant.wasm"
-GIT_VARIANT=$WORK/combined_canister_variant.wasm
 GITC_VARIANT=$WORK/git_canister_variant.wasm
-# The combined canister (umobs until the cut), and the two it splits into.
-GIT_WASM=$WORK/combined_canister.wasm
-DID=$ROOT/canisters/combined/combined.did
 AUTH_WASM=$REL/authority_canister.wasm
 AUTH_DID=$ROOT/canisters/authority/authority.did
 GITC_WASM=$WORK/git_canister.wasm
@@ -208,36 +197,28 @@ if [ -d "$NAMES_REPO/canisters/names" ]; then
   (cd "$NAMES_REPO" && cargo build -q --target wasm32-unknown-unknown --release -p name_canister)
   NAMES_WASM=$NAMES_REPO/target/wasm32-unknown-unknown/release/name_canister.wasm
 fi
-echo "ic-git wasm: $GIT_WASM${NAMES_WASM:+; ic-name-service wasm: $NAMES_WASM}"
-BASE_WASM=
-if [ "$SPLIT" = 1 ]; then
-  echo "two canisters: $AUTH_WASM and $GITC_WASM"
-elif [ -n "$BASE_REF" ] && [ "$BASE_REF" != none ]; then
+echo "ic-git wasm: $AUTH_WASM and $GITC_WASM${NAMES_WASM:+; ic-name-service wasm: $NAMES_WASM}"
+BASE_AUTH_WASM=
+if [ -n "$BASE_REF" ] && [ "$BASE_REF" != none ]; then
   # Built from a worktree of the release, into its own target dir so later
   # runs reuse it.
   BASE_SRC=$WORK/base-src
-  # Releases before v0.3.8 left state (bare-name tokens, unrecorded gated
-  # sites, unindexed labels, repos the authority has no record of, empty
-  # mirrors) that only one-time upgrade paths converted; mainnet has run
-  # them and this build no longer carries them. v0.3.8 is the first
-  # release with the authority's own repo records (phase 3, step 7).
-  if ! git -C "$ROOT" merge-base --is-ancestor e55d0bc "$BASE_REF"; then
-    echo "BASE_REF $BASE_REF is older than v0.3.8; upgrades from it are no longer supported" >&2
+  # v0.3.9 is the first release with the two canisters (the split's step
+  # 12): an upgrade from one module of both sides is the cut of 2026-11,
+  # which mainnet has made and this build no longer rehearses.
+  if [ ! -d "$BASE_SRC" ]; then git -C "$ROOT" worktree add -q --detach "$BASE_SRC" "$BASE_REF"; fi
+  if [ ! -d "$BASE_SRC/canisters/authority" ]; then
+    echo "BASE_REF $BASE_REF has no authority canister; upgrades from before the canister split are no longer supported" >&2
     exit 1
   fi
-  git -C "$ROOT" worktree add -q --detach "$BASE_SRC" "$BASE_REF"
-  # Releases before step 12 of the canister split call the canister
-  # git_canister, in canisters/git.
-  if [ -d "$BASE_SRC/canisters/combined" ]; then
-    BASE_PKG=combined_canister BASE_DID=$BASE_SRC/canisters/combined/combined.did
-  else
-    BASE_PKG=git_canister BASE_DID=$BASE_SRC/canisters/git/git.did
-  fi
+  BASE_AUTH_DID=$BASE_SRC/canisters/authority/authority.did
+  BASE_GITC_DID=$BASE_SRC/canisters/git/git.did
   # The base runs no site host of its own (releases from v0.3.27 refuse to
   # build without the module unless told so).
-  (cd "$BASE_SRC" && IC_GIT_SITE_HOST_WASM=none CARGO_TARGET_DIR="$ROOT/target/e2e-base" cargo build -q --target wasm32-unknown-unknown --release -p "$BASE_PKG")
-  BASE_WASM=$ROOT/target/e2e-base/wasm32-unknown-unknown/release/$BASE_PKG.wasm
-  echo "base release $BASE_REF: $BASE_WASM"
+  (cd "$BASE_SRC" && IC_GIT_SITE_HOST_WASM=none CARGO_TARGET_DIR="$ROOT/target/e2e-base" cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister)
+  BASE_AUTH_WASM=$ROOT/target/e2e-base/wasm32-unknown-unknown/release/authority_canister.wasm
+  BASE_GITC_WASM=$ROOT/target/e2e-base/wasm32-unknown-unknown/release/git_canister.wasm
+  echo "base release $BASE_REF: $BASE_AUTH_WASM and $BASE_GITC_WASM"
 fi
 
 section "network"
@@ -246,24 +227,23 @@ if [ -n "$NAMES_WASM" ]; then
   NAMES_ENTRY=",
     \"names\": { \"type\": \"custom\", \"wasm\": \"$NAMES_WASM\", \"candid\": \"$NAMES_REPO/canisters/names/names.did\", \"build\": [] }"
 fi
-# With E2E_SPLIT, "git" is the git canister and "authority" the authority;
-# "gitgov" is the git canister's governor (the authority is left to the
-# operator, as "git" is on the combined run). Otherwise "git" is the
-# combined canister and the rest go unused.
-if [ "$SPLIT" = 1 ]; then
-  GIT_ENTRY="\"git\": { \"type\": \"custom\", \"wasm\": \"$GITC_WASM\", \"candid\": \"$GITC_DID\", \"build\": [] }"
-else
-  GIT_ENTRY="\"git\": { \"type\": \"custom\", \"wasm\": \"$GIT_WASM\", \"candid\": \"$DID\", \"build\": [] }"
-fi
+# "git" is the git canister and "authority" the authority; "gitgov" is the
+# git canister's governor (the authority is left to the operator). "ruled"
+# is a second authority, the governor's own section's target; "copy" a
+# second git canister, which imports the first; the "base-" three run the
+# release the upgrade section starts from, and the "pending-" three the
+# upgrade with a mirror write pending.
 cat > "$WORK/dfx.json" <<EOF
 {
   "version": 1,
   "canisters": {
-    $GIT_ENTRY,
+    "git": { "type": "custom", "wasm": "$GITC_WASM", "candid": "$GITC_DID", "build": [] },
     "authority": { "type": "custom", "wasm": "$AUTH_WASM", "candid": "$AUTH_DID", "build": [] },
     "gitgov": { "type": "custom", "wasm": "$GOV_WASM", "candid": "$ROOT/canisters/governor/governor.did", "build": [] },
-    "base": { "type": "custom", "wasm": "$GIT_WASM", "candid": "$DID", "build": [] },
-    "ruled": { "type": "custom", "wasm": "$GIT_WASM", "candid": "$DID", "build": [] },
+    "base-auth": { "type": "custom", "wasm": "$AUTH_WASM", "candid": "$AUTH_DID", "build": [] },
+    "base-git": { "type": "custom", "wasm": "$GITC_WASM", "candid": "$GITC_DID", "build": [] },
+    "base-gov": { "type": "custom", "wasm": "$GOV_WASM", "candid": "$ROOT/canisters/governor/governor.did", "build": [] },
+    "ruled": { "type": "custom", "wasm": "$AUTH_WASM", "candid": "$AUTH_DID", "build": [] },
     "copy": { "type": "custom", "wasm": "$GITC_WASM", "candid": "$GITC_DID", "build": [] },
     "copygov": { "type": "custom", "wasm": "$GOV_WASM", "candid": "$ROOT/canisters/governor/governor.did", "build": [] },
     "governor": { "type": "custom", "wasm": "$GOV_WASM", "candid": "$ROOT/canisters/governor/governor.did", "build": [] },
@@ -280,55 +260,48 @@ OPP=$(dfx identity get-principal --identity "$OP")
 # The dfx name of the canister that holds accounts and repos: what the
 # controller checks below are made against.
 AUTH=git
-if [ "$SPLIT" = 1 ]; then
-  AUTH=authority
-  # More than the git canister: the funding section below raises the
-  # floor past what the git canister holds, and the authority never sends
-  # what would leave itself under the floor.
-  (cd "$WORK" && dfx canister create authority --identity "$OP" --no-wallet --with-cycles 400000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install authority --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
-  A=$(cd "$WORK" && dfx canister id authority)
-  (cd "$WORK" && dfx canister create git --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install git --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$A\" })" >/dev/null 2>&1)
-  G=$(cd "$WORK" && dfx canister id git)
-  section "the git canister is named once it is governed"
-  # docs/CANISTER_SPLIT.md, step 12: the setter checks, through canister_info,
-  # that one canister alone controls the git canister and that it has no
-  # controllers itself -- a governor. Until then nothing crosses.
-  expect "the authority is not its own git canister" "$(call "$OP" authority set_git_canister "(principal \"$A\")")" 'its own git canister'
-  expect "a git canister controlled by a person is refused" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'controller|canister_info'
-  expect "  ...and nothing is named" "$(call "$OP" authority get_git_canister --query)" '^\(null\)$'
-  expect "  ...so a repo cannot be created yet" "$(call "$OP" authority create_repo '("too-early")')" 'not named yet|not delivered'
-  (cd "$WORK" && dfx canister create gitgov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install gitgov --identity "$OP" --wasm "$GOV_WASM" \
-    --argument "(record { target = principal \"$G\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
-  GITGOV=$(cd "$WORK" && dfx canister id gitgov)
-  (cd "$WORK" && dfx canister update-settings gitgov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister update-settings git --set-controller "$GITGOV" --yes --identity "$OP" >/dev/null 2>&1)
-  expect "governed by a governor with no controllers: named" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'Ok'
-  expect "  ...the same again is fine" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'Ok'
-  expect "  ...another is refused: named once" "$(call "$OP" authority set_git_canister "(principal \"$A\")")" 'named once'
-  expect "  ...a tenant cannot name it" "$(call "$TEN" authority set_git_canister "(principal \"$G\")")" 'is not an operator'
-  expect "the authority knows its git canister" "$(call "$OP" authority get_git_canister --query)" "principal \"$G\""
-  expect "the git canister knows its authority" "$(ic "$OP" get_authority --query)" "principal \"$A\""
-  # Called on the git canister by name: the router would send these to the
-  # authority, which has create_repo for people and no set_approved.
-  expect "the authority's messages are refused from anyone else" "$(call "$OP" git set_approved '(record { repo = "x"; seq = 1 : nat64; approved = null; retry = null })')" 'only the authority may call this'
-  expect "  ...create_repo on the git canister too" "$(call "$OP" git create_repo '(record { name = "x" })')" 'only the authority may call this'
-  expect "the git canister's messages likewise" "$(call "$OP" authority charge_push '(record { repo = "x"; bytes = 1 : nat64 })')" 'only the git canister may call this'
-  expect "  ...submit_job too" "$(call "$OP" authority submit_job '(record { seq = 1 : nat64; repo = "x"; commit = "0"; staged = 0 : nat32; tail = blob "" })')" 'only the git canister may call this'
-  expect "the git host has no feed" "$(curl -s -o /dev/null -w '%{http_code}' "http://$G.raw.localhost:$PORT/feed")" '^404$'
-  # The git canister's record (step 12d): its controller asks it, it asks
-  # the authority, and nobody else may ask either.
-  expect "only a controller may ask the git canister for its record" "$(call "$OP" git registry_publish_canister "(\"$(printf 'a%.0s' $(seq 40))\", \"$(printf 'b%.0s' $(seq 64))\")")" 'only a controller'
-  expect "  ...and only the git canister may ask the authority to publish it" "$(call "$OP" authority publish_git_record "(record { commit = \"$(printf 'a%.0s' $(seq 40))\"; module_sha256 = \"$(printf 'b%.0s' $(seq 64))\" })")" 'only the git canister may call this'
-  expect "the git canister says what it holds" "$(call "$OP" git cycle_balance --query)" '^\([0-9_]+ : nat64\)$'
-else
-  (cd "$WORK" && dfx canister create git --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install git --identity "$OP" --wasm "$GIT_WASM" >/dev/null 2>&1)
-  G=$(cd "$WORK" && dfx canister id git)
-  A=$G
-fi
+AUTH=authority
+# More than the git canister: the funding section below raises the
+# floor past what the git canister holds, and the authority never sends
+# what would leave itself under the floor.
+(cd "$WORK" && dfx canister create authority --identity "$OP" --no-wallet --with-cycles 400000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install authority --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
+A=$(cd "$WORK" && dfx canister id authority)
+(cd "$WORK" && dfx canister create git --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install git --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$A\" })" >/dev/null 2>&1)
+G=$(cd "$WORK" && dfx canister id git)
+section "the git canister is named once it is governed"
+# docs/CANISTER_SPLIT.md, step 12: the setter checks, through canister_info,
+# that one canister alone controls the git canister and that it has no
+# controllers itself -- a governor. Until then nothing crosses.
+expect "the authority is not its own git canister" "$(call "$OP" authority set_git_canister "(principal \"$A\")")" 'its own git canister'
+expect "a git canister controlled by a person is refused" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'controller|canister_info'
+expect "  ...and nothing is named" "$(call "$OP" authority get_git_canister --query)" '^\(null\)$'
+expect "  ...so a repo cannot be created yet" "$(call "$OP" authority create_repo '("too-early")')" 'not named yet|not delivered'
+(cd "$WORK" && dfx canister create gitgov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install gitgov --identity "$OP" --wasm "$GOV_WASM" \
+  --argument "(record { target = principal \"$G\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
+GITGOV=$(cd "$WORK" && dfx canister id gitgov)
+(cd "$WORK" && dfx canister update-settings gitgov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
+(cd "$WORK" && dfx canister update-settings git --set-controller "$GITGOV" --yes --identity "$OP" >/dev/null 2>&1)
+expect "governed by a governor with no controllers: named" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'Ok'
+expect "  ...the same again is fine" "$(call "$OP" authority set_git_canister "(principal \"$G\")")" 'Ok'
+expect "  ...another is refused: named once" "$(call "$OP" authority set_git_canister "(principal \"$A\")")" 'named once'
+expect "  ...a tenant cannot name it" "$(call "$TEN" authority set_git_canister "(principal \"$G\")")" 'is not an operator'
+expect "the authority knows its git canister" "$(call "$OP" authority get_git_canister --query)" "principal \"$G\""
+expect "the git canister knows its authority" "$(ic "$OP" get_authority --query)" "principal \"$A\""
+# Called on the git canister by name: the router would send these to the
+# authority, which has create_repo for people and no set_approved.
+expect "the authority's messages are refused from anyone else" "$(call "$OP" git set_approved '(record { repo = "x"; seq = 1 : nat64; approved = null; retry = null })')" 'only the authority may call this'
+expect "  ...create_repo on the git canister too" "$(call "$OP" git create_repo '(record { name = "x" })')" 'only the authority may call this'
+expect "the git canister's messages likewise" "$(call "$OP" authority charge_push '(record { repo = "x"; bytes = 1 : nat64 })')" 'only the git canister may call this'
+expect "  ...submit_job too" "$(call "$OP" authority submit_job '(record { seq = 1 : nat64; repo = "x"; commit = "0"; staged = 0 : nat32; tail = blob "" })')" 'only the git canister may call this'
+expect "the git host has no feed" "$(curl -s -o /dev/null -w '%{http_code}' "http://$G.raw.localhost:$PORT/feed")" '^404$'
+# The git canister's record (step 12d): its controller asks it, it asks
+# the authority, and nobody else may ask either.
+expect "only a controller may ask the git canister for its record" "$(call "$OP" git registry_publish_canister "(\"$(printf 'a%.0s' $(seq 40))\", \"$(printf 'b%.0s' $(seq 64))\")")" 'only a controller'
+expect "  ...and only the git canister may ask the authority to publish it" "$(call "$OP" authority publish_git_record "(record { commit = \"$(printf 'a%.0s' $(seq 40))\"; module_sha256 = \"$(printf 'b%.0s' $(seq 64))\" })")" 'only the git canister may call this'
+expect "the git canister says what it holds" "$(call "$OP" git cycle_balance --query)" '^\([0-9_]+ : nat64\)$'
 # HTTP: git, /site/ and the git half of /api on the git canister; the
 # authority's half of /api and the feeds on the authority.
 HOST="$G.raw.localhost:$PORT"
@@ -1259,9 +1232,7 @@ HMEM=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*memory = \([0-9]*\)
 ic "$OP" charge_rent_now >/dev/null
 HCYC2=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*cycles = \([0-9]*\).*/\1/p')
 expect "  ...above its floor, not topped up" "$([ "$HCYC2" -le "$HCYC" ] && echo kept) $(rec_field top_ups_that_day) $(rec_field topped_up)" '^kept 0 0$'
-if [ "$SPLIT" = 1 ]; then
-  expect "  ...and the tick ignored nothing the git canister answered" "$(flat "$(call "$OP" authority get_git_funding --query)")" 'site_hosts_failure = null'
-fi
+expect "  ...and the tick ignored nothing the git canister answered" "$(flat "$(call "$OP" authority get_git_funding --query)")" 'site_hosts_failure = null'
 echo "site host: copy of e2e-large ${H1_BYTES} bytes in ${H1_INSTR} instructions; git canister cycles ${GIT_CYC0} -> ${GIT_CYC1}; host held ${HCYC} cycles, memory ${HMEM} bytes"
 # The host stays on: "a site host, upgraded" below upgrades it, and then
 # turns it off.
@@ -1427,7 +1398,7 @@ expect "/api votes: the objection with its reason" "$VOTES" '"decision":"object"
 expect "  ...and the count" "$VOTES" '"approvals":1,"objections":1,"required":1,"reached":false'
 # The wallet's consent message for an objection names the reason: OISY shows
 # it to the signer. The encoded argument comes from the codec vectors.
-ARG=$(cd "$ROOT" && cargo test -q -p combined_canister --test candid_vectors -- --nocapture 2>/dev/null | awk '$1 == "args:cast_ballot_object" { print $2 }' | sed 's/../\\&/g')
+ARG=$(cd "$ROOT" && cargo test -q -p authority_canister --test candid_vectors -- --nocapture 2>/dev/null | awk '$1 == "args:cast_ballot_object" { print $2 }' | sed 's/../\\&/g')
 CONSENT=$(ic anonymous icrc21_canister_call_consent_message "(record { method = \"cast_ballot\"; arg = blob \"$ARG\"; user_preferences = record { metadata = record { language = \"en\"; utc_offset_minutes = null }; device_spec = null } })")
 expect "consent message: an objection, with its reason" "$CONSENT" 'Object to commit 0123456789abcdef0123456789abcdef01234567 in .*Reason: skips the migration'
 OUT=$(ic "$V2" cast_ballot "(\"e2e-app\", \"$A2\", variant { Approve }, null)")
@@ -1640,7 +1611,6 @@ expect "  ...and the operators' run says there is no chain to refill on" "$(ic "
 expect "a tenant may not pay for a fresh read of it" "$(ic "$TEN" gas_float_refresh)" 'is not an operator'
 expect "a table without the floor keeps the default" "$(ic "$OP" get_pricing --query)" 'git_canister_floor = opt \(1_000_000_000_000 : nat64\)'
 
-if [ "$SPLIT" = 1 ]; then
 section "funding the git canister"
 # docs/CANISTER_SPLIT.md, step 12d: what tenants paid for git-side work
 # (pushes, rent) is the pool, and the rent timer sends the floor's worth
@@ -1678,9 +1648,7 @@ FUND=$(funding)
 expect "  ...on record, not from the pool" "$FUND" "sent = $(( SENT2 + 1000000000000 )) : nat64"
 expect "  ...and not asked what it held" "$FUND" 'balance_before = null'
 call "$OP" authority set_pricing "$(pricing 1000000000000)" >/dev/null
-fi
 
-if [ "$SPLIT" != 1 ]; then
 section "the freeze and the copy (step 13)"
 # docs/CANISTER_SPLIT.md, step 13: an operator freezes the git side, and
 # what writes it is refused with a message naming the cut, uncharged;
@@ -1711,7 +1679,7 @@ expect "membership changes stay open" "$(ic "$TEN" add_member "(\"e2e-app\", pri
 ic "$TEN" remove_member "(\"e2e-app\", principal \"$OPP\")" >/dev/null
 # The copy: a git canister answering to this one, named as the importer.
 (cd "$WORK" && dfx canister create copy --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
-(cd "$WORK" && dfx canister install copy --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$G\" })" >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install copy --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$A\" })" >/dev/null 2>&1)
 C=$(cd "$WORK" && dfx canister id copy)
 expect "a stranger cannot read the export" "$(ic "$TEN" export_page '(null)')" 'is not an operator'
 expect "the exporter cannot be its own importer" "$(ic "$OP" set_importer "(principal \"$G\")")" 'own importer'
@@ -1765,30 +1733,25 @@ commit site/f.txt f after-thaw
 expect "  ...and pushes are taken again" "$(signed "$URL")" 'main -> main'
 # The pushed commit awaits votes (K = 2); the upgrade below takes the site
 # as it finds it. The copy stays frozen, as it would until the cut.
-fi
 
 section "upgrade in place (same build)"
 BEFORE=$(served)
-if [ "$SPLIT" = 1 ]; then
-  # --upgrade-unchanged: dfx skips a module it finds installed, and
-  # post_upgrade would never run.
-  expect "the authority upgrades in place" "$( (cd "$WORK" && dfx canister install authority --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1) && echo '<upgraded>' || true)" '<upgraded>$'
-  # The git canister is governed: its upgrade is a proposal (docs/GOVERNOR.md).
-  GOVN=gitgov
-  GITC_SHA=$(sha "$GITC_WASM")
-  UG=$(gov "$OP" propose "$(upgrade_to "$GITC_SHA")" | id_of)
-  expect "the git canister's upgrade is proposed to its governor" "$UG" '^[0-9]+$'
-  stage "$OP" "$UG" "$GITC_WASM" >/dev/null
-  UGOUT=$(flat "$(gov "$OP" vote "($UG : nat64, variant { Approve }, null)")")
-  expect "  ...and executed" "$UGOUT" "upgraded $G to $GITC_SHA"
-  # The new code asked the authority to publish ic-git#git: the authority
-  # read the module hash the IC holds for the git canister and found it the
-  # stated one (a mismatch would say so), and had no registry to publish to.
-  expect "  ...and the git canister's record went to the authority, which checked its module (no registry here)" "$UGOUT" 'record not published: no (EVM config|registry)'
-  GOVN=governor
-else
-  expect "the canister upgrades in place" "$( (cd "$WORK" && dfx canister install git --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$GIT_WASM" 2>&1) && echo '<upgraded>' || true)" '<upgraded>$'
-fi
+# --upgrade-unchanged: dfx skips a module it finds installed, and
+# post_upgrade would never run.
+expect "the authority upgrades in place" "$( (cd "$WORK" && dfx canister install authority --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1) && echo '<upgraded>' || true)" '<upgraded>$'
+# The git canister is governed: its upgrade is a proposal (docs/GOVERNOR.md).
+GOVN=gitgov
+GITC_SHA=$(sha "$GITC_WASM")
+UG=$(gov "$OP" propose "$(upgrade_to "$GITC_SHA")" | id_of)
+expect "the git canister's upgrade is proposed to its governor" "$UG" '^[0-9]+$'
+stage "$OP" "$UG" "$GITC_WASM" >/dev/null
+UGOUT=$(flat "$(gov "$OP" vote "($UG : nat64, variant { Approve }, null)")")
+expect "  ...and executed" "$UGOUT" "upgraded $G to $GITC_SHA"
+# The new code asked the authority to publish ic-git#git: the authority
+# read the module hash the IC holds for the git canister and found it the
+# stated one (a mismatch would say so), and had no registry to publish to.
+expect "  ...and the git canister's record went to the authority, which checked its module (no registry here)" "$UGOUT" 'record not published: no (EVM config|registry)'
+GOVN=governor
 expect "site unchanged" "$(served)" "^${BEFORE%% *} ${BEFORE#* }"
 expect "  ...certified again, from stable memory" "$(nserved)" "^${BEFORE%% *} ${BEFORE#* }"
 expect "  ...every site, in the upgrade's own message (none waits for the rebuild's timer)" "$(call "$OP" git sites_to_certify --query)" '^\(0 : nat64\)$'
@@ -1809,17 +1772,13 @@ host_installed() { at_sh "$TEN" status --query | sed -E 's/([0-9])_/\1/g' | sed 
 host_reinstalled() { for _ in $(seq 120); do [ "$(host_installed)" -gt "$1" ] 2>/dev/null && return 0; sleep 1; done; return 1; }
 carried() { ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p'; }
 git_upgrade() {
-  if [ "$SPLIT" = 1 ]; then
-    GOVN=gitgov
-    local u; u=$(gov "$OP" propose "$(upgrade_to "$(sha "$1")")" | id_of)
-    stage "$OP" "$u" "$1" >/dev/null
-    flat "$(gov "$OP" vote "($u : nat64, variant { Approve }, null)")"
-    GOVN=governor
-  else
-    (cd "$WORK" && dfx canister install git --mode upgrade --yes --identity "$OP" --wasm "$1" 2>&1) && echo upgraded || true
-  fi
+  GOVN=gitgov
+  local u; u=$(gov "$OP" propose "$(upgrade_to "$(sha "$1")")" | id_of)
+  stage "$OP" "$u" "$1" >/dev/null
+  flat "$(gov "$OP" vote "($u : nat64, variant { Approve }, null)")"
+  GOVN=governor
 }
-if [ "$SPLIT" = 1 ]; then OTHER=$GITC_VARIANT SAME=$GITC_WASM; else OTHER=$GIT_VARIANT SAME=$GIT_WASM; fi
+OTHER=$GITC_VARIANT SAME=$GITC_WASM
 I0=$(host_installed)
 MOD0=$(carried)
 expect "the site host is as it was installed, the same module carried" "$I0 $(host_field module)" "^$SH_INSTALLED $MOD0\$"
@@ -1853,58 +1812,75 @@ expect "the domain is given up" "$(ic "$TEN" set_site_domains '("e2e-large", vec
 cp "$WORK/dns-before-host" "$DNS_RECORDS"
 echo "site host: held ${HCYC3} cycles when turned off; ${BACK} returned"
 
-if [ "$SPLIT" = 1 ]; then
-  section "an upgrade while a mirror write is pending"
-  # A mirror write the git canister has not taken stays marked, and the
-  # authority's post_upgrade leaves it to a timer: a call is refused in
-  # post_upgrade, so writing it there would trap the upgrade, and any
-  # tenant can keep a mark pending. A second pair, so the first stays
-  # governed: its git canister is handed to the operator, who stops it.
-  (cd "$WORK" && dfx canister create pending-auth --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install pending-auth --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
-  PA=$(cd "$WORK" && dfx canister id pending-auth)
-  (cd "$WORK" && dfx canister create pending-git --identity "$OP" --no-wallet --with-cycles 5000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install pending-git --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$PA\" })" >/dev/null 2>&1)
-  PG=$(cd "$WORK" && dfx canister id pending-git)
-  (cd "$WORK" && dfx canister create pending-gov --identity "$OP" --no-wallet --with-cycles 5000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install pending-gov --identity "$OP" --wasm "$GOV_WASM" \
-    --argument "(record { target = principal \"$PG\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
-  PGOV=$(cd "$WORK" && dfx canister id pending-gov)
-  (cd "$WORK" && dfx canister update-settings pending-gov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister update-settings pending-git --set-controller "$PGOV" --yes --identity "$OP" >/dev/null 2>&1)
-  expect "a second authority names its git canister" "$(call "$OP" pending-auth set_git_canister "(principal \"$PG\")")" 'Ok'
-  expect "  ...and creates a repo there" "$(call "$OP" pending-auth create_repo '("pending-app")')" 'Ok'
-  PH=$(call "$OP" pending-gov propose "(variant { Handover = record { successor = principal \"$OPP\" } })" | id_of)
-  expect "  ...its git canister handed to the operator" "$(flat "$(call "$OP" pending-gov vote "($PH : nat64, variant { Approve }, null)")")" "is now controlled by $OPP alone"
-  (cd "$WORK" && dfx canister stop pending-git --identity "$OP" >/dev/null 2>&1)
-  call "$OP" pending-auth add_member "(\"pending-app\", principal \"$T\", \"writer\")" >/dev/null
-  expect "with the git canister stopped, a writer added leaves the push policy marked" "$(call "$OP" pending-auth get_mirrors_pending --query)" '"pending-app"'
-  PUP=$( (cd "$WORK" && dfx canister install pending-auth --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1) && echo '<upgraded>' || true)
-  expect "the authority upgrades with the write still pending" "$PUP" '<upgraded>$'
-  expect "  ...and keeps the mark" "$(call "$OP" pending-auth get_mirrors_pending --query)" '"pending-app"'
-  (cd "$WORK" && dfx canister start pending-git --identity "$OP" >/dev/null 2>&1)
-  # The timer post_upgrade armed found the git canister stopped, so its
-  # retry comes RETRY_SECS (30) later.
-  for _ in $(seq 1 90); do
-    PM=$(call "$OP" pending-auth get_mirrors_pending --query)
-    printf '%s' "$PM" | grep -q 'vec {}' && break
-    sleep 1
-  done
-  expect "  ...which the retry writes once the git canister answers" "$PM" '\(vec \{\}\)'
-fi
+section "an upgrade while a mirror write is pending"
+# A mirror write the git canister has not taken stays marked, and the
+# authority's post_upgrade leaves it to a timer: a call is refused in
+# post_upgrade, so writing it there would trap the upgrade, and any
+# tenant can keep a mark pending. A second pair, so the first stays
+# governed: its git canister is handed to the operator, who stops it.
+(cd "$WORK" && dfx canister create pending-auth --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install pending-auth --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
+PA=$(cd "$WORK" && dfx canister id pending-auth)
+(cd "$WORK" && dfx canister create pending-git --identity "$OP" --no-wallet --with-cycles 5000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install pending-git --identity "$OP" --wasm "$GITC_WASM" --argument "(record { authority = principal \"$PA\" })" >/dev/null 2>&1)
+PG=$(cd "$WORK" && dfx canister id pending-git)
+(cd "$WORK" && dfx canister create pending-gov --identity "$OP" --no-wallet --with-cycles 5000000000000 >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install pending-gov --identity "$OP" --wasm "$GOV_WASM" \
+  --argument "(record { target = principal \"$PG\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
+PGOV=$(cd "$WORK" && dfx canister id pending-gov)
+(cd "$WORK" && dfx canister update-settings pending-gov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
+(cd "$WORK" && dfx canister update-settings pending-git --set-controller "$PGOV" --yes --identity "$OP" >/dev/null 2>&1)
+expect "a second authority names its git canister" "$(call "$OP" pending-auth set_git_canister "(principal \"$PG\")")" 'Ok'
+expect "  ...and creates a repo there" "$(call "$OP" pending-auth create_repo '("pending-app")')" 'Ok'
+PH=$(call "$OP" pending-gov propose "(variant { Handover = record { successor = principal \"$OPP\" } })" | id_of)
+expect "  ...its git canister handed to the operator" "$(flat "$(call "$OP" pending-gov vote "($PH : nat64, variant { Approve }, null)")")" "is now controlled by $OPP alone"
+(cd "$WORK" && dfx canister stop pending-git --identity "$OP" >/dev/null 2>&1)
+call "$OP" pending-auth add_member "(\"pending-app\", principal \"$T\", \"writer\")" >/dev/null
+expect "with the git canister stopped, a writer added leaves the push policy marked" "$(call "$OP" pending-auth get_mirrors_pending --query)" '"pending-app"'
+PUP=$( (cd "$WORK" && dfx canister install pending-auth --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1) && echo '<upgraded>' || true)
+expect "the authority upgrades with the write still pending" "$PUP" '<upgraded>$'
+expect "  ...and keeps the mark" "$(call "$OP" pending-auth get_mirrors_pending --query)" '"pending-app"'
+(cd "$WORK" && dfx canister start pending-git --identity "$OP" >/dev/null 2>&1)
+# The timer post_upgrade armed found the git canister stopped, so its
+# retry comes RETRY_SECS (30) later.
+for _ in $(seq 1 90); do
+  PM=$(call "$OP" pending-auth get_mirrors_pending --query)
+  printf '%s' "$PM" | grep -q 'vec {}' && break
+  sleep 1
+done
+expect "  ...which the retry writes once the git canister answers" "$PM" '\(vec \{\}\)'
 
-if [ -n "$BASE_WASM" ]; then
+if [ -n "$BASE_AUTH_WASM" ]; then
   section "upgrade from $BASE_REF"
   # State written by the release mainnet starts from, through its own API
-  # (its candid), then an upgrade to this build and a check that it carries over.
-  OLD_DID=$BASE_DID
-  NEW_DID=$DID
-  (cd "$WORK" && dfx canister create base --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
-  (cd "$WORK" && dfx canister install base --identity "$OP" --wasm "$BASE_WASM" >/dev/null 2>&1)
-  BID=$(cd "$WORK" && dfx canister id base)
+  # (its candid), on an authority and a governed git canister of that
+  # release; then both upgraded to this build, the git canister by its
+  # governor, and a check that the state carries over.
+  (cd "$WORK" && dfx canister create base-auth --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
+  (cd "$WORK" && dfx canister install base-auth --identity "$OP" --wasm "$BASE_AUTH_WASM" >/dev/null 2>&1)
+  BA=$(cd "$WORK" && dfx canister id base-auth)
+  (cd "$WORK" && dfx canister create base-git --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
+  (cd "$WORK" && dfx canister install base-git --identity "$OP" --wasm "$BASE_GITC_WASM" --argument "(record { authority = principal \"$BA\" })" >/dev/null 2>&1)
+  BID=$(cd "$WORK" && dfx canister id base-git)
+  (cd "$WORK" && dfx canister create base-gov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
+  (cd "$WORK" && dfx canister install base-gov --identity "$OP" --wasm "$GOV_WASM" \
+    --argument "(record { target = principal \"$BID\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
+  BGOV=$(cd "$WORK" && dfx canister id base-gov)
+  (cd "$WORK" && dfx canister update-settings base-gov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
+  (cd "$WORK" && dfx canister update-settings base-git --set-controller "$BGOV" --yes --identity "$OP" >/dev/null 2>&1)
   BHOST="$BID.raw.localhost:$PORT"
-  old() { local who=$1; shift; call "$who" base "$@" --candid "$OLD_DID"; }
-  new() { local who=$1; shift; call "$who" base "$@" --candid "$NEW_DID"; }
+  # Each call to whichever of the two has the method, by that release's
+  # candid before the upgrade and this build's after.
+  OLD_GIT_METHODS=" $(comm -23 <(did_methods "$BASE_GITC_DID") <(did_methods "$BASE_AUTH_DID") | tr '\n' ' ')"
+  old() {
+    local who=$1 m=$2; shift 2
+    if [[ "$OLD_GIT_METHODS" == *" $m "* ]]; then call "$who" base-git "$m" "$@" --candid "$BASE_GITC_DID"; else call "$who" base-auth "$m" "$@" --candid "$BASE_AUTH_DID"; fi
+  }
+  new() {
+    local who=$1 m=$2; shift 2
+    if [[ "$GIT_METHODS" == *" $m "* ]]; then call "$who" base-git "$m" "$@" --candid "$GITC_DID"; else call "$who" base-auth "$m" "$@" --candid "$AUTH_DID"; fi
+  }
+  expect "$BASE_REF: its authority names its governed git canister" "$(old "$OP" set_git_canister "(principal \"$BID\")")" 'Ok'
   old "$OP" create_repo '("legacy-app")' >/dev/null
   old "$OP" create_repo '("legacy.name")' >/dev/null
   old "$OP" add_member "(\"legacy-app\", principal \"$T\", \"writer\")" >/dev/null
@@ -1932,7 +1908,12 @@ if [ -n "$BASE_WASM" ]; then
   expect "$BASE_REF: serves the approved commit, not the tip" "$(served_at "$LSITE")" "^200 $L1"
   EXP_BEFORE=$(old "$TEN" list_push_tokens '("legacy-app")' | exp_of)
 
-  (cd "$WORK" && dfx canister install base --mode upgrade --yes --identity "$OP" --wasm "$GIT_WASM" >/dev/null 2>&1)
+  expect "the authority of $BASE_REF upgrades to this build" "$( (cd "$WORK" && dfx canister install base-auth --mode upgrade --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1) && echo '<upgraded>' || true)" '<upgraded>$'
+  GOVN=base-gov
+  BUP=$(gov "$OP" propose "$(upgrade_to "$(sha "$GITC_WASM")")" | id_of)
+  stage "$OP" "$BUP" "$GITC_WASM" >/dev/null
+  expect "  ...and its git canister, by its governor" "$(flat "$(gov "$OP" vote "($BUP : nat64, variant { Approve }, null)")")" "upgraded $BID to $(sha "$GITC_WASM")"
+  GOVN=governor
   expect "upgraded: still serves the approved commit" "$(served_at "$LSITE")" "^200 $L1"
   TOK=$(new "$TEN" list_push_tokens '("legacy-app")')
   expect "the token is listed with its key" "$TOK" 'key = opt "ssh-ed25519 '
@@ -1956,21 +1937,21 @@ if [ -n "$BASE_WASM" ]; then
   expect "required votes kept" "$INFO" 'required_votes = 1'
 fi
 
-if [ "$SPLIT" != 1 ]; then
 section "governor"
-GZ=$WORK/git.wasm.gz
-gzip -9 -n -c "$GIT_WASM" >"$GZ"
+GZ=$WORK/authority.wasm.gz
+gzip -9 -n -c "$AUTH_WASM" >"$GZ"
 GZ_SHA=$(sha "$GZ")
-RAW_SHA=$(sha "$GIT_WASM")
-# docs/GOVERNANCE.md, section 5, rehearsed on a second ic-git: the governor
+RAW_SHA=$(sha "$AUTH_WASM")
+# docs/GOVERNANCE.md, section 5, rehearsed on a second authority: the governor
 # becomes its only controller and has none itself; an upgrade is a proposal
 # whose module is staged in chunks and voted on by hash; the policy grows
 # by vote; an objection holds an upgrade until outweighed or withdrawn; and
 # a handover gives the target away, after which the governor is inert.
 (cd "$WORK" && dfx canister create ruled --identity "$OP" --no-wallet --with-cycles 50000000000000 >/dev/null 2>&1)
-(cd "$WORK" && dfx canister install ruled --identity "$OP" --wasm "$GIT_WASM" >/dev/null 2>&1)
+(cd "$WORK" && dfx canister install ruled --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
 R=$(cd "$WORK" && dfx canister id ruled)
-call "$OP" ruled create_repo '("kept")' >/dev/null
+# State of its own, to find again after each upgrade: a price no default has.
+call "$OP" ruled set_pricing "$(pricing 7777)" >/dev/null
 (cd "$WORK" && dfx canister create governor --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
 (cd "$WORK" && dfx canister install governor --identity "$OP" --wasm "$GOV_WASM" \
   --argument "(record { target = principal \"$R\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
@@ -1982,7 +1963,7 @@ expect "governor installed, 1 of 1" "$(flat "$(gov "$OP" info --query)")" "thres
 expect "the governor has no controllers" "$(flat "$(cd "$WORK" && dfx canister info "$GOV" --identity "$OP" 2>&1)")" "Controllers: *Module"
 # A different module each time: dfx skips an install of the module already
 # there without asking the IC, which would prove nothing.
-expect "  ...so nobody can upgrade it" "$(cd "$WORK" && dfx canister install governor --mode upgrade --yes --identity "$OP" --wasm "$GIT_WASM" 2>&1 || true)" 'controller'
+expect "  ...so nobody can upgrade it" "$(cd "$WORK" && dfx canister install governor --mode upgrade --yes --identity "$OP" --wasm "$AUTH_WASM" 2>&1 || true)" 'controller'
 (cd "$WORK" && dfx canister update-settings ruled --set-controller "$GOV" --yes --identity "$OP" >/dev/null 2>&1)
 expect "the target is controlled by the governor alone" "$(flat "$(cd "$WORK" && dfx canister info "$R" --identity "$OP" 2>&1)")" "Controllers: $GOV *Module"
 # The target mirrors the governor into its own feed (docs/GOVERNOR.md,
@@ -2034,7 +2015,7 @@ PEND=$(flat "$(call "$OP" ruled registry_pending_records --query)")
 expect "  ...the record kept names the voted module" "$PEND" "module_sha256 = \"$GZ_SHA\""
 expect "  ...after one failed try" "$PEND" 'failed_tries = 1 : nat32'
 expect "  ...the IC reports the voted module" "$(cd "$WORK" && dfx canister info "$R" --identity "$OP" 2>&1)" "Module hash: 0x$GZ_SHA"
-expect "  ...and the target's state survived" "$(call "$OP" ruled get_repo_info '("kept")' --query)" 'opt record'
+expect "  ...and the target's state survived" "$(call "$OP" ruled get_pricing --query)" 'git_canister_floor = opt \(7_777 : nat64\)'
 expect "  ...and it is logged with its ballot" "$(flat "$(gov "$OP" log '(0 : nat64, 100 : nat32)' --query)")" "id = $U1 : nat64.*outcome = \"executed: upgraded"
 
 # The policy grows by vote: 1 of 1 adds two approvers and raises K to 2.
@@ -2047,7 +2028,7 @@ expect "  ...in effect" "$(flat "$(gov "$OP" info --query)")" 'threshold = 2 : n
 
 # Under 2 of 3 an upgrade (back to the raw module) waits, and an objection holds it.
 U2=$(gov "$V1" propose "$(upgrade_to "$RAW_SHA")" | id_of)
-stage "$V1" "$U2" "$GIT_WASM" >/dev/null
+stage "$V1" "$U2" "$AUTH_WASM" >/dev/null
 expect "one approval of two: held" "$(flat "$(gov "$OP" vote "($U2 : nat64, variant { Approve }, null)")")" 'reached = false'
 expect "an objection needs a reason" "$(gov "$V2" vote "($U2 : nat64, variant { Object }, null)")" 'reason'
 expect "an objection with a reason is counted" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Object }, opt \"rebuild did not match yet\")")")" 'objections = 1'
@@ -2098,7 +2079,6 @@ expect "  ...the target's only controller is the successor" "$(flat "$(cd "$WORK
 expect "  ...the governor says so" "$(flat "$(gov "$OP" info --query)")" "handed_over_to = opt principal \"$OPP\""
 expect "  ...and refuses anything further" "$(gov "$OP" propose "$(upgrade_to "$GZ_SHA")")" 'inert'
 expect "the successor can upgrade the target again" "$( (cd "$WORK" && dfx canister install ruled --mode upgrade --upgrade-unchanged --yes --identity "$OP" --wasm "$GZ" 2>&1) || true)" 'Upgraded|Installed|Module hash'
-fi
 
 section "console reads"
 expect "the EVM deploy log is read by repo" "$(ic anonymous evm_deploy_history '(opt "e2e-app")' --query)" 'vec \{\}'
@@ -2131,8 +2111,8 @@ const IC = new Function(html.slice(html.indexOf('// === candid ==='), html.index
 const ACCOUNT = { record: { owner: 'principal', subaccount: { opt: 'blob' } } };
 const ICP = 'ryjl3-tyaaa-aaaaa-aaaba-cai';
 // The console's routes block: on a replica it learns the authority from
-// the serving canister (get_authority on the git canister; the combined
-// canister has no such method and is the authority itself).
+// the serving canister (get_authority on the git canister; a
+// canister with no such method is the authority itself).
 const Routes = new Function(html.slice(html.indexOf('// === routes ==='), html.indexOf('// === end routes ===')) + '\nreturn Routes;')();
 const loc = { hostname: G + '.raw.localhost', host: G + '.raw.localhost:' + port, protocol: 'http:' };
 const reads = {
@@ -2163,96 +2143,35 @@ EOF
   done
 fi
 
-if [ "$SPLIT" != 1 ]; then
-section "the cut (step 16)"
-# docs/CANISTER_SPLIT.md, step 16, on the combined canister and the copy:
-# the freeze, a fresh import with both digests agreeing, the copy handed
-# to a governor of its own, the combined canister upgraded in place to the
-# authority build, the copy named, every mirror rewritten, the thaw. Last,
-# since the combined canister is not one afterwards.
+section "the old host's URLs"
+# docs/CANISTER_SPLIT.md, step 16.6: until the cut of 2026-11 the remotes and
+# the sites were at the authority's host, and it answers those URLs with a
+# permanent redirect to the same path on the git canister: a site's, and a
+# remote's, which git follows on its first request
+# (http.followRedirects=initial).
 W=$WORK/work
-CUT_SITE=$(served)
-CUT_TIP=$(git -C "$W" rev-parse HEAD)
-expect "before the cut, the gated site serves an approved commit, not the tip" "$CUT_SITE" "^200 [0-9a-f]{40}$"
-refuse "  ...(not the tip)" "$CUT_SITE" "$CUT_TIP"
-expect "16.1 the freeze" "$(ic "$OP" freeze)" 'Ok'
-expect "16.2 the copy pulls afresh" "$(call "$OP" copy import_start "(principal \"$G\")")" 'Ok'
-for _ in $(seq 1 120); do
-  ST=$(flat "$(call "$OP" copy import_status --query)")
-  echo "$ST" | grep -q 'running = false' && break
-  sleep 1
-done
-expect "  ...every page, no error" "$ST" 'copied = true.*error = null|error = null.*copied = true'
-COPY_SHA=$(printf '%s' "$ST" | sed -n 's/.*sha256 = opt "\([0-9a-f]*\)".*/\1/p')
-for _ in $(seq 1 200); do
-  D=$(flat "$(ic "$OP" digest_step)")
-  echo "$D" | grep -q 'done = true' && break
-done
-expect "  ...and both digests agree" "$D" "sha256 = opt \"${COPY_SHA:-none}\""
-# The copy's own governor, as step 15 makes before anything moves: the
-# setter names only a git canister a governor alone controls.
-(cd "$WORK" && dfx canister create copygov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
-(cd "$WORK" && dfx canister install copygov --identity "$OP" --wasm "$GOV_WASM" \
-  --argument "(record { target = principal \"$C\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
-COPYGOV=$(cd "$WORK" && dfx canister id copygov)
-(cd "$WORK" && dfx canister update-settings copygov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
-(cd "$WORK" && dfx canister update-settings copy --set-controller "$COPYGOV" --yes --identity "$OP" >/dev/null 2>&1)
-# 16.3: the combined canister becomes the authority, at the same id, over
-# its own state; the git side's records stay in its memory, unread.
-(cd "$WORK" && dfx canister install git --mode upgrade --yes --identity "$OP" --wasm "$AUTH_WASM" >/dev/null 2>&1)
-auth() { local who=$1; shift; call "$who" git "$@" --candid "$AUTH_DID"; }
-expect "16.3 upgraded in place to the authority build" "$(cd "$WORK" && dfx canister info "$G" --identity "$OP" 2>&1)" "Module hash: 0x$(sha "$AUTH_WASM")"
-expect "  ...the accounts kept" "$(auth "$TEN" get_account "(principal \"$T\")")" 'deposited = [1-9]'
-expect "  ...the repo records kept" "$(auth "$OP" get_repo_info '("e2e-app")')" 'required_votes = [1-9]'
-expect "  ...and until the git canister is named, what needs it is refused, naming the cut" "$(auth "$OP" create_repo '("after-cut")')" 'not named yet.*step 16.4'
-# 16.4: named, the authority writes every mirror of every repo.
-expect "16.4 the copy is named" "$(auth "$OP" set_git_canister "(principal \"$C\")")" 'Ok'
-expect "  ...and has taken every mirror" "$(auth "$OP" get_mirrors_pending --query)" '\(vec \{\}\)'
-CSITE="http://$C.raw.localhost:$PORT/site/e2e-app/"
-expect "  ...so it serves the gated site's approved commit, not the tip" "$(served_at "$CSITE")" "^${CUT_SITE%% *} ${CUT_SITE#* }"
-# 16.5: the thaw, and a push with the same token at the new remote.
-expect "16.5 the copy thaws" "$(call "$OP" copy unfreeze)" 'Ok'
-expect "  ...and, in service, imports no more" "$(call "$OP" copy import_start "(principal \"$G\")")" 'imports no more'
-commit site/g.txt g after-cut
-expect "  ...and takes a signed push, same token, new remote" "$(signed "http://ic:$BOUND@$C.raw.localhost:$PORT/e2e-app.git")" 'main -> main'
-expect "  ...the push does not move the gated site" "$(served_at "$CSITE")" "^${CUT_SITE%% *} ${CUT_SITE#* }"
-# The copy numbers its outbox from 1, as a git side does; the authority
-# keeps a mark per git side, so the push's event reaches its feed rather
-# than reading as an item the combined canister took long ago.
-AFTER_CUT=$(git -C "$W" rev-parse HEAD)
-AFEED="http://$G.raw.localhost:$PORT/feed/e2e-app"
-for _ in $(seq 1 30); do
-  curl -s "$AFEED" | grep -q "$AFTER_CUT on refs/heads/main" && break
-  sleep 1
-done
-expect "  ...and the authority hears of it: its feed has the push awaiting votes" "$(flat "$(curl -s "$AFEED")")" "$AFTER_CUT on refs/heads/main needs"
-expect "  ...the authority creates repos there now" "$(auth "$OP" create_repo '("after-cut")')" 'Ok'
-expect "  ...which the copy holds" "$(call "$OP" copy list_repos --query)" '"after-cut"'
-# 16.6: umobs answers the old URLs with a permanent redirect to the same
-# path on the git canister: a site's, and a remote's, which git follows
-# on its first request (http.followRedirects=initial).
-OLD="http://$G.raw.localhost:$PORT"
-NEW="http://$C.raw.localhost:$PORT"
-expect "16.6 an old site URL is a permanent redirect to the git canister" "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$OLD/site/e2e-app/")" "^308 $NEW/site/e2e-app/\$"
-expect "  ...which a browser follows to the approved commit" "$(curl -sL -D "$WORK/h" -o /dev/null "$OLD/site/e2e-app/" -w '%{http_code} '; tr -d '\r' <"$WORK/h" | grep -i '^x-ic-git-commit:' | cut -d' ' -f2)" "^${CUT_SITE%% *} ${CUT_SITE#* }"
+OLD="http://$A.raw.localhost:$PORT"
+NEW="http://$G.raw.localhost:$PORT"
+OLD_SITE=$(served)
+expect "an old site URL is a permanent redirect to the git canister" "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$OLD/site/e2e-app/")" "^308 $NEW/site/e2e-app/\$"
+expect "  ...which a browser follows to the commit served there" "$(curl -sL -D "$WORK/h" -o /dev/null "$OLD/site/e2e-app/" -w '%{http_code} '; tr -d '\r' <"$WORK/h" | grep -i '^x-ic-git-commit:' | cut -d' ' -f2)" "^${OLD_SITE%% *} ${OLD_SITE#* }"
 expect "  ...an old remote's advertisement likewise, query kept" "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$OLD/e2e-app.git/info/refs?service=git-upload-pack")" "^308 $NEW/e2e-app.git/info/refs[?]service=git-upload-pack\$"
 expect "  ...a write is not redirected" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OLD/e2e-app.git/git-upload-pack")" '^404$'
 expect "  ...nor the authority's own paths" "$(curl -s -o /dev/null -w '%{http_code}' "$OLD/feed/e2e-app")" '^200$'
-CUT_HEAD=$(git -C "$W" rev-parse HEAD)
-expect "git ls-remote at the old URL follows to the new remote" "$(git ls-remote "$OLD/e2e-app.git" 2>&1)" "^$CUT_HEAD[[:space:]]+refs/heads/main|$CUT_HEAD	refs/heads/main"
+OLD_HEAD=$(git -C "$W" rev-parse HEAD)
+expect "git ls-remote at the old URL follows to the git canister" "$(git ls-remote "$OLD/e2e-app.git" 2>&1)" "^$OLD_HEAD[[:space:]]+refs/heads/main|$OLD_HEAD	refs/heads/main"
 rm -rf "$WORK/old-clone"
 git clone -q "$OLD/e2e-app.git" "$WORK/old-clone" 2>/dev/null || true
-expect "  ...a clone from it has the new remote's tip" "$(git -C "$WORK/old-clone" rev-parse HEAD 2>&1)" "^$CUT_HEAD\$"
+expect "  ...a clone from it has the remote's tip" "$(git -C "$WORK/old-clone" rev-parse HEAD 2>&1)" "^$OLD_HEAD\$"
 commit site/h.txt h after-redirect
-signed "http://ic:$BOUND@$C.raw.localhost:$PORT/e2e-app.git" >/dev/null || true
-expect "  ...and a fetch from it brings what was pushed at the new one" "$(git -C "$WORK/old-clone" fetch -q origin 2>&1; git -C "$WORK/old-clone" rev-parse origin/main 2>&1)" "$(git -C "$W" rev-parse HEAD)"
+signed "$URL" >/dev/null || true
+expect "  ...and a fetch from it brings what was pushed since" "$(git -C "$WORK/old-clone" fetch -q origin 2>&1; git -C "$WORK/old-clone" rev-parse origin/main 2>&1)" "$(git -C "$W" rev-parse HEAD)"
 commit site/i.txt i at-the-old-url
 # Git follows the redirect, but the token stays with the old host: the
-# new remote asks for one, and a push needs the new URL.
-expect "  ...but a push at the old URL arrives without its token" "$(signed "http://ic:$BOUND@$G.raw.localhost:$PORT/e2e-app.git" || true)" 'push token required'
-refuse "  ...and does not land" "$(call "$OP" copy list_refs '("e2e-app")' --query)" "$(git -C "$W" rev-parse HEAD)"
+# git canister asks for one, and a push needs its own URL.
+expect "  ...but a push at the old URL arrives without its token" "$(signed "http://ic:$BOUND@$A.raw.localhost:$PORT/e2e-app.git" || true)" 'push token required|Authentication failed|could not read|[Uu]nauthorized'
+refuse "  ...and does not land" "$(ic "$OP" list_refs '("e2e-app")' --query)" "$(git -C "$W" rev-parse HEAD)"
 git -C "$W" reset -q --hard HEAD~1
-fi
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

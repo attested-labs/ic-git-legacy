@@ -1,6 +1,6 @@
 // The git canister (docs/CANISTER_SPLIT.md, phase 3 step 12c): the
-// combined canister's interface less the authority's, plus the authority's
-// messages. Builds from canisters/git; installed with the authority's
+// people's calls for repos, tokens, sites and pull requests, plus the
+// authority's messages. Builds from canisters/git; installed with the authority's
 // principal, which alone may send them.
 
 type HeaderField = record { text; text };
