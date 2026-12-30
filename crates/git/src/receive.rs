@@ -17,13 +17,11 @@
 //! the commands that run are exactly the ones that were signed.
 
 use crate::jobs;
-use crate::object;
 use crate::pack;
 use crate::signed_push::{self, PushCert};
 use crate::smart_http::{parse_pkt_lines, pkt_line, FLUSH_PKT, ZERO_OID};
 use crate::store::{self, ObjectType, Oid};
 use crate::upload;
-use std::collections::BTreeSet;
 
 struct Command {
     old: Option<Oid>,
@@ -205,29 +203,22 @@ impl<'a> Walk<'a> {
     /// push's walks ran out before it was found; `Err` when `work` stops
     /// it.
     fn is_ancestor(&mut self, old: &Oid, new: &Oid, work: &mut store::Work) -> Result<Option<bool>, String> {
-        let mut visited: BTreeSet<Oid> = BTreeSet::new();
-        let mut queue: std::collections::VecDeque<Oid> = [*new].into();
-        while let Some(oid) = queue.pop_front() {
+        let objects = self.objects;
+        let mut walk = crate::graph::Ancestors::of([*new], false, move |oid: &Oid| objects.get(oid));
+        while let Some(oid) = walk.next() {
             if oid == *old {
                 return Ok(Some(true));
-            }
-            if !visited.insert(oid) {
-                continue;
             }
             if self.ancestry == 0 {
                 return Ok(None);
             }
             self.ancestry -= 1;
             work(0)?;
-            // The type is read off the stored value, so a blob a ref is
-            // moved to is not inflated to learn it is no commit. The
-            // value's bytes are work whatever its type: it is read whole.
-            let Some(stored) = self.objects.get(&oid) else { continue };
-            work(stored.zlib().len())?;
-            if stored.object_type == ObjectType::Commit {
-                if let Ok(refs) = object::commit_refs(&stored.content_metered(work)?) {
-                    queue.extend(refs.parents);
-                }
+            // A commit's parents are read off its first lines and no
+            // other type is inflated at all; the value's bytes are work
+            // whatever its type, since it is read whole.
+            if let Some((_, bytes)) = walk.read(&oid) {
+                work(bytes)?;
             }
         }
         Ok(Some(false))
@@ -561,6 +552,7 @@ pub fn apply(repo: &str, request: Request, body: &[u8]) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// A real signed push, end to end below HTTP: the request git sent is
     /// parsed, its certificate passes the key-bound check for the key it was
@@ -885,8 +877,10 @@ mod tests {
         for i in 0..300 {
             let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
             let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
-            history += commit.len() as u64;
             tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
+            // What the walk of the history reads of a commit: its stored
+            // value, whole, and of its content the first lines alone.
+            history += store::get_object_stored(&tip.unwrap()).unwrap().zlib().len() as u64;
         }
         let tip = tip.unwrap();
         store::set_ref("metered", &branch, tip).unwrap();

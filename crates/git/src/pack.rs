@@ -205,29 +205,21 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
 /// No tree and no blob is read. Whatever a ref reaches was whole when the
 /// ref was set, and nothing is ever taken out of the store, so reaching
 /// one of these is reaching objects that are all there. A tip the store
-/// does not hold is skipped. Metered as `reachable_in` is: this is a walk
-/// of the repo's whole history, at every push that sets a ref.
+/// does not hold is skipped. Metered by the stored values read: this is a
+/// walk of the repo's whole history, at every push that sets a ref, and
+/// it inflates no message (until 2026-12 it inflated and parsed every
+/// commit whole, which the pusher paid for).
 pub fn history_in(objects: Objects, tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, ObjectType>, String> {
     let mut seen: BTreeMap<Oid, ObjectType> = BTreeMap::new();
-    let mut queue: Vec<Oid> = tips.to_vec();
-    while let Some(oid) = queue.pop() {
-        if seen.contains_key(&oid) {
-            continue;
-        }
+    let mut walk = crate::graph::Ancestors::of(tips.iter().copied(), true, move |oid: &Oid| objects.get(oid));
+    while let Some(oid) = walk.next() {
         work(0)?;
-        // The type is read off the stored value: a tree or a blob a ref
-        // or a tag names is not inflated to learn it is neither.
-        let Some(stored) = objects.get(&oid) else { continue };
-        work(stored.zlib().len())?;
-        seen.insert(oid, stored.object_type);
-        match stored.object_type {
-            ObjectType::Commit => {
-                if let Ok(refs) = object::commit_refs(&stored.content_metered(work)?) {
-                    queue.extend(refs.parents);
-                }
-            }
-            ObjectType::Tag => queue.extend(object::tag_target(&stored.content_metered(work)?).ok()),
-            ObjectType::Tree | ObjectType::Blob => {}
+        // A commit's parents and a tag's target are read off the value's
+        // first lines; a tree or a blob a ref or a tag names is not
+        // inflated to learn it is neither.
+        if let Some((object_type, bytes)) = walk.read(&oid) {
+            work(bytes)?;
+            seen.insert(oid, object_type);
         }
     }
     Ok(seen)

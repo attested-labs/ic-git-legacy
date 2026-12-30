@@ -209,6 +209,97 @@ fn order(by_time: Vec<(u64, Oid)>, nodes: &BTreeMap<Oid, Node>) -> Vec<Oid> {
     out
 }
 
+/// The most bytes of stored values one unmetered walk of a history reads,
+/// the value that passes it included. A commit's stored value is read
+/// whole to reach its parent lines (the store has no read of part of a
+/// value), and one may be as large as an object goes (64 MiB of message):
+/// 2,000 commits of ordinary size are under a megabyte, and 2,000 of the
+/// largest would be more than a message can read. A walk nobody is
+/// charged for stops here whatever the commits hold, with no answer.
+pub const WALK_BYTES: u64 = 64 << 20;
+
+/// A walk of a history by its parents, nearest first, each object met
+/// once: the one walk under every question asked of a history here (is
+/// this an ancestor, is this commit the repo's, what do the refs reach,
+/// which requests has a push merged). Until 2026-12 each of the six was
+/// its own loop, and they had come to differ in what they read (two
+/// inflated every commit whole, message and all) and in what bounded
+/// them (one counted bytes).
+///
+/// The walk reads nothing on its own account. `next` gives the next
+/// object not met before, and the asker says whether to go on: it has
+/// the question (a target, a count of commits, a meter) and so the
+/// bounds. `read` then reads that object and queues what it leads to: a
+/// commit's parents, read off its first lines (`StoredObject::parents`),
+/// and, where the walk follows tags, an annotated tag's target, off its
+/// first (`StoredObject::tag_target`). Anything else leads nowhere, and
+/// neither does what is not held.
+pub struct Ancestors<G> {
+    get: G,
+    tags: bool,
+    queue: std::collections::VecDeque<Oid>,
+    seen: std::collections::BTreeSet<Oid>,
+    bytes: u64,
+}
+
+impl Ancestors<fn(&Oid) -> Option<store::StoredObject>> {
+    /// A walk of what the store holds.
+    pub fn stored(tips: impl IntoIterator<Item = Oid>, tags: bool) -> Self {
+        Ancestors::of(tips, tags, store::get_object_stored)
+    }
+}
+
+impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
+    /// A walk from `tips` of what `get` holds, following annotated tags
+    /// where `tags`.
+    pub fn of(tips: impl IntoIterator<Item = Oid>, tags: bool, get: G) -> Self {
+        Ancestors { get, tags, queue: tips.into_iter().collect(), seen: Default::default(), bytes: 0 }
+    }
+
+    /// The next object the walk has not met, nearest first. Nothing is
+    /// read for it.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Oid> {
+        while let Some(at) = self.queue.pop_front() {
+            if self.seen.insert(at) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Read `at` and queue what it leads to. Its type and the bytes of
+    /// its stored value, which was read whole whatever of it was looked
+    /// at; `None` for one that is not held.
+    pub fn read(&mut self, at: &Oid) -> Option<(ObjectType, usize)> {
+        let stored = (self.get)(at)?;
+        let bytes = stored.zlib().len();
+        self.bytes += bytes as u64;
+        match stored.object_type {
+            ObjectType::Commit => self.queue.extend(stored.parents().unwrap_or_default()),
+            ObjectType::Tag if self.tags => self.queue.extend(stored.tag_target()),
+            _ => {}
+        }
+        Some((stored.object_type, bytes))
+    }
+
+    /// Queue `more`: for an asker that keeps what it has read of a
+    /// history across walks (pulls.rs), and reads through that.
+    pub fn queue(&mut self, more: impl IntoIterator<Item = Oid>) {
+        self.queue.extend(more);
+    }
+
+    /// How many objects `next` has given.
+    pub fn met(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// The bytes of stored values `read` has read.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 /// How many commits `commit_of` loads from a repo's refs before it says
 /// no: a ballot is on a commit the repo may come to serve, which is at or
 /// near a tip, and a walk of a whole long history is not owed to every
@@ -218,35 +309,25 @@ pub const COMMIT_OF_WALK: usize = 20_000;
 
 /// Whether `oid` is a commit of `repo`: a commit object, within reach of
 /// one of the repo's refs by parents, among the first `cap` commits met
-/// from them (nearest first). The objects are one store for every repo,
-/// so holding the object says nothing of whose it is, and a commit no
-/// ref of the repo reaches is no commit of it: another repo's, or one a
-/// forced push left behind.
+/// from them (nearest first) and the first `WALK_BYTES` read. The objects
+/// are one store for every repo, so holding the object says nothing of
+/// whose it is, and a commit no ref of the repo reaches is no commit of
+/// it: another repo's, or one a forced push left behind.
 pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
     if !matches!(store::get_object_stored(oid), Some(o) if o.object_type == ObjectType::Commit) {
         return false;
     }
-    let mut queue: std::collections::VecDeque<Oid> = store::list_refs(repo).into_iter().map(|(_, tip)| tip).collect();
-    let mut seen: std::collections::BTreeSet<Oid> = std::collections::BTreeSet::new();
-    while let Some(at) = queue.pop_front() {
+    // Annotated tags are followed to what they name. This walk runs for
+    // the authority's has_commit, which nobody is charged for.
+    let mut walk = Ancestors::stored(store::list_refs(repo).into_iter().map(|(_, tip)| tip), true);
+    while let Some(at) = walk.next() {
         if at == *oid {
             return true;
         }
-        if !seen.insert(at) {
-            continue;
-        }
-        if seen.len() > cap {
+        if walk.met() > cap || walk.bytes() >= WALK_BYTES {
             return false;
         }
-        // An annotated tag is followed to what it names, read off its first
-        // line (StoredObject::tag_target), not inflated whole: this walk
-        // runs for the authority's has_commit, which nobody is charged for.
-        // Anything else that is no commit ends there.
-        match store::get_object_stored(&at) {
-            Some(s) if s.object_type == ObjectType::Commit => queue.extend(s.parents().unwrap_or_default()),
-            Some(s) if s.object_type == ObjectType::Tag => queue.extend(s.tag_target()),
-            _ => {}
-        }
+        walk.read(&at);
     }
     false
 }
@@ -269,27 +350,19 @@ pub fn first_parents(tip: Oid) -> impl Iterator<Item = Oid> {
 /// back is met after a few; a non-commit ends its branch of the walk, read
 /// off the stored type so it is not inflated to learn that. Each commit
 /// loaded takes one from `budget`, which walks after it share; `None` when
-/// it ran out with no answer: past the bound there is no answer rather
-/// than a wrong one.
+/// it ran out with no answer, or the walk read `WALK_BYTES`: past a bound
+/// there is no answer rather than a wrong one.
 pub fn leads_to(from: Oid, to: &std::collections::BTreeSet<Oid>, budget: &mut usize) -> Option<bool> {
-    let mut queue: std::collections::VecDeque<Oid> = [from].into();
-    let mut seen: std::collections::BTreeSet<Oid> = std::collections::BTreeSet::new();
-    while let Some(at) = queue.pop_front() {
+    let mut walk = Ancestors::stored([from], false);
+    while let Some(at) = walk.next() {
         if to.contains(&at) {
             return Some(true);
         }
-        if !seen.insert(at) {
-            continue;
-        }
-        if *budget == 0 {
+        if *budget == 0 || walk.bytes() >= WALK_BYTES {
             return None;
         }
         *budget -= 1;
-        if let Some(stored) = store::get_object_stored(&at).filter(|s| s.object_type == ObjectType::Commit) {
-            if let Some(parents) = stored.parents() {
-                queue.extend(parents);
-            }
-        }
+        walk.read(&at);
     }
     Some(false)
 }
@@ -310,7 +383,7 @@ pub fn leads_to(from: Oid, to: &std::collections::BTreeSet<Oid>, budget: &mut us
 /// `Gone`: past `MAX_STANDINGS` in the ask, no commit of the repo, or
 /// further back than a ballot is taken on.
 pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::BTreeMap;
     let mut out = vec![Standing::Gone; keys.len()];
     let mut wanted: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, k) in keys.iter().enumerate().take(MAX_STANDINGS) {
@@ -338,22 +411,11 @@ pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
         }
         place(&oid, Standing::Deploy(depth as u32), &mut left, &mut out);
     }
-    let mut queue: VecDeque<Oid> = store::list_refs(repo).into_iter().map(|(_, tip)| tip).collect();
-    let mut seen: BTreeSet<Oid> = BTreeSet::new();
-    while let Some(at) = queue.pop_front() {
-        if left == 0 || seen.len() >= COMMIT_OF_WALK {
-            break;
-        }
-        if !seen.insert(at) {
-            continue;
-        }
-        match store::get_object_stored(&at) {
-            Some(s) if s.object_type == ObjectType::Commit => {
-                place(&at, Standing::Held, &mut left, &mut out);
-                queue.extend(s.parents().unwrap_or_default());
-            }
-            Some(s) if s.object_type == ObjectType::Tag => queue.extend(s.tag_target()),
-            _ => {}
+    let mut walk = Ancestors::stored(store::list_refs(repo).into_iter().map(|(_, tip)| tip), true);
+    while left > 0 && walk.met() < COMMIT_OF_WALK && walk.bytes() < WALK_BYTES {
+        let Some(at) = walk.next() else { break };
+        if matches!(walk.read(&at), Some((ObjectType::Commit, _))) {
+            place(&at, Standing::Held, &mut left, &mut out);
         }
     }
     out
@@ -362,6 +424,47 @@ pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one walk under every question: each object once, nearest
+    /// first, a tag followed where the asker says so and nowhere else,
+    /// and the bytes of every stored value read counted.
+    #[test]
+    fn a_walk_meets_each_object_once_nearest_first() {
+        let root = commit("walk root", &[], 1);
+        let left = commit("walk left", &[&root], 2);
+        let right = commit("walk right", &[&root], 3);
+        let tip = commit("walk tip", &[&left, &right], 4);
+        let tag = store::put_object(ObjectType::Tag, format!("object {}\ntype commit\ntag w\n\nw\n", store::oid_hex(&tip)).as_bytes());
+        let blob = store::put_object(ObjectType::Blob, b"walk blob");
+        let absent = Oid::try_from([0x5au8; 20].as_slice()).unwrap();
+        let all = |tags: bool| {
+            let mut walk = Ancestors::stored([tag, blob, absent, tip], tags);
+            let (mut met, mut bytes) = (Vec::new(), 0u64);
+            while let Some(at) = walk.next() {
+                met.push(at);
+                bytes += walk.read(&at).map_or(0, |(_, b)| b as u64);
+            }
+            assert_eq!((walk.met(), walk.bytes()), (met.len(), bytes));
+            met
+        };
+        assert_eq!(all(true), [tag, blob, absent, tip, left, right, root], "the diamond's root once");
+        assert_eq!(all(false), all(true), "the tag's target is a tip here too");
+        let from_tag = |tags: bool| {
+            let mut walk = Ancestors::stored([tag], tags);
+            std::iter::from_fn(|| {
+                let at = walk.next()?;
+                walk.read(&at);
+                Some(at)
+            })
+            .count()
+        };
+        assert_eq!((from_tag(true), from_tag(false)), (5, 1), "a tag leads on where tags are followed");
+        // An asker that reads for itself queues what it found.
+        let mut walk = Ancestors::stored([tip], false);
+        assert_eq!(walk.next(), Some(tip));
+        walk.queue([root, tip]);
+        assert_eq!((walk.next(), walk.next(), walk.bytes()), (Some(root), None, 0));
+    }
 
     /// Where a commit with ballots stands: on the deploy branch by its
     /// depth along first parents, elsewhere in the repo, or nowhere. A
