@@ -209,7 +209,7 @@ async function chromeCases(bin) {
     // 4. What is kept after stays: the rules made again, the hosts read
     // again, and a restart.
     for (const o of [HOSTED, HOME]) { await b.go(o + '/', 3_000); await b.evaluate("localStorage.setItem('mine', '1'); 'kept'"); }
-    await b.evaluate('(async () => { await SiteHosts.cover(); await SiteHosts.learn(' + JSON.stringify(ID) + '); await SiteHosts.reread(); await clearAll(); return "again"; })()', b.sw);
+    await b.evaluate('(async () => { await SiteHosts.cover(); await SiteHosts.learn(' + JSON.stringify(ID) + '); await SiteHosts.reread(); await Shared.clearAll(); return "again"; })()', b.sw);
     await sleep(2_000);
     const kept = {};
     for (const o of [HOSTED, HOME]) { await b.go(o + '/', 3_000); kept[o] = (await b.json(STORED)).local; }
