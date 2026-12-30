@@ -9,6 +9,14 @@ description = "ic-git's authority canister (docs/CANISTER_SPLIT.md, phase 3 step
 [lib]
 crate-type = ["cdylib", "lib"]
 
+[features]
+# The build spike's bench (src/bench.rs): the compile, link, measure and
+# job calls, the compile fleet, and the wasm interpreter (wasmi). Off by
+# default, so a release (Dockerfile.build, dfx build) has none of it, nor
+# the module tools/e2e-local.sh installs. The candid of its methods is
+# bench.did, apart from authority.did.
+bench = ["dep:ic-git-compiler", "ic-git-compiler/bench", "ic-git-authority/bench", "dep:serde_json"]
+
 [dependencies]
 # From crates.io since 0.4.0 (was a git tag). 0.x: minor bumps are breaking.
 ic-dev-kit-rs = { version = "0.4.3", features = ["storage"] }
@@ -19,13 +27,16 @@ ic-cdk-timers = "1"
 candid = "0.10"
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The bench's module objects travel as JSON.
+serde_json = { version = "1", optional = true }
 
 # The workspace crates of docs/CANISTER_SPLIT.md: the authority, and what
 # both sides share. Never the git side.
 ic-git-authority = { path = "../../crates/authority" }
 ic-git-common = { path = "../../crates/common" }
-ic-git-compiler = { path = "../../crates/compiler" }
+# The bench calls the compiler itself; the deploy path reaches it through
+# the authority crate.
+ic-git-compiler = { path = "../../crates/compiler", optional = true }
 ic-git-types = { path = "../../crates/types" }
 
 [dev-dependencies]
