@@ -85,7 +85,7 @@ type PullView = record {
 type PullPage = record { pulls : vec PullView; next : opt nat64; total : nat64 };
 type ResultPull = variant { Ok : nat64; Err : text };
 type SiteConfig = record { root : text; domains : vec text };
-type DomainSite = record { repo : opt text; under : opt record { domain : text; repo : text } };
+type DomainSite = record { repo : opt text; under : opt record { domain : text; repo : text }; below : opt vec record { domain : text; repo : text } };
 // A site host (docs/LARGE_SITES.md, section 1): a canister of one site,
 // which this canister created and alone controls.
 type SiteHost = record {

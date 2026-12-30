@@ -1621,8 +1621,9 @@ registrar, as the Curve frontend's was in 2022 -- can write the record.
 So the proof alone names only a domain that is nobody's yet. Before the
 authority charges or looks anything up, it asks the git side whose each
 name a list adds is (`get_domain_site`, a public query of the git
-canister: the repo that holds the name, and the nearest domain above it
-that a site holds), and refuses the list unless (tenancy.rs `may_name`):
+canister: the repo that holds the name, the nearest domain above it
+that a site holds, and the names under it that sites hold), and refuses
+the list unless (tenancy.rs `may_name`):
 
 - a name a site holds is held by a site of the same account as the repo
   naming it. Another account's site names it once its holder has given
@@ -1632,15 +1633,23 @@ that a site holds), and refuses the list unless (tenancy.rs `may_name`):
   that holder's account. The holder of a domain so holds every name
   under it: a hijacker of its DNS can move none of them and make no new
   one. The verifying extensions lean on this where they learn a name's
-  site from its host (docs/EXTENSION.md, "Zones").
+  site from its host (docs/EXTENSION.md, "Zones");
+- a domain above a name a site holds (`example.com` above
+  `app.example.com`) is named by a site of that holder's account.
+  Otherwise a hijacker of the domain's DNS would name it, nobody's as it
+  was, and by the rule before hold every name under it from then on: the
+  holder of `app.example.com` could name no other, nor its own apex.
+  Until 2026-12 the proof alone named such a domain. The git side lists
+  the sites with names under a domain, 32 at most; above that many an
+  operator names it, since a full list may leave another account's out.
 
 What is judged must still hold when the domains change, since the proofs
 are looked up in between and other calls land meanwhile. The authority
 judges the names again, as the accounts are then, in the message that
 sends the list; and it sends whose each name was when it asked, which
 the git side holds to what is so in the message that changes the domains
-(git site.rs `set_domains_as_seen`), refusing the list if a name, or the
-nearest held domain above it, changed hands. So of two accounts that
+(git site.rs `set_domains_as_seen`), refusing the list if a name, the
+nearest held domain above it, or the held names under it changed hands. So of two accounts that
 name one free domain at the same time, the first to land keeps it. A
 list refused so is refunded its fee, not its lookups, and may be sent
 again.
@@ -1649,7 +1658,7 @@ An operator's call may do either, proven as any call is, as an operator
 may take a domain off any site: it is how a domain whose holder is gone
 is handed on, and how a name under ic-git's own domain is given to a
 tenant's site. A repo with no owner is of no account: only an operator
-names a held name, or a name under one, for it. If whose a name is
+names a held name, or a name under or above one, for it. If whose a name is
 cannot be read (a git canister from before `get_domain_site`), the list
 is refused and nothing charged. Until 2026-12 a held domain moved to
 any site with its proof, and anyone named a name under one: a domain's
