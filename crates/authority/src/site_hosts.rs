@@ -203,20 +203,6 @@ thread_local! {
     static IN_FLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-struct Tick;
-
-impl Tick {
-    fn begin() -> Option<Tick> {
-        IN_FLIGHT.with(|f| (!f.replace(true)).then(|| Tick))
-    }
-}
-
-impl Drop for Tick {
-    fn drop(&mut self) {
-        IN_FLIGHT.with(|f| f.set(false));
-    }
-}
-
 /// The rule a host must meet before a cycle is deposited to it: the IC
 /// says the git canister is its one controller. A canister anyone else
 /// controls, or controls too, could send away what it is given.
@@ -360,7 +346,7 @@ pub async fn top_up(
     info: &impl AsyncFn(Principal) -> Result<CanisterInfo, String>,
     deposit: &impl AsyncFn(Principal, u64) -> Result<(), String>,
 ) -> Result<u32, String> {
-    let Some(_tick) = Tick::begin() else { return Ok(0) };
+    let Some(_tick) = crate::turn::Flag::take(&IN_FLIGHT) else { return Ok(0) };
     let mut notes = Vec::new();
     adopt(git, info, &mut notes).await;
 

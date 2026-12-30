@@ -39,4 +39,4 @@ pub mod upload;
 
 // The shared crate, at the paths every module already names (crate::kv, ...).
 use ic_git_common::httpjson::git_response;
-use ic_git_common::{clock, httpjson, kv, memory};
+use ic_git_common::{clock, httpjson, kv, memory, turn};
