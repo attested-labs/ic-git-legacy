@@ -693,10 +693,15 @@ repo's commit, each a record kept for good and, with one vote required,
 an entry in the approved set the git side is sent whole. A commit a
 forced push left behind takes no new ballots; the ones it has stay on
 record. Ballots are still kept for as long as the repo is: on a commit of
-the repo, which a push paid for.
+the repo, which a push paid for. The one end is to the ballots of
+principals who vote no longer: past 132 ballots on one commit
+(`MAX_BALLOTS`) the oldest of theirs are dropped, and none of an
+approver's.
 
-What the ballots are counted for has an end. Every ballot, and every
-change of the threshold or the voters, counts the approved set again and
+What the ballots are counted for has an end. A ballot moves its own
+commit in the approved set (`note_ballot`); a change of the threshold or
+the voters, and a ballot that finds the list below full, counts the set
+again and
 sends it to the git side whole; until 2026-11 that was over every commit
 the repo had ever taken a ballot on, so one ballot's work grew with the
 repo's whole past. A repo now counts at most 200 commits: the 100

@@ -734,9 +734,9 @@ fn note_ballot(repo: &str, m: &RepoMeta, key: &str, reached: bool, cut: bool) {
 // --- the commits whose ballots are counted ----------------------------------------
 //
 // Ballots are kept for as long as the repo is: who approved what is the
-// record. What they are counted for is the approved set, and every ballot
-// and every change of threshold or voters counts it again and sends it
-// whole. Until 2026-11 that was over every commit the repo had ever taken
+// record (but `kept_ballots`). What they are counted for is the approved
+// set, which a ballot moves its own commit in (`note_ballot`) and every
+// change of threshold or voters counts again, and which is sent whole. Until 2026-11 that was over every commit the repo had ever taken
 // a ballot on, so the work of one ballot grew with the repo's whole past,
 // and past some size would not fit in a message.
 //
