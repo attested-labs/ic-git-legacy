@@ -1899,8 +1899,7 @@ deployment it asks the serving canister (`get_authority`, the git
 canister's), and a canister without that method is the one-canister
 build and the authority itself. `tools/console-routes-test.mjs` checks
 the routing offline, against the two `.did` files, and the e2e runs it;
-the e2e's console reads learn the authority the same way on both the
-combined and the split network.
+the e2e's console reads learn the authority the same way.
 
 Where the console signs. On a canister's own host the page shares its
 origin with every site that canister serves, and any of them can open

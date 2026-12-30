@@ -7,7 +7,9 @@ use ic_dev_kit_rs::http::HttpResponse;
 /// Both sides installed into each other, as init does. Every test that
 /// reaches across the cut starts here.
 pub fn sides() {
-    crate::install_sides();
+    static GIT: ic_git_git::for_authority::Git = ic_git_git::for_authority::Git { is_operator: crate::is_operator };
+    ic_git_authority::to_git::install(&GIT);
+    ic_git_git::to_authority::install(&ic_git_authority::for_git::Authority);
 }
 
 /// The flows that await the other side, driven to completion: in one
@@ -16,9 +18,13 @@ pub fn run<F: std::future::Future>(f: F) -> F::Output {
     futures::executor::block_on(f)
 }
 
-/// All of /api, as the canister answers it.
+/// All of /api: the authority's answers, and this canister's for the rest.
 pub fn get(url: &str) -> HttpResponse {
-    crate::api_route(url)
+    let path = ic_dev_kit_rs::http::extract_path(url);
+    match ic_git_common::httpjson::ApiPath::parse(path) {
+        Some(req) => ic_git_authority::api_authority::handle(&req).unwrap_or_else(|| ic_git_git::api::handle(&req, url)),
+        None => ic_git_common::httpjson::error(404, "not found"),
+    }
 }
 
 pub fn body_json(res: &HttpResponse) -> serde_json::Value {
@@ -29,7 +35,7 @@ pub fn body_json(res: &HttpResponse) -> serde_json::Value {
 /// The repo is ownerless, as one created before tenancy.
 pub fn seed(repo: &str) -> (Oid, Oid) {
     sides();
-    crate::tenancy::test_repo(repo);
+    ic_git_authority::tenancy::test_repo(repo);
     let a = store::put_object(ObjectType::Blob, b"alpha\n");
     let b = store::put_object(ObjectType::Blob, b"bravo\n");
     let mut t1 = Vec::new();

@@ -5,9 +5,6 @@
 //! reached by messages (ic_git_git::peer); what it decides about a repo
 //! arrives at the authority-facing endpoints below, from its principal
 //! alone, and nothing else may write there.
-//!
-//! Every endpoint here is the combined canister's, body for body
-//! (canisters/combined), less the authority's; the two agree until the cut.
 
 // The shared crate.
 use ic_git_common::httpjson::git_response;
@@ -20,6 +17,11 @@ use ic_git_types::git_side::{GitSide, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::Reply;
 use ic_git_types::wire::{self, Staged};
+
+#[cfg(test)]
+mod both_sides;
+#[cfg(test)]
+mod fixtures;
 
 use base64::Engine;
 use ic_dev_kit_rs::auth;
@@ -827,9 +829,8 @@ fn restream_objects(after: Option<String>) -> Result<store::Restreamed, String> 
 
 // --- the move to the git canister (docs/CANISTER_SPLIT.md, step 13) ---------
 //
-// The freeze, the paged export and its digest, as the combined canister
-// has them (ic_git_git::transfer), and the import, which only this build
-// runs: at the cut this canister, frozen, pulls every git-side record
+// The freeze, the paged export and its digest (ic_git_git::transfer), and
+// the import: at the cut this canister, frozen, pulls every git-side record
 // from umobs, digests its copy, and thaws once the digests agree.
 
 /// Freeze the git side (operators): pushes, push tokens, new repos, site
@@ -925,8 +926,17 @@ fn import_reset() -> Result<(), String> {
 /// allowlist, never this canister. `operator()` and the `is_admin` guard
 /// apply it to the caller; the push-token checks apply it to a token's
 /// minter; the push-policy mirror spares an operator's tokens by it.
+#[cfg(not(test))]
 fn is_operator(p: &candid::Principal) -> bool {
     *p != ic_cdk::api::canister_self() && (ic_cdk::api::is_controller(p) || auth::is_principal_authorized(*p).unwrap_or(false))
+}
+
+/// In this crate's tests, which run with no canister to ask for its
+/// controllers: the authority's rule, the same two halves, whose
+/// controllers a test sets (`tenancy::set_test_controller`).
+#[cfg(test)]
+fn is_operator(p: &candid::Principal) -> bool {
+    ic_git_authority::tenancy::is_operator(p)
 }
 
 /// Guard: the caller is an operator (`is_operator`).

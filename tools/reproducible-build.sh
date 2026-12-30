@@ -5,9 +5,8 @@
 #
 #   tools/reproducible-build.sh            build natively (host dfx), print sha256
 #   tools/reproducible-build.sh --docker   build in the pinned container (portable);
-#                                          exports target/reproducible/combined_canister-<commit>.wasm
-#                                          and, since the canister split (step 12), the
-#                                          authority and git canister modules beside it
+#                                          exports the authority and git canister modules
+#                                          to target/reproducible/<name>-<commit>.wasm.gz
 #   tools/reproducible-build.sh --check    also diff the authority and git canister
 #                                          modules vs the hashes the IC reports for
 #                                          umobs and 34koz
@@ -30,8 +29,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Since the cut (docs/CANISTER_SPLIT.md, step 16, 2026-11-16) umobs runs the
-# authority module and 34koz the git canister module; the combined module,
-# still built for the e2e and older records, runs on neither.
+# authority module and 34koz the git canister module. A commit from before
+# 2026-12 also builds both sides as one module, which ran on umobs until the
+# cut: its hash is printed when the recipe built it, for older records.
 AUTHORITY=umobs-yiaaa-aaaab-agyrq-cai
 GIT=34koz-jyaaa-aaaab-ahejq-cai
 cleanup_paths=()
@@ -72,10 +72,10 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
 fi
 echo "source commit       : $commit"
 
-# Copy /build/$4 (default combined_canister.wasm) out of a built image to $2 and
-# check that its sha256 is $3 -- the hash the container itself reported.
+# Copy /build/$4 out of a built image to $2 and check that its sha256 is $3
+# -- the hash the container itself reported.
 export_wasm() {
-  local image=$1 dest=$2 want=$3 name=${4:-combined_canister.wasm} id
+  local image=$1 dest=$2 want=$3 name=$4 id
   mkdir -p "$(dirname "$dest")"
   id=$(docker create "$image")
   docker cp "$id:/build/$name" "$dest"
@@ -113,27 +113,25 @@ if [ "$use_docker" = 1 ]; then
   docker pull --platform=linux/amd64 -q "$base_image" >/dev/null
   docker build -f "$ctx/Dockerfile.build" --build-arg SOURCE_COMMIT="$commit" \
     -t ic-git-build "$ctx"
-  # The container prints two hashes: the raw wasm and its gzip. The gzip is
-  # what gets installed (Dockerfile.build explains why), so it is the hash
-  # the chain reports; the raw hash is kept for older records and readers.
+  # The container prints two hashes for each module: the raw wasm and its
+  # gzip. The gzip is what gets installed (Dockerfile.build explains why),
+  # so it is the hash the chain reports; the raw hash is kept for readers.
   hashes=$(docker run --rm ic-git-build 2>/dev/null)
+  # An older recipe's one module of both sides, when it built one.
   built_wasm=$(echo "$hashes" | awk '$2=="combined_canister.wasm"{print $1}')
   built=$(echo "$hashes" | awk '$2=="combined_canister.wasm.gz"{print $1}')
   [ -n "$built" ] || built=$built_wasm   # recipes before the gzip step
   # Export the artifacts: what gets INSTALLED must be the container's output,
   # not a native rebuild, or the on-chain hash is not the reproducible one.
-  out="target/reproducible/combined_canister-${commit:0:7}.wasm"
-  export_wasm ic-git-build "$out" "$built_wasm" combined_canister.wasm
-  if [ "$built" != "$built_wasm" ]; then
-    export_wasm ic-git-build "$out.gz" "$built" combined_canister.wasm.gz
-    echo "raw wasm sha256     : $built_wasm"
-    echo "artifact            : $out.gz  (install this one)"
-  else
-    echo "artifact            : $out"
+  if [ -n "$built_wasm" ]; then
+    out="target/reproducible/combined_canister-${commit:0:7}.wasm"
+    export_wasm ic-git-build "$out" "$built_wasm" combined_canister.wasm
+    if [ "$built" != "$built_wasm" ]; then
+      export_wasm ic-git-build "$out.gz" "$built" combined_canister.wasm.gz
+    fi
   fi
-  # The two modules the combined canister splits into (docs/CANISTER_SPLIT.md,
-  # step 12), built in the same run: the authority, for umobs after the cut,
-  # and the git canister. Recipes before step 12d have neither.
+  # The two modules (docs/CANISTER_SPLIT.md): the authority, umobs', and the
+  # git canister. Recipes before step 12d have neither.
   for split in authority_canister git_canister; do
     split_wasm=$(echo "$hashes" | awk -v n="$split.wasm" '$2==n{print $1}')
     split_gz=$(echo "$hashes" | awk -v n="$split.wasm.gz" '$2==n{print $1}')
@@ -195,18 +193,9 @@ else
   # container's: the container's hashes are the ones a record names.
   ./tools/build-site-host.sh
   echo "site host sha256    : $(shasum -a 256 target/site-host/site_host.wasm.gz | awk '{print $1}')"
-  dfx build --network ic git >/dev/null
-  if [ "$(shasum -a 256 Cargo.lock | awk '{print $1}')" != "$lock_before" ]; then
-    echo "Cargo.lock changed during the build; the artifact does not match the" >&2
-    echo "committed lockfile. Restore it (git checkout -- Cargo.lock) or commit" >&2
-    echo "the update deliberately, then rebuild." >&2
-    exit 1
-  fi
-  wasm=.dfx/ic/canisters/git/git.wasm
-  [ -f "$wasm" ] || wasm=$(ls .dfx/*/canisters/git/git.wasm | head -1)
-  built=$(shasum -a 256 "$wasm" | awk '{print $1}')
-  # The two modules of the split, built as the container builds them
-  # (Dockerfile.build: --check, since neither has an id here).
+  built=
+  # The two modules, built as the container builds them (Dockerfile.build:
+  # --check, which needs no canister id).
   for name in authority git_canister; do
     dfx build --check "$name" >/dev/null
     label=${name%_canister}
@@ -217,11 +206,13 @@ else
     printf -v "built_$label" '%s' "$split_gz"
   done
   if [ "$(shasum -a 256 Cargo.lock | awk '{print $1}')" != "$lock_before" ]; then
-    echo "Cargo.lock changed during the build; see above." >&2
+    echo "Cargo.lock changed during the build; the artifact does not match the" >&2
+    echo "committed lockfile. Restore it (git checkout -- Cargo.lock) or commit" >&2
+    echo "the update deliberately, then rebuild." >&2
     exit 1
   fi
 fi
-echo "combined sha256     : $built  (the e2e's; no mainnet canister runs it)"
+[ -z "$built" ] || echo "combined sha256     : $built  (an older recipe's; no mainnet canister runs it)"
 
 if [ "$do_check" = 1 ]; then
   # Each split module against the hash the IC reports for its canister.

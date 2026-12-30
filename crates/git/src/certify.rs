@@ -1190,7 +1190,7 @@ fn finish(s: &mut State, work: Work) {
 /// that the path keeps an entry for both hosts: its index at `/`, a site
 /// under `/site/`, or its 404. `None` where the canisters' routers answer
 /// with something this module cannot certify ahead: the API, the feeds
-/// (`/feed`, `/feed/<repo>`: the combined build's), and the git protocol
+/// (`/feed`, `/feed/<repo>`: the authority's, which this host had until the cut), and the git protocol
 /// (`/<repo>.git/...`), whose answers depend on the request or the
 /// moment. Those have no entry anywhere, and the verifying gateway
 /// refuses them at every path: they are read at the raw host.
@@ -1947,7 +1947,7 @@ mod tests {
         assert_ne!(before, entry("/", HERE, "GET").1);
         assert_eq!(here_cert(site::index_response(), None), entry("/", HERE, "GET").1);
         // What the routers answer otherwise gets no shadow: a domain page
-        // at /feed must not certify a 404 over the combined build's feed.
+        // at /feed must not certify a 404 over a feed.
         for path in ["/feed", "/feed/web", "/web.git/info/refs"] {
             assert!(canister_host_answer(path).is_none(), "{path}");
         }

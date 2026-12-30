@@ -1,11 +1,6 @@
 {
   "version": 1,
   "canisters": {
-    "git": {
-      "type": "rust",
-      "package": "combined_canister",
-      "candid": "canisters/combined/combined.did"
-    },
     "authority": {
       "type": "rust",
       "package": "authority_canister",
@@ -39,26 +34,6 @@
       "source": [
         "site"
       ]
-    },
-    "wasm_target": {
-      "type": "custom",
-      "wasm": "target/wasm32-unknown-unknown/release/combined_canister.wasm",
-      "candid": "canisters/combined/combined.did"
-    },
-    "worker_1": {
-      "type": "custom",
-      "wasm": "target/wasm32-unknown-unknown/release/combined_canister.wasm",
-      "candid": "canisters/combined/combined.did"
-    },
-    "worker_2": {
-      "type": "custom",
-      "wasm": "target/wasm32-unknown-unknown/release/combined_canister.wasm",
-      "candid": "canisters/combined/combined.did"
-    },
-    "worker_3": {
-      "type": "custom",
-      "wasm": "target/wasm32-unknown-unknown/release/combined_canister.wasm",
-      "candid": "canisters/combined/combined.did"
     }
   },
   "defaults": {

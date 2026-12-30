@@ -59,8 +59,9 @@ flowchart LR
   and refs, takes pushes and serves every site; the authority
   (`canisters/authority`, crate `crates/authority`) holds the accounts, the
   ballots, the deploy queue and the threshold key that writes the registry.
-  `canisters/combined` builds both sides into one module: the local build
-  (`dfx deploy git`) and the rollback artifact. Rust, `ic-cdk` +
+  Until 2026-12 a third build linked both sides into one module, for local
+  runs and as a rollback artifact; `tools/local-up.sh` brings the two up
+  locally now. Rust, `ic-cdk` +
   `ic-stable-structures` +
   [`ic-dev-kit-rs`](https://github.com/attested-labs/ic-dev-kit-rs): HTTP
   endpoints, pkt-line codec,

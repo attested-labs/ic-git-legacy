@@ -27,3 +27,7 @@ ic-git-authority = { path = "../../crates/authority" }
 ic-git-common = { path = "../../crates/common" }
 ic-git-compiler = { path = "../../crates/compiler" }
 ic-git-types = { path = "../../crates/types" }
+
+[dev-dependencies]
+# tests/candid_vectors.rs prints its encodings in hex.
+hex = "0.4"

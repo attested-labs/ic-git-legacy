@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks the console's inline Candid/CBOR code (browser/index.html, the
 // "candid" block) against encodings produced by the Rust candid crate:
-//   cargo test -q --test candid_vectors -- --nocapture > vectors.txt
+//   cargo test -q -p authority_canister --test candid_vectors -- --nocapture > vectors.txt
 //   node tools/console-codec-test.mjs vectors.txt
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';

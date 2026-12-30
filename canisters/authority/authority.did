@@ -1,6 +1,6 @@
 // The authority canister (docs/CANISTER_SPLIT.md, phase 3 step 12c): the
-// combined canister's interface less the git side's, plus the git canister's
-// messages. Builds from canisters/authority.
+// people's calls for accounts, ballots, deploys and records, plus the git
+// canister's messages. Builds from canisters/authority.
 
 type HeaderField = record { text; text };
 

@@ -403,10 +403,7 @@ pub fn mark_all() {
 /// write to the git canister is a call, which the IC refuses there, so
 /// the upgrade would trap; and any tenant can keep a mark pending (a
 /// ballot or a writer changed while the last write is out keeps it), so
-/// they could block every install. The combined canister loses nothing
-/// by the wait: its git side answers at once and never fails, so a
-/// repo's mark there is cleared in the message that made it; a cover's
-/// waits for the timer there too.
+/// they could block every install.
 pub fn resume() {
     flush_soon();
 }

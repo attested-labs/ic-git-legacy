@@ -2,7 +2,13 @@
 
 Status: **DONE on mainnet 2026-11-16 (the cut, step 16; v0.3.10): umobs is
 the authority, `34koz` the git canister, each under a governor of its own.
-Section 6 decided 2026-10-28 (proof-carrying jobs, votes on the authority).**
+Section 6 decided 2026-10-28 (proof-carrying jobs, votes on the authority).
+The one build of both sides this document calls the combined canister
+(`canisters/combined`) was retired 2026-12-29: no canister ran it after the
+cut, a rollback to it would have lost every push since, and its endpoints
+were a hand copy of the two canisters'. Its tests of both sides together
+run in the git canister's crate (`canisters/git/src/both_sides.rs`), and
+the e2e runs the two canisters only.**
 This document records why ic-git
 should be more than one canister, the one constraint that dictates which piece
 moves, the module partition, and the order of operations.

@@ -19,17 +19,20 @@ that once seeded objects and refs by hand are gone.
 
 ```sh
 dfx start --clean --background
-tools/build-site-host.sh
-dfx deploy git
+tools/local-up.sh
 
-dfx canister call git create_repo '("hello")'
-TOKEN=$(dfx canister call git create_push_token '("hello", null, null)' | sed -n 's/.*Ok = "\([0-9a-f]*\)".*/\1/p')
+dfx canister call authority create_repo '("hello")'
+TOKEN=$(dfx canister call git_canister create_push_token '("hello", null, null)' | sed -n 's/.*Ok = "\([0-9a-f]*\)".*/\1/p')
 
 # Stock git against the local HTTP gateway, at its raw host: the non-raw
 # gateway serves only what is certified, the sites, and refuses git traffic.
-git push "http://ic:$TOKEN@$(dfx canister id git).raw.localhost:$(dfx info webserver-port)/hello.git" main
-git clone "http://$(dfx canister id git).raw.localhost:$(dfx info webserver-port)/hello.git"
+git push "http://ic:$TOKEN@$(dfx canister id git_canister).raw.localhost:$(dfx info webserver-port)/hello.git" main
+git clone "http://$(dfx canister id git_canister).raw.localhost:$(dfx info webserver-port)/hello.git"
 ```
+
+`tools/local-up.sh` installs the authority, the git canister and the git
+canister's governor, hands the git canister to the governor, and names it
+to the authority, which takes only a governed one (docs/CANISTER_SPLIT.md).
 
 On mainnet the remote URL is
 `https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/<repo>.git`, the git
@@ -45,9 +48,7 @@ canisters/git/          the git canister (34koz-jyaaa-aaaab-ahejq-cai on mainnet
                         the remote, the objects, every site
 canisters/authority/    the authority (umobs-yiaaa-aaaab-agyrq-cai): accounts,
                         ballots, deploys, the registry's key
-canisters/combined/     both sides in one module: the local build (`dfx deploy
-                        git`) and the rollback artifact (docs/CANISTER_SPLIT.md)
-  src/lib.rs            HTTP routing + candid admin API
+  src/lib.rs            each canister's HTTP routing + candid API
 crates/git/             the git side (docs/CANISTER_SPLIT.md)
   src/store.rs          stable-memory objects/refs/repos
   src/smart_http.rs     pkt-line codec, services, ref advertisement

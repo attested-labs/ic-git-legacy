@@ -1,58 +1,62 @@
-//! Tests that run both sides of the cut together: an authority decision,
-//! carried across by the canister's glue, and its effect on the git side.
-//! Each side's own behavior is tested in its crate.
+//! Tests that run both sides of the cut together: an authority decision
+//! and its effect on the git side, and a push through this canister's own
+//! endpoint, charged by the authority. The authority is its crate itself,
+//! installed in place of the canister this one calls (`fixtures::sides`),
+//! so every answer is ready at once. Each side's own behavior is tested
+//! in its crate. Until 2026-12 these ran in a third canister that linked
+//! both sides, which no deployment used.
 
 use crate::clock::set_test_now;
 use crate::fixtures::{body_json, get, run, seed, sides};
-use crate::{deploy, store};
-use crate::{mirror, tokens};
+use crate::{mirror, store, tokens};
+use ic_git_authority::deploy;
 use candid::Principal;
 use tenancy::Role;
 
 /// The authority's flows that await the git side, driven to completion
 /// (`fixtures::run`); the rest of the module as it is.
 mod tenancy {
-    pub use crate::tenancy::*;
+    pub use ic_git_authority::tenancy::*;
     use crate::fixtures::run;
     use candid::Principal;
 
     pub fn create_repo(name: &str, who: &Principal, operator: bool) -> Result<(), String> {
-        run(crate::tenancy::create_repo(name, who, operator))
+        run(ic_git_authority::tenancy::create_repo(name, who, operator))
     }
 
     pub fn add_member(repo: &str, who: &Principal, operator: bool, target: Principal, role: Role) -> Result<Vec<Member>, String> {
-        run(crate::tenancy::add_member(repo, who, operator, target, role))
+        run(ic_git_authority::tenancy::add_member(repo, who, operator, target, role))
     }
 
     pub fn remove_member(repo: &str, who: &Principal, operator: bool, target: Principal) -> Result<Vec<Member>, String> {
-        run(crate::tenancy::remove_member(repo, who, operator, target))
+        run(ic_git_authority::tenancy::remove_member(repo, who, operator, target))
     }
 
     pub fn transfer_repo(repo: &str, who: &Principal, operator: bool, new_owner: Principal) -> Result<(), String> {
-        run(crate::tenancy::transfer_repo(repo, who, operator, new_owner))?;
-        run(crate::tenancy::accept_transfer(repo, &new_owner))
+        run(ic_git_authority::tenancy::transfer_repo(repo, who, operator, new_owner))?;
+        run(ic_git_authority::tenancy::accept_transfer(repo, &new_owner))
     }
 
     pub fn set_required_votes(repo: &str, who: &Principal, operator: bool, k: u32) -> Result<(), String> {
-        run(crate::tenancy::set_required_votes(repo, who, operator, k))
+        run(ic_git_authority::tenancy::set_required_votes(repo, who, operator, k))
     }
 
     pub fn cast_ballot(repo: &str, who: &Principal, commit_hex: &str, decision: Vote, reason: Option<String>) -> Result<Tally, String> {
-        run(crate::tenancy::cast_ballot(repo, who, commit_hex, decision, reason)).map(|c| c.tally)
+        run(ic_git_authority::tenancy::cast_ballot(repo, who, commit_hex, decision, reason)).map(|c| c.tally)
     }
 
     pub fn propose_policy_change(repo: &str, who: &Principal, change: PolicyChange, decision: Vote, reason: Option<String>) -> Result<(Tally, Option<PolicyChange>), String> {
-        run(crate::tenancy::propose_policy_change(repo, who, change, decision, reason))
+        run(ic_git_authority::tenancy::propose_policy_change(repo, who, change, decision, reason))
     }
 }
 
 /// Likewise the config setters.
 mod configs {
-    pub use crate::configs::*;
+    pub use ic_git_authority::configs::*;
     use crate::fixtures::run;
 
     pub fn set_wasm(repo: &str, target: String, source_path: String) -> Result<(), String> {
-        run(crate::configs::set_wasm(repo, target, source_path))
+        run(ic_git_authority::configs::set_wasm(repo, target, source_path))
     }
 }
 
@@ -232,7 +236,8 @@ fn deploys_report_what_was_installed_not_the_tip() {
 
 mod push {
     use super::*;
-    use crate::{for_git, smart_http, to_authority};
+    use crate::{smart_http, to_authority};
+    use ic_git_authority::for_git;
     use base64::Engine;
     use ic_dev_kit_rs::http::{HttpRequest, HttpResponse};
     use ic_git_types::authority_side::{AuthoritySide, Event, Published, PushCharge};
@@ -341,18 +346,18 @@ mod push {
 
         // A deposit: the git side takes the push once the cover is written.
         tenancy::credit(&owner, 1_000_000_000);
-        assert!(crate::mirrors::covers_pending().contains(&owner));
+        assert!(ic_git_authority::mirrors::covers_pending().contains(&owner));
         assert!(crate::push_at_ingress(&candid::encode_one(&req).unwrap()).is_err(), "not yet heard");
-        run(crate::mirrors::flush_all());
+        run(ic_git_authority::mirrors::flush_all());
         assert_eq!(crate::push_at_ingress(&candid::encode_one(&req).unwrap()), Ok(()));
         let report = String::from_utf8(push("push-short", "tok-short", "refs/tags/one", &blob).body).unwrap();
         assert!(report.contains("ok refs/tags/one"), "{report}");
         assert_eq!(tenancy::balance(&owner), before + 1_000_000_000 - pr.push_base - pr.push_per_byte * req.body.len() as u64);
         // The charge marked the cover, and the git side counted it spent
         // meanwhile: what it holds is never more than the balance.
-        assert!(crate::mirrors::covers_pending().contains(&owner));
-        run(crate::mirrors::flush_all());
-        assert!(crate::mirrors::covers_pending().is_empty());
+        assert!(ic_git_authority::mirrors::covers_pending().contains(&owner));
+        run(ic_git_authority::mirrors::flush_all());
+        assert!(ic_git_authority::mirrors::covers_pending().is_empty());
     }
 
     /// A push refused once it is taken in is charged for its request's
@@ -383,7 +388,7 @@ mod push {
         let (report, paid, len) = sent(request("push-refused", "tok-refused", "refs/tags/x", &blob, b"PACK junk").body);
         assert!(report.contains("unpack"), "{report}");
         assert_eq!(paid, fee(len));
-        run(crate::tenancy::set_require_signed_push("push-refused", &owner, false, true)).unwrap();
+        run(ic_git_authority::tenancy::set_require_signed_push("push-refused", &owner, false, true)).unwrap();
         let (report, paid, len) = sent(request("push-refused", "tok-refused", "refs/tags/x", &blob, &[]).body);
         assert!(report.contains("requires signed pushes"), "{report}");
         assert_eq!(paid, fee(len));
@@ -540,7 +545,7 @@ mod push {
         tenancy::credit(&owner, pr.create_repo + 10_000_000);
         tenancy::create_repo("push-read", &owner, false).unwrap();
         tokens::mint("push-read", "tok-read", owner, None, None).unwrap();
-        run(crate::mirrors::flush_all());
+        run(ic_git_authority::mirrors::flush_all());
         let (base, pack) = crate::pack::small_pack_large_store_for_tests();
         let send = |refname: &str| {
             let before = tenancy::balance(&owner);
@@ -554,7 +559,7 @@ mod push {
         assert!(paid > 1_000 + 3 * 480_000 && paid < 1_000 + 4 * 480_000, "{paid}");
         // With less left than that, stopped part way and charged for it.
         tenancy::debit(&owner, tenancy::balance(&owner) - 1_000_000, "test").unwrap();
-        run(crate::mirrors::flush_all());
+        run(ic_git_authority::mirrors::flush_all());
         let (report, paid) = send("refs/tags/stopped");
         assert!(report.contains("insufficient balance for push") && report.contains("its read has cost"), "{report}");
         assert!(store::get_ref("push-read", "refs/tags/stopped").is_none());
@@ -577,7 +582,7 @@ mod push {
         tenancy::create_repo("push-held", &owner, false).unwrap();
         tokens::mint("push-held", "tok-held", owner, None, None).unwrap();
         tenancy::debit(&owner, tenancy::balance(&owner) - 1_000_000, "test").unwrap();
-        run(crate::mirrors::flush_all());
+        run(ic_git_authority::mirrors::flush_all());
         let (base, pack) = crate::pack::small_pack_large_store_for_tests();
         let req = request("push-held", "tok-held", "refs/tags/held", &base, &pack);
         assert!(req.body.len() < 100_000, "the request's own fee is a tenth of the cover at most");
@@ -769,27 +774,8 @@ fn a_ballot_brings_the_app_back_to_the_site_after_a_withdrawn_install() {
     assert!(!deploy::in_flight("parted", &h1));
 }
 
-/// A method without a rule is refused at ingress: both sides' lists,
-/// together, cover this canister's service.
-#[test]
-fn every_method_has_its_ingress_rule() {
-    let did = include_str!("../combined.did");
-    assert_eq!(ic_git_common::ingress::against_did(did, crate::ingress_rule), Vec::<String>::new());
-    // Where both sides name a method, it is the tenant's call here.
-    assert_eq!(crate::ingress_rule("create_repo"), Some(ic_git_common::ingress::TENANT));
-    assert_eq!(crate::ingress_rule("set_site"), Some(ic_git_common::ingress::MEMBER));
-}
-
-/// A query that reads more than one record has the guard that keeps it
-/// from running as an update, here as in the two canisters.
-#[test]
-fn a_query_answered_as_a_query_alone_is_guarded() {
-    assert_eq!(ic_git_common::ingress::unguarded(include_str!("lib.rs"), crate::ingress_rule), Vec::<String>::new());
-}
-
-/// Each side answers for its own tenants' calls: a repo's owner has
-/// standing for the authority's and the git side's, a stranger for
-/// neither.
+/// The git side answers for its own tenants' calls by what the authority
+/// has written to it: a repo's owner has standing, a stranger none.
 #[test]
 fn a_tenants_call_is_taken_from_one_it_could_be_for() {
     sides();
@@ -798,7 +784,7 @@ fn a_tenants_call_is_taken_from_one_it_could_be_for() {
     tenancy::credit(&owner, 10_000_000_000);
     tenancy::create_repo("ingress-own", &owner, false).unwrap();
     let arg = candid::encode_args(("ingress-own",)).unwrap();
-    for method in ["set_site", "create_push_token"] {
+    for method in ["create_push_token"] {
         assert_eq!(ic_git_common::ingress::take(&crate::Ingress, method, &owner, &arg), Ok(()), "{method}");
         assert!(ic_git_common::ingress::take(&crate::Ingress, method, &stranger, &arg).is_err(), "{method}");
     }

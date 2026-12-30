@@ -75,9 +75,9 @@ This builds inside the pinned container and diffs each module against the
 hash the IC reports for the canister that runs it: the authority module
 against `umobs-yiaaa-aaaab-agyrq-cai`, the git canister module against
 `34koz-jyaaa-aaaab-ahejq-cai` (docs/CANISTER_SPLIT.md). A `MATCH` line for
-each is the proof. The combined module is still built and printed, for the
-e2e and for records from before the split (2026-11-16), but no mainnet
-canister runs it. Mid-release, when one canister is upgraded and the other
+each is the proof. A commit from before 2026-12 also builds one module of
+both sides, which umobs ran until the split (2026-11-16): the script prints
+its hash when the recipe built it, for records from then. Mid-release, when one canister is upgraded and the other
 not yet, one line says `MISMATCH`.
 
 Native convenience build (only meaningful if your host already matches the
@@ -122,16 +122,12 @@ to the working tree and marks the printed commit `-dirty`; never attest a
 Install the container's output, never a native build, so the on-chain hash
 equals the reproducible one by construction. `tools/reproducible-build.sh
 --docker` exports that output to
-`target/reproducible/combined_canister-<short-commit>.wasm` (checking its sha256
-against the hash the container reported) and prints the path on its
-`artifact` line:
-
-```bash
-tools/reproducible-build.sh --docker
-dfx canister --network https://icp-api.io --identity <controller> \
-  install umobs-yiaaa-aaaab-agyrq-cai --mode upgrade \
-  --wasm target/reproducible/combined_canister-<short-commit>.wasm.gz --yes
-```
+`target/reproducible/authority_canister-<short-commit>.wasm.gz` and
+`target/reproducible/git_canister-<short-commit>.wasm.gz` (checking each
+sha256 against the hash the container reported) and prints the paths on
+its `artifact` lines. Both canisters are governed, so an install is a
+proposal to the canister's governor (docs/GOVERNOR.md, `tools/governor.sh`),
+staged from that file and voted on by its hash.
 
 Install the `.gz`: it is what the recorded hash names (about 2 MB against
 6.5 MB raw), and dfx still chunks anything above 2 MiB.
@@ -144,29 +140,25 @@ boundary node (`https://icp-api.io`) takes the same calls without the
 gateway's buffering and measured about three times faster from the same
 machine; dfx accepts the URL directly as the network name.
 
-## The split's two modules
+## The two modules
 
-Since the canister split's step 12 (docs/CANISTER_SPLIT.md) the same
-container run also builds the two modules the combined canister splits
-into: `authority_canister.wasm`, for umobs after the cut, and
-`git_canister.wasm`, for the new git canister. Each is built by the same
-dfx pipeline, copied out and hashed (raw and `.gz`) before the next build
-starts, and printed by the container beside the combined module's hashes.
-`tools/reproducible-build.sh --docker` exports them as
+One container run builds both modules (docs/CANISTER_SPLIT.md):
+`authority_canister.wasm`, umobs', and `git_canister.wasm`, 34koz's. Each
+is built by the same dfx pipeline, copied out and hashed (raw and `.gz`)
+before the next build starts. `tools/reproducible-build.sh --docker`
+exports them as
 `target/reproducible/authority_canister-<short-commit>.wasm.gz` and
 `target/reproducible/git_canister-<short-commit>.wasm.gz` and prints their
 hashes on its `authority` and `git` lines; the CI rebuilder checks
 and keeps them with the rest.
 
 They are built with `dfx build --check`, which builds without a canister
-id: the git canister has none until it is created, and the authority's is
-umobs'. The id reaches no byte of the module: a `--check` build of the
-combined canister hashes the same as its `--network ic` build (measured at
-dfx 0.31.0, the pinned version), so these hashes are what the two canisters
-will report once installed. Until the cut, `verified.json` and the watch
-name the combined module umobs runs; from the cut its entries name
-`authority_canister`, and the git canister gets a section of its own when
-it is created.
+id. The id reaches no byte of the module: a `--check` build hashed the
+same as a `--network ic` build (measured at dfx 0.31.0, the pinned
+version), so these hashes are what the two canisters report once
+installed. `verified.json`'s entries from before the cut name the one
+module of both sides umobs then ran, `combined_canister`, which recipes
+built until 2026-12.
 
 ## The site host module
 
@@ -175,7 +167,7 @@ Since 2026-12 the git canister carries a third module, the site host's
 every site host it makes. The container builds it first, with
 `tools/build-site-host.sh` (cargo for wasm32, then `gzip -9 -n`), and the
 git canister's build embeds those bytes (`crates/git/build.rs`), so the
-git and combined modules' hashes cover them: one source commit, one site
+git canister module's hash covers them: one source commit, one site
 host module. A wasm32 release build without it fails rather than carry
 none (`IC_GIT_SITE_HOST_WASM=none` builds one that carries none, on
 purpose). It is printed as `site_host.wasm` and `site_host.wasm.gz`

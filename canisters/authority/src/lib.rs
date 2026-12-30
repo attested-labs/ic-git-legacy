@@ -6,9 +6,6 @@
 //! messages (ic_git_authority::peer), which an operator names once
 //! (`set_git_canister`); what it tells this one arrives at the
 //! git-facing endpoints below, from its principal alone.
-//!
-//! Every endpoint here is the combined canister's, body for body
-//! (canisters/combined), less the git side's; the two agree until the cut.
 
 // The compiler crate's modules, under the names this crate has always used.
 use ic_git_compiler::{compile, interp, lang};

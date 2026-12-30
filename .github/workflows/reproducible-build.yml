@@ -76,10 +76,12 @@ jobs:
       - name: Extract the built wasm
         run: |
           id=$(docker create ic-git-build)
-          # The canister on umobs is combined_canister.wasm; releases before
-          # the canister split (step 12) named it git_canister.wasm.
-          name=combined_canister
+          # The authority's module; a release before 2026-12 also built
+          # both sides as combined_canister.wasm, and one before the
+          # canister split (step 12) built git_canister.wasm alone.
+          name=authority_canister
           docker cp "$id:/build/$name.wasm.sha256" "$RUNNER_TEMP/$name.wasm.sha256" 2>/dev/null \
+            || { name=combined_canister; docker cp "$id:/build/$name.wasm.sha256" "$RUNNER_TEMP/$name.wasm.sha256" 2>/dev/null; } \
             || { name=git_canister; docker cp "$id:/build/$name.wasm.sha256" "$RUNNER_TEMP/$name.wasm.sha256"; }
           docker cp "$id:/build/$name.wasm" "$RUNNER_TEMP/$name.wasm"
           docker cp "$id:/build/$name.wasm.gz" "$RUNNER_TEMP/$name.wasm.gz" 2>/dev/null || true
@@ -87,6 +89,7 @@ jobs:
           # covers ic-git alone. Releases before the canister split's
           # step 12d have no authority or git canister module either.
           for f in governor.wasm governor.wasm.gz governor.wasm.sha256 \
+                   combined_canister.wasm combined_canister.wasm.gz combined_canister.wasm.sha256 \
                    authority_canister.wasm authority_canister.wasm.gz authority_canister.wasm.sha256 \
                    git_canister.wasm git_canister.wasm.gz git_canister.wasm.sha256 \
                    site_host.wasm site_host.wasm.gz site_host.wasm.sha256; do
@@ -94,7 +97,7 @@ jobs:
           done
           docker rm "$id" >/dev/null
           (cd "$RUNNER_TEMP" && sha256sum -c $name.wasm.sha256)
-          for s in governor authority_canister git_canister site_host; do
+          for s in governor combined_canister authority_canister git_canister site_host; do
             if [ -f "$RUNNER_TEMP/$s.wasm.sha256" ]; then (cd "$RUNNER_TEMP" && sha256sum -c $s.wasm.sha256); fi
           done
 
