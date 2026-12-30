@@ -1,25 +1,34 @@
 //! ic-git's authority canister (docs/CANISTER_SPLIT.md, phase 3 step
 //! 12c): the build for umobs after the cut. Tenancy, ballots and
 //! governance, accounts and payments, the signers, the deploy queue,
-//! provenance, names, the feed, and the compile endpoints until the
-//! compiler canister. The git side is another canister, reached by
-//! messages (ic_git_authority::peer), which an operator names once
-//! (`set_git_canister`); what it tells this one arrives at the
-//! git-facing endpoints below, from its principal alone.
+//! provenance, names, the feed, and, in a build with the `bench` feature
+//! alone, the build spike's compile endpoints. The git side is another
+//! canister, reached by messages (ic_git_authority::peer), which an
+//! operator names once (`set_git_canister`); what it tells this one
+//! arrives at the git-facing endpoints below, from its principal alone.
 
-// The compiler crate's modules, under the names this crate has always used.
-use ic_git_compiler::{compile, interp, lang};
 // The shared crate.
 use ic_git_common::httpjson::git_response;
 use ic_git_common::{httpjson, ingress, kv};
 // The authority (crates/authority).
-use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, fleet, for_git, funding, gas, icp, ledger, mirrors, moved, names, own_records, peer, provenance, refill, sol, tenancy, to_git};
+use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, for_git, funding, gas, icp, ledger, mirrors, moved, names, own_records, peer, provenance, refill, sol, tenancy, to_git};
 use ic_git_types::authority_side::{AuthoritySide, Published};
 use ic_git_types::side::Reply;
 use ic_git_types::wire;
 
 use ic_dev_kit_rs::auth;
 use ic_dev_kit_rs::http::{self, HttpRequest, HttpResponse};
+
+// The build spike's bench: its methods are in a build with the `bench`
+// feature only, never a release (bench.rs).
+#[cfg(feature = "bench")]
+mod bench;
+// export_candid! (below) names each method's types as the method's own
+// source does, from this file: the bench's are in scope here for it.
+#[cfg(feature = "bench")]
+use bench::{DistributeReport, JobProgress, MeasureResult, MeteredCompile, RunReport};
+#[cfg(feature = "bench")]
+use ic_git_compiler::compile;
 
 // --- lifecycle --------------------------------------------------------------
 
@@ -902,214 +911,6 @@ fn stranded_deposits() -> Vec<ledger::Stranded> {
     ledger::stranded()
 }
 
-// --- on-chain build spike (Track B rung R0; see ROADMAP.md) -----------------
-//
-// The compile, link, measure and job calls from here to the deploy
-// section, and the interpreter below (run_wasm, run_wat), are the build
-// spike's bench: they compile, link, meter and run whatever the caller
-// sends, on this canister's cycles, with no one charged. Operators only. Open, each was a full message of
-// instructions, or heap that nothing frees (the compile jobs), for any
-// caller, the anonymous one included. The deploy path does not come
-// through these: it calls the compiler itself, for a repo that is charged.
-// A worker's compile_module is called by its coordinator, which the
-// worker's operators authorize.
-
-/// Compile WebAssembly text (WAT) to a wasm binary, in-canister. The smallest
-/// real compiler that proves the source -> artifact pipeline on-chain.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_wat(text: String) -> Result<Vec<u8>, String> {
-    compile::compile_wat(&text)
-}
-
-/// Same compile, but returns size + sha256 instead of the bytes -- convenient
-/// to inspect over `dfx canister call`.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_wat_info(text: String) -> Result<compile::CompileInfo, String> {
-    compile::compile_wat_info(&text)
-}
-
-// --- on-chain build: R1 minimal language (see ROADMAP.md) -------------------
-
-/// Compile R1 language source to a wasm binary, in-canister. Unlike compile_wat
-/// (an assembler), this is a real compiler: lexer + parser + wasm codegen.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_lang(text: String) -> Result<Vec<u8>, String> {
-    lang::compile_checked(&text)
-}
-
-/// Compile R1 source, returning size + sha256 instead of the bytes.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_lang_info(text: String) -> Result<compile::CompileInfo, String> {
-    let wasm = lang::compile_checked(&text)?;
-    Ok(compile::info_of(&wasm))
-}
-
-// --- R2: instruction metering, ceiling measurement, resumable compile -------
-
-/// Run `f` and report the wasm instructions it consumed alongside its result.
-fn metered<T>(f: impl FnOnce() -> T) -> (T, u64) {
-    let start = ic_cdk::api::instruction_counter();
-    let result = f();
-    (result, ic_cdk::api::instruction_counter() - start)
-}
-
-#[derive(candid::CandidType)]
-struct MeteredCompile {
-    wasm_len: u64,
-    sha256_hex: String,
-    instructions: u64,
-}
-
-#[derive(candid::CandidType)]
-struct MeasureResult {
-    funcs: u32,
-    wasm_len: u64,
-    instructions: u64,
-}
-
-#[derive(candid::CandidType)]
-struct JobProgress {
-    done: bool,
-    done_funcs: u32,
-    total_funcs: u32,
-    instructions: u64,
-}
-
-/// Compile R1 source and report how many wasm instructions the compile itself
-/// cost. An update call so the measurement gets the full ~40B budget.
-#[ic_cdk::update(guard = "is_admin")]
-fn compile_lang_metered(text: String) -> Result<MeteredCompile, String> {
-    let (wasm, instructions) = metered(|| lang::compile_checked(&text));
-    let info = compile::info_of(&wasm?);
-    Ok(MeteredCompile {
-        wasm_len: info.wasm_len,
-        sha256_hex: info.sha256_hex,
-        instructions,
-    })
-}
-
-/// Compile a generated `funcs`-function program in one call and report the
-/// instruction cost -- used to chart the single-message compile ceiling.
-#[ic_cdk::update(guard = "is_admin")]
-fn measure_compile(funcs: u32) -> Result<MeasureResult, String> {
-    if funcs == 0 {
-        return Err("funcs must be >= 1".into());
-    }
-    let src = lang::synthetic_program(funcs);
-    let (wasm, instructions) = metered(|| lang::compile_checked(&src));
-    Ok(MeasureResult {
-        funcs,
-        wasm_len: wasm?.len() as u64,
-        instructions,
-    })
-}
-
-/// Start a resumable compile; returns a job id. Codegen happens in later steps.
-#[ic_cdk::update(guard = "is_admin")]
-fn compile_job_start(text: String) -> Result<u64, String> {
-    lang::job::start(&text)
-}
-
-/// Codegen up to `batch` more functions of a job, reporting progress + cost.
-#[ic_cdk::update(guard = "is_admin")]
-fn compile_job_step(id: u64, batch: u32) -> Result<JobProgress, String> {
-    let (progress, instructions) = metered(|| lang::job::step(id, batch as usize));
-    let (done, done_funcs, total_funcs) = progress?;
-    Ok(JobProgress {
-        done,
-        done_funcs: done_funcs as u32,
-        total_funcs: total_funcs as u32,
-        instructions,
-    })
-}
-
-/// Finish a fully-stepped job: assemble, validate, and return the wasm bytes.
-#[ic_cdk::update(guard = "is_admin")]
-fn compile_job_take(id: u64) -> Result<Vec<u8>, String> {
-    lang::job::take(id)
-}
-
-// --- R3: separate compilation across modules --------------------------------
-
-/// Compile one module in isolation to a portable object (serde-encoded). The
-/// object records the module's exports and the imports it expects, with call
-/// sites left as unresolved relocations. This is the unit R4 will distribute:
-/// one module per canister.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_module(source: String) -> Result<Vec<u8>, String> {
-    let obj = lang::link::compile_module(&source)?;
-    serde_json::to_vec(&obj).map_err(|e| e.to_string())
-}
-
-/// Link separately-compiled module objects (as returned by compile_module) into
-/// one validated wasm binary, resolving cross-module calls.
-#[ic_cdk::query(guard = "is_admin")]
-fn link_module_objects(objects: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
-    let objs: Result<Vec<_>, String> = objects
-        .iter()
-        .map(|b| serde_json::from_slice(b).map_err(|e| e.to_string()))
-        .collect();
-    lang::link::link(&objs?)
-}
-
-/// Convenience: separately compile each source, then link -- the whole R3
-/// pipeline in one call. Returns size + sha256 of the linked wasm.
-#[ic_cdk::query(guard = "is_admin")]
-fn compile_and_link_info(sources: Vec<String>) -> Result<compile::CompileInfo, String> {
-    let objs: Result<Vec<_>, String> = sources
-        .iter()
-        .map(|s| lang::link::compile_module(s))
-        .collect();
-    let wasm = lang::link::link(&objs?)?;
-    Ok(compile::info_of(&wasm))
-}
-
-// --- R4: distribute compilation across a worker fleet -----------------------
-
-#[derive(candid::CandidType)]
-struct DistributeReport {
-    wasm_len: u64,
-    sha256_hex: String,
-    module_count: u32,
-    worker_count: u32,
-}
-
-/// Register the compiler worker pool (canisters exposing `compile_module`).
-#[ic_cdk::update(guard = "is_admin")]
-fn set_compiler_workers(workers: Vec<candid::Principal>) -> Result<(), String> {
-    fleet::set_workers(&workers);
-    Ok(())
-}
-
-#[ic_cdk::query]
-fn get_compiler_workers() -> Vec<candid::Principal> {
-    fleet::get_workers()
-}
-
-/// Distribute each module's compile across the worker fleet (concurrently),
-/// then link the results into one wasm binary.
-#[ic_cdk::update(guard = "is_admin")]
-async fn compile_distributed(sources: Vec<String>) -> Result<Vec<u8>, String> {
-    fleet::compile_distributed(&fleet::get_workers(), sources).await
-}
-
-/// Same as compile_distributed, reporting size/sha256 plus how many modules
-/// were fanned out across how many workers.
-#[ic_cdk::update(guard = "is_admin")]
-async fn compile_distributed_info(sources: Vec<String>) -> Result<DistributeReport, String> {
-    let module_count = sources.len() as u32;
-    let workers = fleet::get_workers();
-    let worker_count = workers.len() as u32;
-    let wasm = fleet::compile_distributed(&workers, sources).await?;
-    let info = compile::info_of(&wasm);
-    Ok(DistributeReport {
-        wasm_len: info.wasm_len,
-        sha256_hex: info.sha256_hex,
-        module_count,
-        worker_count,
-    })
-}
-
 // --- deploy-on-push (first slice of m4; see ARCHITECTURE.md / ROADMAP.md) ----
 
 /// Configure compile-and-deploy for a repo: on push to the deploy branch, the
@@ -1554,44 +1355,6 @@ async fn sol_signature_status(signature: String) -> Result<Option<sol::SolSigSta
     sol::signature_status(signature).await
 }
 
-// --- R6 spike: interpret a wasm32-wasip1 module in-canister ------------------
-
-#[derive(candid::CandidType)]
-struct RunReport {
-    output: String,
-    output_len: u64,
-    exit_code: i32,
-    instructions: u64,
-}
-
-fn run_and_measure(wasm: &[u8]) -> Result<RunReport, String> {
-    let (r, instructions) = metered(|| interp::run_wasip1(wasm));
-    let r = r?;
-    Ok(RunReport {
-        output: String::from_utf8_lossy(&r.output).into_owned(),
-        output_len: r.output.len() as u64,
-        exit_code: r.exit_code,
-        instructions,
-    })
-}
-
-/// Interpret a wasm32-wasip1 module (as bytes) with wasmi + a minimal WASI host,
-/// returning captured stdout/stderr, exit code, and the instruction cost of the
-/// interpretation. This is the harness rustc.wasm will eventually run in.
-#[ic_cdk::update(guard = "is_admin")]
-fn run_wasm(module: Vec<u8>) -> Result<RunReport, String> {
-    run_and_measure(&module)
-}
-
-/// Self-contained demo: compile WAT (R0) to a wasip1 module in-canister, then
-/// interpret it (R6) -- source -> wasm -> interpreted-run, all on-chain, with
-/// the interpretation cost measured.
-#[ic_cdk::update(guard = "is_admin")]
-fn run_wat(text: String) -> Result<RunReport, String> {
-    let wasm = compile::compile_wat_checked(&text)?;
-    run_and_measure(&wasm)
-}
-
 // --- wallet standards: ICRC-10 and ICRC-21 -----------------------------------
 //
 // A wallet signing for a user asks the target canister for a readable
@@ -1620,9 +1383,43 @@ mod tests {
     /// the service, and the service to the list.
     #[test]
     fn every_method_has_its_ingress_rule() {
-        let did = include_str!("../authority.did");
+        let did = &did();
         assert_eq!(ingress::against_did(did, rule), Vec::<String>::new());
         assert_eq!(ingress::stale(did, RULES), Vec::<String>::new());
+    }
+
+    /// The candid of this build. A release's is `authority.did`, and the
+    /// tests of a default build hold that file alone to the Rust and to
+    /// the rules: a bench method left in it, or a bench rule left on,
+    /// fails them. A build with the `bench` feature has the bench's
+    /// methods too (bench.did), and its candid is the two files together
+    /// as tools/bench-did.sh writes them; ci.yml runs these tests both
+    /// ways.
+    #[cfg(not(feature = "bench"))]
+    fn did() -> String {
+        include_str!("../authority.did").to_string()
+    }
+
+    #[cfg(feature = "bench")]
+    fn did() -> String {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/bench-did.sh");
+        let out = std::process::Command::new("bash").arg(script).output().expect("tools/bench-did.sh runs");
+        assert!(out.status.success(), "tools/bench-did.sh: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("candid is text")
+    }
+
+    /// The bench's candid names no method of a release's, and a release's
+    /// none of the bench's: each file is the whole of its own.
+    #[test]
+    fn the_bench_is_in_its_own_file() {
+        let release = include_str!("../authority.did");
+        let bench = include_str!("../bench.did");
+        let methods: Vec<&str> = bench.lines().filter(|l| l.starts_with("  ") && l.contains(" : (")).map(|l| l.trim().split(' ').next().unwrap()).collect();
+        assert_eq!(methods.len(), 18, "bench.did's methods, one to a line");
+        for name in methods {
+            assert!(!release.contains(&format!("\n  {name} : ")), "{name} is in bench.did and in authority.did");
+            assert_eq!(rule(name).is_some(), cfg!(feature = "bench"), "{name}: a bench method has a rule in a bench build alone");
+        }
     }
 
     /// The methods the Rust exports and `authority.did` leaves out on purpose,
@@ -1636,8 +1433,8 @@ mod tests {
     /// changed in the Rust and not in the file passed.
     #[test]
     fn the_did_is_the_service() {
-        let drift = did_drift(include_str!("../authority.did"), &super::__export_service(), HIDDEN);
-        assert_eq!(drift, Vec::<String>::new(), "canisters/authority/authority.did is not what the Rust exports");
+        let drift = did_drift(&did(), &super::__export_service(), HIDDEN);
+        assert_eq!(drift, Vec::<String>::new(), "canisters/authority/authority.did (with bench.did, in a bench build) is not what the Rust exports");
     }
 
     /// Where the service the Rust exports and the committed `.did` part:
@@ -1699,6 +1496,8 @@ mod tests {
     #[test]
     fn a_query_answered_as_a_query_alone_is_guarded() {
         assert_eq!(ingress::unguarded(include_str!("lib.rs"), rule), Vec::<String>::new());
+        #[cfg(feature = "bench")]
+        assert_eq!(ingress::unguarded(include_str!("bench.rs"), rule), Vec::<String>::new());
         for m in ["http_request", "my_repos", "get_votes", "evm_deploy_history"] {
             assert_eq!(rule(m), Some(ingress::QUERY_ONLY), "{m}");
         }

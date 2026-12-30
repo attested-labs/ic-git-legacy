@@ -2082,7 +2082,10 @@ request. What stays the list's word is the count and who has voted.
   `measure_compile`, `run_wasm`, `run_wat`: they compile and run what
   the caller sends on the canister's cycles, and until 2026-11 anyone
   could call them; a worker authorizes its coordinator for
-  `compile_module`), and the EVM and Solana operator calls
+  `compile_module`; from 2026-12 the bench and the compiler workers are
+  in a build with the `bench` cargo feature only, which no release is,
+  so a released authority has none of these methods), and the EVM and
+  Solana operator calls
   (`evm_set_config`, `evm_send`, `evm_deploy`, `sol_set_config`, ...). Before
   v0.3.1 the bench, the EVM and Solana calls and the seeding calls that
   wrote objects and refs by hand (`put_object`, `set_ref`; removed

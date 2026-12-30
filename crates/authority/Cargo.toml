@@ -12,6 +12,10 @@ description = "ic-git's authority (docs/CANISTER_SPLIT.md, phase 2 step 4): tena
 # installed): enabled only from dev-dependencies, so they never reach a
 # wasm build.
 testing = ["dep:ic-git-git", "ic-git-git/testing", "ic-git-common/testing"]
+# The build spike's bench (canisters/authority/src/bench.rs): the compile
+# fleet (fleet.rs) and the ingress rules of the bench's methods. Off in a
+# release.
+bench = []
 
 [dependencies]
 # Keep these pinned to the versions ic-dev-kit-rs uses (see canisters/authority).

@@ -6,6 +6,12 @@ license = "Apache-2.0"
 publish = false
 description = "Builds .wat and .lang sources to wasm for ungoverned repos (docs/CANISTER_SPLIT.md, section 3). Pure: bytes in, wasm out."
 
+[features]
+# The interpreter (interp.rs, wasmi) is the build spike's bench and nothing
+# on the deploy path: only the authority's `bench` build asks for it. Off,
+# wasmi and the wasmparser it pins are not in the graph.
+bench = ["dep:wasmi"]
+
 [dependencies]
 # Keep candid pinned to the version ic-dev-kit-rs uses (see canisters/authority).
 candid = "0.10"
@@ -32,7 +38,11 @@ wasm-encoder = "0.264"
 # (IC0505, "function complexity too high"), so the replica refuses to
 # install the module at all. Checked 2026-11-13; CI does not install, so
 # only the local e2e catches it. Bump again only after an install succeeds.
-wasmi = "1"
+# Until 2026-12 it was linked into every build; now only with `bench`.
+wasmi = { version = "1", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
+# The tests run what lang.rs compiles, and interp.rs has its own: with or
+# without `bench`.
+wasmi = "1"
