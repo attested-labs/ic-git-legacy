@@ -196,43 +196,64 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
     reachable(wants, &have_set, true)
 }
 
-/// The commits and tags within reach of `tips`, and the tips themselves,
-/// each with the type it is stored as: the history a push's connectivity
-/// check may stop at (`connected_in`). The type is kept because the walk
-/// has it in hand: a push that sets a branch to one of these learns that
-/// it is a commit from here, and reads no value again to learn it
-/// (receive.rs `check_one`).
+/// The commits and tags within reach of `tips` that no walk has read
+/// before, and the tips themselves, each with the type it is stored as:
+/// with the store's marks (`store::shown_whole`), the history a push's
+/// connectivity check may stop at (`connected_in`). The type is kept
+/// because the walk has it in hand: a push that sets a branch to one of
+/// these learns that it is a commit from here, and reads no value again
+/// to learn it (receive.rs `check_one`).
 /// No tree and no blob is read. Whatever a ref reaches was whole when the
 /// ref was set, and nothing is ever taken out of the store, so reaching
 /// one of these is reaching objects that are all there. A tip the store
-/// does not hold is skipped. Metered by the stored values read: this is a
-/// walk of the repo's whole history, at every push that sets a ref, and
-/// it inflates no message (until 2026-12 it inflated and parsed every
-/// commit whole, which the pusher paid for).
-pub fn history_in(objects: Objects, tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, ObjectType>, String> {
+/// does not hold is skipped. Read from the store alone, never a push's
+/// pack: what is marked is in the store.
+///
+/// Each object read is marked shown whole, and the walk stops at a mark:
+/// it reads what the refs have gained since the last walk, which is what
+/// the pushes since brought. Until 2026-12 it was a walk of the repo's
+/// whole history at every push that set a ref, which the pusher paid
+/// for: a push of one commit to a repo of a hundred thousand read them
+/// all, and past some size no push fit a message. The first walk of a
+/// repo after the marks began is that walk still, once; one the meter
+/// stops keeps the marks it made, and the next ends at them.
+pub fn history_in(tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, ObjectType>, String> {
     let mut seen: BTreeMap<Oid, ObjectType> = BTreeMap::new();
-    let mut walk = crate::graph::Ancestors::of(tips.iter().copied(), true, move |oid: &Oid| objects.get(oid));
+    let mut walk = crate::graph::Ancestors::stored(tips.iter().copied(), true);
     while let Some(oid) = walk.next() {
         work(0)?;
+        if let Some(object_type) = store::shown_whole(&oid) {
+            seen.insert(oid, object_type);
+            continue;
+        }
         // A commit's parents and a tag's target are read off the value's
         // first lines; a tree or a blob a ref or a tag names is not
         // inflated to learn it is neither.
         if let Some((object_type, bytes)) = walk.read_metered(&oid, work)? {
             work(bytes)?;
+            store::show_whole(&oid, object_type);
             seen.insert(oid, object_type);
         }
     }
     Ok(seen)
 }
 
-/// Is everything `new` reaches in `objects`? The walk stops at `known`,
-/// objects already shown to be whole, and on success adds what it
-/// visited to them: a push's commands share one `known`, so each walks
+/// Is everything `new` reaches in `objects`? The walk stops at `known`
+/// and at the store's marks (`store::shown_whole`), objects already shown
+/// to be whole, and on success adds what it visited to `known`; a `new`
+/// that is marked is known by its mark, with no walk. Nothing is marked
+/// here: what a push brings is in the store only once the push is
+/// applied, and the next walk of the refs marks it (`history_in`).
+/// `known` is shared: a push's commands share one `known`, so each walks
 /// only what the ones before it did not, and a tip one of them walked is
 /// not read again, by this or for its type. `Err` and `Ok(Err)` as for
 /// `reachable_in`.
 pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, ObjectType>, work: &mut store::Work) -> Result<Result<(), String>, String> {
-    let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid), true, work)? {
+    if let Some(object_type) = store::shown_whole(new) {
+        known.insert(*new, object_type);
+        return Ok(Ok(()));
+    }
+    let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid) || store::shown_whole(oid).is_some(), true, work)? {
         Ok(visited) => visited,
         Err(e) => return Ok(Err(e)),
     };
@@ -242,7 +263,7 @@ pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, Objec
 
 #[cfg(test)]
 fn history(tips: &[Oid]) -> BTreeMap<Oid, ObjectType> {
-    history_in(Objects::STORE, tips, &mut |_| Ok(())).unwrap()
+    history_in(tips, &mut |_| Ok(())).unwrap()
 }
 
 #[cfg(test)]
@@ -1387,19 +1408,37 @@ mod tests {
         let objects = closure(&[commit], &[commit]).unwrap();
         assert!(objects.is_empty());
 
-        // The history a push's check stops at is commits and tags, no
-        // tree or blob, and a tip the store does not hold is not in it.
-        let tag = store::put_object(ObjectType::Tag, format!("object {}\ntype commit\ntag v\n", store::oid_hex(&commit)).as_bytes());
-        let absent = Oid::try_from([9u8; 20].as_slice()).unwrap();
-        assert_eq!(history(&[tag, absent]), BTreeMap::from([(tag, ObjectType::Tag), (commit, ObjectType::Commit)]));
-        // A walk from the commit stops there at once; from nothing known
-        // it visits the three, and they are known after.
-        let mut known = history(&[tag]);
-        connected(&commit, &mut known).unwrap();
-        assert_eq!(known.len(), 2);
+        // A walk from the commit, with nothing known and nothing marked,
+        // visits the three, and they are known after. It marks nothing:
+        // a push's objects are not in the store until it is applied.
         let mut known = BTreeMap::new();
         connected(&commit, &mut known).unwrap();
         assert_eq!(known.len(), 3);
+        assert_eq!(store::shown_whole(&commit), None);
+
+        // The history a push's check stops at is commits and tags, no
+        // tree or blob, and a tip the store does not hold is not in it.
+        // What the walk reads is marked shown whole.
+        let tag = store::put_object(ObjectType::Tag, format!("object {}\ntype commit\ntag v\n", store::oid_hex(&commit)).as_bytes());
+        let absent = Oid::try_from([9u8; 20].as_slice()).unwrap();
+        assert_eq!(history(&[tag, absent]), BTreeMap::from([(tag, ObjectType::Tag), (commit, ObjectType::Commit)]));
+        assert_eq!((store::shown_whole(&tag), store::shown_whole(&commit), store::shown_whole(&absent)), (Some(ObjectType::Tag), Some(ObjectType::Commit), None));
+        // The next walk stops at the first mark, and reads nothing.
+        let read = store::loaded_for_tests();
+        assert_eq!(history(&[tag, absent]), BTreeMap::from([(tag, ObjectType::Tag)]));
+        assert_eq!(store::loaded_for_tests(), read);
+        // A walk from the commit stops there at once, by its mark, and
+        // it is known by the type the mark has.
+        let mut known = BTreeMap::new();
+        connected(&commit, &mut known).unwrap();
+        assert_eq!(known, BTreeMap::from([(commit, ObjectType::Commit)]));
+        assert_eq!(store::loaded_for_tests(), read);
+        // A commit on top of it: its walk reads it and its tree, and
+        // stops at the marked parent.
+        let next = store::put_object(ObjectType::Commit, format!("tree {}\nparent {}\n\nnext\n", store::oid_hex(&tree), store::oid_hex(&commit)).as_bytes());
+        let mut known = BTreeMap::new();
+        connected(&next, &mut known).unwrap();
+        assert_eq!(known.keys().copied().collect::<BTreeSet<_>>(), BTreeSet::from([next, tree, blob]));
 
         let pack = build_pack(&closure(&[commit], &[]).unwrap());
         assert_eq!(&pack[..4], b"PACK");
