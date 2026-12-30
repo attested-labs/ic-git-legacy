@@ -30,9 +30,14 @@
 //!
 //! The canister keeps the state under keys it names ([`Keys`]), in its own
 //! store ([`Host`]), as JSON: a canister that kept these lists itself before
-//! keeps them where they were.
+//! keeps them where they were. A stored list that does not decode is never
+//! read as an empty one (until 2026-12 it was, and the next write put a
+//! list without its transfers over it): every read of one can refuse, with
+//! an error that names its key, and writes nothing over it. A step that
+//! moves a transfer from one list to another reads both before it writes
+//! either.
 
-use crate::host::{get_json, set_json, Host};
+use crate::host::{get_json, get_json_or_default, set_json, Host};
 use crate::outcome::Moved;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -149,14 +154,18 @@ impl<T: Entry> Journal<T> {
         Journal { host, keys, settled_keep, entry: PhantomData }
     }
 
-    /// Every transfer not yet settled.
-    pub fn pending(&self) -> Vec<T> {
-        get_json(self.host, self.keys.pending).unwrap_or_default()
+    /// Every transfer not yet settled; none if none was ever stored.
+    pub fn pending(&self) -> Result<Vec<T>, String> {
+        get_json_or_default(self.host, self.keys.pending)
     }
 
     /// Every transfer no replay can settle.
-    pub fn failed(&self) -> Vec<T::Failed> {
-        get_json(self.host, self.keys.failed).unwrap_or_default()
+    pub fn failed(&self) -> Result<Vec<T::Failed>, String> {
+        get_json_or_default(self.host, self.keys.failed)
+    }
+
+    fn settled_list(&self) -> Result<Vec<T::Settled>, String> {
+        get_json_or_default(self.host, self.keys.settled)
     }
 
     fn save_pending(&self, all: &[T]) {
@@ -167,47 +176,57 @@ impl<T: Entry> Journal<T> {
         set_json(self.host, self.keys.failed, &all);
     }
 
+    fn save_settled(&self, mut all: Vec<T::Settled>, s: T::Settled) {
+        all.push(s);
+        if all.len() > self.settled_keep {
+            let drop = all.len() - self.settled_keep;
+            all.drain(0..drop);
+        }
+        set_json(self.host, self.keys.settled, &all);
+    }
+
     /// A fresh id: now in ns, bumped past the last one, so two transfers
     /// never share a `created_at_time` (the ledger would take the second for
     /// a replay of the first). The bump is nanoseconds, well inside a
     /// ledger's allowance for a time slightly in the future.
-    pub fn next_id(&self) -> u64 {
-        let last = get_json::<u64>(self.host, self.keys.last_id).unwrap_or(0);
+    pub fn next_id(&self) -> Result<u64, String> {
+        let last = get_json::<u64>(self.host, self.keys.last_id)?.unwrap_or(0);
         let id = self.host.now_ns().max(last.saturating_add(1));
         set_json(self.host, self.keys.last_id, &id);
-        id
+        Ok(id)
     }
 
     /// Record a transfer before anything moves. One with the same id is
     /// replaced.
-    pub fn add(&self, entry: T) {
-        let mut all = self.pending();
+    pub fn add(&self, entry: T) -> Result<(), String> {
+        let mut all = self.pending()?;
         all.retain(|x| x.id() != entry.id());
         all.push(entry);
         self.save_pending(&all);
+        Ok(())
     }
 
     /// Pending transfer `id`.
-    pub fn get(&self, id: u64) -> Option<T> {
-        self.pending().into_iter().find(|p| p.id() == id)
+    pub fn get(&self, id: u64) -> Result<Option<T>, String> {
+        Ok(self.pending()?.into_iter().find(|p| p.id() == id))
     }
 
     /// Change pending transfer `id`; false if there is none.
-    pub fn update(&self, id: u64, f: impl FnOnce(&mut T)) -> bool {
-        let mut all = self.pending();
+    pub fn update(&self, id: u64, f: impl FnOnce(&mut T)) -> Result<bool, String> {
+        let mut all = self.pending()?;
         let Some(p) = all.iter_mut().find(|p| p.id() == id) else {
-            return false;
+            return Ok(false);
         };
         f(p);
         self.save_pending(&all);
-        true
+        Ok(true)
     }
 
     /// Start an attempt on transfer `id`, right before its call: if an
     /// earlier one sent its call and never handled the reply, the transfer
     /// may have happened, so it is uncertain from here on; then mark this
     /// attempt out. The entry as it now stands, or `None` if there is none.
-    pub fn begin_attempt(&self, id: u64) -> Option<T> {
+    pub fn begin_attempt(&self, id: u64) -> Result<Option<T>, String> {
         let mut out = None;
         self.update(id, |p| {
             let a = p.attempt();
@@ -217,75 +236,82 @@ impl<T: Entry> Journal<T> {
             }
             *a.in_flight = true;
             out = Some(p.clone());
-        });
-        out
+        })?;
+        Ok(out)
     }
 
     /// Record a reply that leaves transfer `id` pending: its error, whether
     /// it leaves the outcome unknown, and that no attempt is out any more.
-    pub fn note_error(&self, id: u64, error: &str, uncertain: bool) {
+    pub fn note_error(&self, id: u64, error: &str, uncertain: bool) -> Result<(), String> {
         self.update(id, |p| {
             let a = p.attempt();
             *a.last_error = Some(error.to_string());
             *a.uncertain |= uncertain;
             *a.in_flight = false;
-        });
+        })?;
+        Ok(())
     }
 
     /// Remove and return pending transfer `id`: the one step that hands a
     /// transfer to exactly one settlement.
-    pub fn take(&self, id: u64) -> Option<T> {
-        let mut all = self.pending();
-        let i = all.iter().position(|p| p.id() == id)?;
+    pub fn take(&self, id: u64) -> Result<Option<T>, String> {
+        let mut all = self.pending()?;
+        let Some(i) = all.iter().position(|p| p.id() == id) else {
+            return Ok(None);
+        };
         let p = all.remove(i);
         self.save_pending(&all);
-        Some(p)
+        Ok(Some(p))
     }
 
-    /// Take pending transfer `id` as settled, and remember it.
-    pub fn settle(&self, id: u64) -> Option<T> {
-        let p = self.take(id)?;
-        self.record_settled(p.settled());
-        Some(p)
+    /// Take pending transfer `id` as settled, and remember it. The settled
+    /// ids are read before the transfer is taken: if they cannot be read it
+    /// stays pending, not taken and then forgotten.
+    pub fn settle(&self, id: u64) -> Result<Option<T>, String> {
+        let settled = self.settled_list()?;
+        let Some(p) = self.take(id)? else {
+            return Ok(None);
+        };
+        self.save_settled(settled, p.settled());
+        Ok(Some(p))
     }
 
     /// Remember a settled transfer, keeping the newest `settled_keep`.
-    pub fn record_settled(&self, s: T::Settled) {
-        let mut all: Vec<T::Settled> = get_json(self.host, self.keys.settled).unwrap_or_default();
-        all.push(s);
-        if all.len() > self.settled_keep {
-            let drop = all.len() - self.settled_keep;
-            all.drain(0..drop);
-        }
-        set_json(self.host, self.keys.settled, &all);
+    pub fn record_settled(&self, s: T::Settled) -> Result<(), String> {
+        let all = self.settled_list()?;
+        self.save_settled(all, s);
+        Ok(())
     }
 
     /// Settled transfer `id`, if it is still remembered.
-    pub fn settled(&self, id: u64) -> Option<T::Settled> {
-        get_json::<Vec<T::Settled>>(self.host, self.keys.settled)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|s| s.id() == id)
+    pub fn settled(&self, id: u64) -> Result<Option<T::Settled>, String> {
+        Ok(self.settled_list()?.into_iter().find(|s| s.id() == id))
     }
 
     /// Move pending transfer `id` to the failed list, for the operators.
-    pub fn fail(&self, id: u64, error: &str) -> Option<T::Failed> {
-        let p = self.take(id)?;
+    /// The failed list is read before the transfer is taken: if it cannot
+    /// be read the transfer stays pending.
+    pub fn fail(&self, id: u64, error: &str) -> Result<Option<T::Failed>, String> {
+        let mut all = self.failed()?;
+        let Some(p) = self.take(id)? else {
+            return Ok(None);
+        };
         let f = p.failed(error, self.host.now_ns());
-        let mut all = self.failed();
         all.push(f.clone());
         self.save_failed(&all);
-        Some(f)
+        Ok(Some(f))
     }
 
     /// Remove and return failed transfer `id`, once the operators have
     /// settled it by what the ledger shows.
-    pub fn take_failed(&self, id: u64) -> Option<T::Failed> {
-        let mut all = self.failed();
-        let i = all.iter().position(|f| f.id() == id)?;
+    pub fn take_failed(&self, id: u64) -> Result<Option<T::Failed>, String> {
+        let mut all = self.failed()?;
+        let Some(i) = all.iter().position(|f| f.id() == id) else {
+            return Ok(None);
+        };
         let f = all.remove(i);
         self.save_failed(&all);
-        Some(f)
+        Ok(Some(f))
     }
 
     /// Claim transfer `id` for one attempt, or `None` while another has it.
@@ -301,36 +327,37 @@ impl<T: Entry> Journal<T> {
     /// whole policy for a transfer that is a single ledger call. One made of
     /// more steps (a transfer, then a notify) uses the parts for the step
     /// that moves the asset: `update` on its block, [`Journal::refused`],
-    /// `note_error`, `fail`.
-    pub fn resolve(&self, id: u64, moved: Moved) -> Resolution<T> {
-        match moved {
-            Moved::Block(_) => match self.settle(id) {
+    /// `note_error`, `fail`. An error is a list that could not be read: the
+    /// transfer is as it was, still pending if it was, for a later call.
+    pub fn resolve(&self, id: u64, moved: Moved) -> Result<Resolution<T>, String> {
+        Ok(match moved {
+            Moved::Block(_) => match self.settle(id)? {
                 Some(p) => Resolution::Happened(p),
-                None => self.settled(id).map(Resolution::AlreadySettled).unwrap_or(Resolution::Missing),
+                None => self.settled(id)?.map(Resolution::AlreadySettled).unwrap_or(Resolution::Missing),
             },
-            Moved::Refused(e) => match self.refused(id, &e) {
+            Moved::Refused(e) => match self.refused(id, &e)? {
                 Refusal::Dropped(p) => Resolution::Refused(p, e),
                 Refusal::Kept => Resolution::RefusedUncertain(e),
             },
             Moved::Unknown(e) => {
-                self.note_error(id, &e, true);
+                self.note_error(id, &e, true)?;
                 Resolution::Unknown(e)
             }
             Moved::Lost(e) => {
-                self.fail(id, &e);
+                self.fail(id, &e)?;
                 Resolution::Failed(e)
             }
-        }
+        })
     }
 
     /// A refusal of transfer `id`'s call: nothing moved, unless an earlier
     /// attempt's outcome is unknown, in which case it stays pending.
-    pub fn refused(&self, id: u64, error: &str) -> Refusal<T> {
-        if self.get(id).is_some_and(|mut p| *p.attempt().uncertain) {
-            self.note_error(id, error, false);
-            return Refusal::Kept;
+    pub fn refused(&self, id: u64, error: &str) -> Result<Refusal<T>, String> {
+        if self.get(id)?.is_some_and(|mut p| *p.attempt().uncertain) {
+            self.note_error(id, error, false)?;
+            return Ok(Refusal::Kept);
         }
-        Refusal::Dropped(self.take(id))
+        Ok(Refusal::Dropped(self.take(id)?))
     }
 }
 
@@ -411,72 +438,72 @@ mod tests {
     #[test]
     fn ids_are_unique_even_within_one_instant() {
         set_now(1_000);
-        let (a, b) = (J.next_id(), J.next_id());
+        let (a, b) = (J.next_id().unwrap(), J.next_id().unwrap());
         assert_eq!((a, b), (1_000, 1_001));
         set_now(5_000);
-        assert_eq!(J.next_id(), 5_000);
+        assert_eq!(J.next_id().unwrap(), 5_000);
         set_now(10);
-        assert_eq!(J.next_id(), 5_001, "never back in time");
+        assert_eq!(J.next_id().unwrap(), 5_001, "never back in time");
     }
 
     #[test]
     fn a_transfer_that_happened_is_settled_once_and_remembered() {
-        J.add(t(10));
-        assert!(matches!(J.resolve(10, block()), Resolution::Happened(p) if p == t(10)));
-        assert!(J.get(10).is_none());
-        assert!(matches!(J.resolve(10, block()), Resolution::AlreadySettled(s) if s == Done { id: 10, who: 3 }));
-        assert!(matches!(J.resolve(11, block()), Resolution::Missing));
+        J.add(t(10)).unwrap();
+        assert!(matches!(J.resolve(10, block()).unwrap(), Resolution::Happened(p) if p == t(10)));
+        assert!(J.get(10).unwrap().is_none());
+        assert!(matches!(J.resolve(10, block()).unwrap(), Resolution::AlreadySettled(s) if s == Done { id: 10, who: 3 }));
+        assert!(matches!(J.resolve(11, block()).unwrap(), Resolution::Missing));
     }
 
     #[test]
     fn only_the_newest_settled_are_remembered() {
         for id in 20..25 {
-            J.add(t(id));
+            J.add(t(id)).unwrap();
             J.settle(id).unwrap();
         }
-        assert!(J.settled(21).is_none());
-        assert!(J.settled(22).is_some() && J.settled(24).is_some());
+        assert!(J.settled(21).unwrap().is_none());
+        assert!(J.settled(22).unwrap().is_some() && J.settled(24).unwrap().is_some());
     }
 
     #[test]
     fn a_refusal_drops_the_transfer_unless_an_earlier_outcome_is_unknown() {
-        J.add(t(30));
-        assert!(matches!(J.resolve(30, Moved::Refused("BadFee".into())), Resolution::Refused(Some(p), e) if p.id == 30 && e == "BadFee"));
-        assert!(J.get(30).is_none());
-        assert!(matches!(J.resolve(30, Moved::Refused("BadFee".into())), Resolution::Refused(None, _)));
+        J.add(t(30)).unwrap();
+        assert!(matches!(J.resolve(30, Moved::Refused("BadFee".into())).unwrap(), Resolution::Refused(Some(p), e) if p.id == 30 && e == "BadFee"));
+        assert!(J.get(30).unwrap().is_none());
+        assert!(matches!(J.resolve(30, Moved::Refused("BadFee".into())).unwrap(), Resolution::Refused(None, _)));
         // After an unknown outcome a refusal settles nothing: only a block does.
-        J.add(t(31));
-        assert!(matches!(J.resolve(31, Moved::Unknown("reply lost".into())), Resolution::Unknown(_)));
-        assert!(matches!(J.resolve(31, Moved::Refused("TemporarilyUnavailable".into())), Resolution::RefusedUncertain(_)));
-        let still = J.get(31).unwrap();
+        J.add(t(31)).unwrap();
+        assert!(matches!(J.resolve(31, Moved::Unknown("reply lost".into())).unwrap(), Resolution::Unknown(_)));
+        assert!(matches!(J.resolve(31, Moved::Refused("TemporarilyUnavailable".into())).unwrap(), Resolution::RefusedUncertain(_)));
+        let still = J.get(31).unwrap().unwrap();
         assert!(still.uncertain && !still.in_flight);
         assert_eq!(still.last_error.as_deref(), Some("TemporarilyUnavailable"));
-        assert!(matches!(J.resolve(31, block()), Resolution::Happened(_)));
+        assert!(matches!(J.resolve(31, block()).unwrap(), Resolution::Happened(_)));
     }
 
     #[test]
     fn an_attempt_cut_off_before_its_reply_leaves_the_transfer_uncertain() {
-        J.add(t(40));
-        let first = J.begin_attempt(40).unwrap();
+        J.add(t(40)).unwrap();
+        let first = J.begin_attempt(40).unwrap().unwrap();
         assert!(first.in_flight && !first.uncertain);
         // An upgrade: the reply is never handled. The next attempt sees it.
-        let next = J.begin_attempt(40).unwrap();
+        let next = J.begin_attempt(40).unwrap().unwrap();
         assert!(next.uncertain && next.in_flight, "{next:?}");
-        assert!(matches!(J.resolve(40, Moved::Refused("BadFee".into())), Resolution::RefusedUncertain(_)));
-        assert!(!J.get(40).unwrap().in_flight, "its reply was handled");
-        assert!(J.begin_attempt(41).is_none());
+        assert!(matches!(J.resolve(40, Moved::Refused("BadFee".into())).unwrap(), Resolution::RefusedUncertain(_)));
+        assert!(!J.get(40).unwrap().unwrap().in_flight, "its reply was handled");
+        assert!(J.begin_attempt(41).unwrap().is_none());
     }
 
     #[test]
     fn a_lost_transfer_goes_to_the_operators_and_comes_back_once() {
         set_now(7_000);
-        J.add(t(50));
-        assert!(matches!(J.resolve(50, Moved::Lost("too old".into())), Resolution::Failed(_)));
-        assert!(J.get(50).is_none());
-        let f = J.failed().into_iter().find(|f| f.id == 50).unwrap();
+        J.add(t(50)).unwrap();
+        assert!(matches!(J.resolve(50, Moved::Lost("too old".into())).unwrap(), Resolution::Failed(_)));
+        assert!(J.get(50).unwrap().is_none());
+        let f = J.failed().unwrap().into_iter().find(|f| f.id == 50).unwrap();
         assert_eq!(f, Lost { id: 50, who: 1, error: "too old".into(), at_ns: 7_000 });
-        assert_eq!(J.take_failed(50), Some(f));
-        assert_eq!(J.take_failed(50), None);
+        assert_eq!(J.take_failed(50).unwrap(), Some(f));
+        assert_eq!(J.take_failed(50).unwrap(), None);
     }
 
     #[test]
@@ -502,13 +529,69 @@ mod tests {
     /// list itself reads what it wrote, fields added since included.
     #[test]
     fn the_lists_are_the_entries_own_json() {
-        J.add(t(70));
+        J.add(t(70)).unwrap();
         let bytes = TestHost.get("t:pending").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(v.as_array().unwrap().iter().any(|e| e["id"] == 70 && e["in_flight"] == false));
         let old = br#"[{"id":71,"who":2,"amount":5,"last_error":null}]"#.to_vec();
         TestHost.set("t:pending", old);
-        let p = J.get(71).unwrap();
+        let p = J.get(71).unwrap().unwrap();
         assert!(!p.uncertain && !p.in_flight, "an entry written before the attempt marks reads as none");
+    }
+
+    /// A pending list that does not decode is a refusal that names its key,
+    /// and stays as it is: read as empty (until 2026-12) the transfers on it
+    /// were forgotten, and the next one recorded wrote a list without them.
+    #[test]
+    fn a_pending_list_that_does_not_decode_is_a_refusal_and_never_written_over() {
+        const K: Keys = Keys { pending: "c:pending", failed: "c:failed", settled: "c:settled", last_id: "c:last_id" };
+        const C: Journal<Transfer> = Journal::new(&TestHost, K, 3);
+        assert!(C.pending().unwrap().is_empty() && C.failed().unwrap().is_empty(), "none stored is none");
+        assert!(C.settled(1).unwrap().is_none());
+        C.add(t(80)).unwrap();
+        let corrupt = br#"[{"id":80,"who":"#.to_vec();
+        TestHost.set("c:pending", corrupt.clone());
+        let e = C.pending().unwrap_err();
+        assert!(e.contains("\"c:pending\"") && e.contains("does not decode"), "{e}");
+        assert!(C.get(80).is_err());
+        assert!(C.add(t(81)).is_err());
+        assert!(C.update(80, |p| p.amount = 0).is_err());
+        assert!(C.begin_attempt(80).is_err());
+        assert!(C.note_error(80, "e", true).is_err());
+        assert!(C.take(80).is_err() && C.settle(80).is_err() && C.fail(80, "e").is_err());
+        assert!(C.refused(80, "e").is_err());
+        for moved in [block(), Moved::Refused("r".into()), Moved::Unknown("u".into()), Moved::Lost("l".into())] {
+            assert!(C.resolve(80, moved).is_err());
+        }
+        assert_eq!(TestHost.get("c:pending"), Some(corrupt), "nothing was written over it");
+        assert!(TestHost.get("c:failed").is_none() && TestHost.get("c:settled").is_none(), "nor beside it");
+    }
+
+    /// A transfer is taken off the pending list only once the list it goes
+    /// to has been read: one that cannot be leaves it pending, for a later
+    /// call, not taken and then dropped.
+    #[test]
+    fn a_transfer_stays_pending_when_the_list_it_would_move_to_does_not_decode() {
+        const K: Keys = Keys { pending: "d:pending", failed: "d:failed", settled: "d:settled", last_id: "d:last_id" };
+        const D: Journal<Transfer> = Journal::new(&TestHost, K, 3);
+        D.add(t(90)).unwrap();
+        TestHost.set("d:settled", b"{".to_vec());
+        assert!(D.resolve(90, block()).err().unwrap().contains("d:settled"));
+        assert!(D.settle(90).is_err() && D.settled(90).is_err());
+        assert!(D.record_settled(Done { id: 1, who: 1 }).is_err());
+        assert_eq!(D.get(90).unwrap(), Some(t(90)), "still pending");
+        assert_eq!(TestHost.get("d:settled"), Some(b"{".to_vec()));
+        TestHost.remove("d:settled");
+        TestHost.set("d:failed", b"7".to_vec());
+        assert!(D.resolve(90, Moved::Lost("too old".into())).err().unwrap().contains("d:failed"));
+        assert!(D.fail(90, "e").is_err() && D.take_failed(90).is_err() && D.failed().is_err());
+        assert_eq!(D.get(90).unwrap(), Some(t(90)), "still pending");
+        assert_eq!(TestHost.get("d:failed"), Some(b"7".to_vec()));
+        TestHost.remove("d:failed");
+        assert!(matches!(D.resolve(90, block()).unwrap(), Resolution::Happened(_)));
+        // The last id given out: read as none, the next could repeat one.
+        TestHost.set("d:last_id", b"\"x\"".to_vec());
+        assert!(D.next_id().unwrap_err().contains("d:last_id"));
+        assert_eq!(TestHost.get("d:last_id"), Some(b"\"x\"".to_vec()));
     }
 }

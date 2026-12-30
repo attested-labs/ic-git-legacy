@@ -119,7 +119,7 @@ pub async fn registry_publish_record(
     SIGNER.registry_publish_record(record_key, commit, bundle, payer, turn).await
 }
 
-pub fn resume_gas_holds() {
+pub fn resume_gas_holds() -> Result<(), String> {
     SIGNER.resume_gas_holds()
 }
 

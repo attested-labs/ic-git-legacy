@@ -129,28 +129,28 @@ pub(crate) mod testing {
         fn hold_amount(&self, gas_limit: u64, max_fee: u128) -> u128 {
             ic_custody::gas::hold_amount(gas_limit, max_fee, 0)
         }
-        fn available(&self, ledger: &Principal, who: &Principal) -> u128 {
-            BOOK.account(ledger, who).available
+        fn available(&self, ledger: &Principal, who: &Principal) -> Result<u128, String> {
+            Ok(BOOK.account(ledger, who)?.available)
         }
-        fn held(&self, ledger: &Principal) -> u128 {
+        fn held(&self, ledger: &Principal) -> Result<u128, String> {
             BOOK.held(ledger)
         }
         fn reserve(&self, who: &Principal, ledger: Principal, gas_limit: u64, max_fee: u128) -> Result<GasHold, String> {
             BOOK.reserve(who, ledger, gas_limit, max_fee, 0)
         }
-        fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) {
+        fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) -> Result<(), String> {
             BOOK.attach(hold_id, tx_hash, signed)
         }
-        fn release(&self, hold_id: u64) {
-            BOOK.release(hold_id);
+        fn release(&self, hold_id: u64) -> Result<(), String> {
+            BOOK.release(hold_id).map(|_| ())
         }
-        fn holds(&self) -> Vec<GasHold> {
+        fn holds(&self) -> Result<Vec<GasHold>, String> {
             BOOK.holds()
         }
-        fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
+        fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Result<Vec<GasHold>, String> {
             BOOK.stale_holds(ledger, who, before_ns)
         }
-        fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
+        fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Result<Option<GasCharge>, String> {
             BOOK.settle_tx(tx_hash, gas_used, effective_gas_price)
         }
     }

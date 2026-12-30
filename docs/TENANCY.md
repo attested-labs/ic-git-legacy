@@ -645,6 +645,16 @@ it.
   deposit in one wallet session, the withdrawal, and a finish button for
   each transfer not yet settled, and lists the recent charges.
 
+The balances, the holds on them and the transfers in flight (gas,
+cycles and ICP deposits alike) are stored values, and one that does not
+decode is never read as an empty one: every call that reads it is
+refused with an error naming the key it is under, and writes nothing
+over it, until an operator has put it right. The queries that list them
+(`gas_holds`, `pending_gas_transfers`, `failed_gas_transfers`, and
+those of the cycles and ICP deposits) reject with the same error. Until
+2026-12 such a value read as no holds or no transfers, and the next
+write forgot what was there.
+
 A cycles balance is not refundable yet; that needs the reverse of the
 ledger flow. A gas balance is, being the same asset going back.
 

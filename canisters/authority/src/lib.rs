@@ -56,7 +56,11 @@ fn post_upgrade() {
     deploy::resume_pending();
     // What EVM transactions hold of tenants' gas balances: polled for
     // again, or given back if cut off before they were signed.
-    evm::resume_gas_holds();
+    // Holds that cannot be read are left as they are, and the upgrade goes
+    // on: gas_holds answers with the same refusal until they are put right.
+    if let Err(e) = evm::resume_gas_holds() {
+        ic_cdk::println!("gas holds not resumed after the upgrade: {e}");
+    }
     tenancy::arm_rent_timer();
     refill::arm_timer();
     feed::arm_governor_timer();
@@ -475,17 +479,25 @@ async fn cycles_resolve_failed(id: u64, happened: bool) -> Result<u64, String> {
     ledger::resolve_failed(id, happened).await
 }
 
+/// What a query of a stored list answers with: the list, or, if what is
+/// stored does not decode, a reject that says which key it is under. Never
+/// an empty list in its place (until 2026-12 it was): money held or on its
+/// way would read as none. A query, so the trap changes nothing.
+fn listed<T>(list: Result<Vec<T>, String>) -> Vec<T> {
+    list.unwrap_or_else(|e| ic_cdk::trap(&e))
+}
+
 /// Cycles deposits not yet settled.
 #[ic_cdk::query(guard = "query_only")]
 fn pending_cycles_deposits() -> Vec<ledger::PendingCyclesDeposit> {
-    ledger::pending()
+    listed(ledger::pending())
 }
 
 /// Cycles deposits no replay can settle, for the operators to resolve
 /// (cycles_resolve_failed).
 #[ic_cdk::query(guard = "query_only")]
 fn failed_cycles_deposits() -> Vec<ledger::FailedCyclesDeposit> {
-    ledger::failed()
+    listed(ledger::failed())
 }
 
 /// Fund your balance with ICP: approve this canister on the ICP ledger for
@@ -555,14 +567,14 @@ fn get_gas_charges(principal: candid::Principal) -> Result<Vec<gas::GasCharge>, 
 /// receipts settle them.
 #[ic_cdk::query(guard = "query_only")]
 fn gas_holds() -> Vec<gas::GasHold> {
-    gas::holds()
+    listed(gas::holds())
 }
 
 /// What every payer's settled transactions on the ledger in force came
 /// to: what the EOA spent for them, and what the markup collected.
 #[ic_cdk::query(guard = "query_only")]
 fn get_gas_totals() -> Result<gas::GasTotals, String> {
-    gas::ledger().map(|l| gas::totals(&l))
+    gas::totals(&gas::ledger()?)
 }
 
 /// Give back hold `id` whole, for a transaction that never landed (dropped
@@ -631,26 +643,26 @@ fn gas_credit_surplus() -> Result<candid::Nat, String> {
 /// Gas transfers not yet settled.
 #[ic_cdk::query(guard = "query_only")]
 fn pending_gas_transfers() -> Vec<gas::PendingGasTransfer> {
-    gas::pending()
+    listed(gas::pending())
 }
 
 /// Gas transfers no replay can settle, for the operators to resolve
 /// (gas_resolve_failed).
 #[ic_cdk::query(guard = "query_only")]
 fn failed_gas_transfers() -> Vec<gas::FailedGasTransfer> {
-    gas::failed()
+    listed(gas::failed())
 }
 
 /// ICP deposits not yet credited or settled.
 #[ic_cdk::query(guard = "query_only")]
 fn pending_icp_deposits() -> Vec<icp::PendingIcpDeposit> {
-    icp::pending()
+    listed(icp::pending())
 }
 
 /// ICP deposits no retry can finish, for the operator to resolve by hand.
 #[ic_cdk::query(guard = "query_only")]
 fn failed_icp_deposits() -> Vec<icp::FailedIcpDeposit> {
-    icp::failed()
+    listed(icp::failed())
 }
 
 #[ic_cdk::query]

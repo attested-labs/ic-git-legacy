@@ -29,9 +29,14 @@
 //! canister implements over its [`Book`] and its own pricing.
 //!
 //! As with the journal, the state is JSON under keys the canister names
-//! ([`Keys`]), in its own store ([`Host`]).
+//! ([`Keys`]), in its own store ([`Host`]). A stored value that does not
+//! decode is never read as an empty one: what reads it is refused with an
+//! error that names its key, and writes nothing over it (until 2026-12 it
+//! read as no holds, or an empty balance, and the next write forgot what
+//! was there). So every read here can refuse, and what changes more than
+//! one value reads them all before it writes any.
 
-use crate::host::{get_json, set_json, Host};
+use crate::host::{get_json, get_json_or_default, set_json, Host};
 use candid::{CandidType, Nat, Principal};
 use serde::{Deserialize, Serialize};
 
@@ -246,21 +251,23 @@ impl Book {
         format!("{}{}", self.keys.totals, ledger.to_text())
     }
 
-    /// `who`'s balance on `ledger`; an empty one if they never held any.
-    pub fn account(&self, ledger: &Principal, who: &Principal) -> GasAccount {
-        let mut a: GasAccount = get_json(self.host, &self.account_key(ledger, who)).unwrap_or_default();
+    /// `who`'s balance on `ledger`; an empty one if they never held any. A
+    /// stored balance that does not decode is a refusal, never an empty one:
+    /// the next write would put the empty one over it.
+    pub fn account(&self, ledger: &Principal, who: &Principal) -> Result<GasAccount, String> {
+        let mut a: GasAccount = get_json_or_default(self.host, &self.account_key(ledger, who))?;
         a.ledger = *ledger;
-        a
+        Ok(a)
     }
 
     /// Every balance held on `ledger`, by principal.
-    pub fn accounts(&self, ledger: &Principal) -> Vec<(Principal, GasAccount)> {
+    pub fn accounts(&self, ledger: &Principal) -> Result<Vec<(Principal, GasAccount)>, String> {
         let prefix = format!("{}{}:", self.keys.account, ledger.to_text());
         self.host
             .keys_with_prefix(&prefix)
             .into_iter()
             .filter_map(|k| Principal::from_text(&k[prefix.len()..]).ok())
-            .map(|who| (who, self.account(ledger, &who)))
+            .map(|who| Ok((who, self.account(ledger, &who)?)))
             .collect()
     }
 
@@ -269,20 +276,20 @@ impl Book {
     }
 
     /// Add `amount` to `who`'s balance on `ledger`, as deposited.
-    pub fn credit(&self, ledger: &Principal, who: &Principal, amount: u128) -> GasAccount {
-        let mut a = self.account(ledger, who);
+    pub fn credit(&self, ledger: &Principal, who: &Principal, amount: u128) -> Result<GasAccount, String> {
+        let mut a = self.account(ledger, who)?;
         if a.created_ns == 0 {
             a.created_ns = self.host.now_ns();
         }
         a.available = a.available.saturating_add(amount);
         a.deposited = a.deposited.saturating_add(amount);
         self.save(ledger, who, &a);
-        a
+        Ok(a)
     }
 
     /// Does `who`'s balance on `ledger` cover `amount`? The refusal if not.
     pub fn covers(&self, ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
-        let available = self.account(ledger, who).available;
+        let available = self.account(ledger, who)?.available;
         if available < amount {
             return Err(format!(
                 "the gas balance holds {}, less than the {} asked for",
@@ -296,7 +303,7 @@ impl Book {
     /// Take `amount` out for a withdrawal, before anything is sent.
     pub fn debit_for_withdrawal(&self, ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
         self.covers(ledger, who, amount)?;
-        let mut a = self.account(ledger, who);
+        let mut a = self.account(ledger, who)?;
         a.available -= amount;
         a.withdrawn = a.withdrawn.saturating_add(amount);
         self.save(ledger, who, &a);
@@ -304,41 +311,40 @@ impl Book {
     }
 
     /// Give back a withdrawal the ledger refused: nothing left.
-    pub fn undo_withdrawal(&self, ledger: &Principal, who: &Principal, amount: u128) {
-        let mut a = self.account(ledger, who);
+    pub fn undo_withdrawal(&self, ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
+        let mut a = self.account(ledger, who)?;
         a.available = a.available.saturating_add(amount);
         a.withdrawn = a.withdrawn.saturating_sub(amount);
         self.save(ledger, who, &a);
+        Ok(())
     }
 
-    /// Every open hold.
-    pub fn holds(&self) -> Vec<GasHold> {
-        get_json(self.host, self.keys.holds).unwrap_or_default()
+    /// Every open hold; none if none was ever stored. A stored list that
+    /// does not decode is a refusal: read as empty it would give up every
+    /// hold on it, and the next reserve would write a list without them.
+    pub fn holds(&self) -> Result<Vec<GasHold>, String> {
+        get_json_or_default(self.host, self.keys.holds)
     }
 
     fn save_holds(&self, all: &[GasHold]) {
         set_json(self.host, self.keys.holds, &all);
     }
 
-    fn take_hold(&self, pred: impl Fn(&GasHold) -> bool) -> Option<GasHold> {
-        let mut all = self.holds();
-        let i = all.iter().position(pred)?;
-        let h = all.remove(i);
-        self.save_holds(&all);
-        Some(h)
-    }
-
     /// What all open holds on `ledger` come to.
-    pub fn held(&self, ledger: &Principal) -> u128 {
-        self.holds().iter().filter(|h| h.ledger == *ledger).fold(0u128, |s, h| s.saturating_add(h.amount))
+    pub fn held(&self, ledger: &Principal) -> Result<u128, String> {
+        Ok(self.holds()?.iter().filter(|h| h.ledger == *ledger).fold(0u128, |s, h| s.saturating_add(h.amount)))
     }
 
     /// Reserve what a transaction of `gas_limit` gas at `max_fee` wei a unit
     /// may cost `who` on `ledger`, with a markup of `markup_bps` on it, which
-    /// its settlement uses too. Stored before it returns.
+    /// its settlement uses too. Stored before it returns. Everything it
+    /// changes is read before anything is written, so a refusal leaves the
+    /// balance as it was.
     pub fn reserve(&self, who: &Principal, ledger: Principal, gas_limit: u64, max_fee: u128, markup_bps: u32) -> Result<GasHold, String> {
         let amount = hold_amount(gas_limit, max_fee, markup_bps);
-        let mut a = self.account(&ledger, who);
+        let mut a = self.account(&ledger, who)?;
+        let mut all = self.holds()?;
+        let last = get_json::<u64>(self.host, self.keys.last_hold)?.unwrap_or(0);
         if a.available < amount {
             return Err(format!(
                 "the gas balance holds {}, less than the {} this transaction may cost ({gas_limit} gas \
@@ -351,10 +357,9 @@ impl Book {
         a.reserved = a.reserved.saturating_add(amount);
         self.save(&ledger, who, &a);
         let now = self.host.now_ns();
-        let id = now.max(get_json::<u64>(self.host, self.keys.last_hold).unwrap_or(0).saturating_add(1));
+        let id = now.max(last.saturating_add(1));
         set_json(self.host, self.keys.last_hold, &id);
         let hold = GasHold { id, who: *who, ledger, amount, markup_bps, tx_hash: None, at_ns: now, signed: None };
-        let mut all = self.holds();
         all.push(hold.clone());
         self.save_holds(&all);
         Ok(hold)
@@ -362,49 +367,55 @@ impl Book {
 
     /// The holds on `ledger` whose transaction is signed and named, made
     /// before `before_ns`. `who`'s come first, then the oldest.
-    pub fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
+    pub fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Result<Vec<GasHold>, String> {
         let mut out: Vec<GasHold> = self
-            .holds()
+            .holds()?
             .into_iter()
             .filter(|h| h.ledger == *ledger && h.tx_hash.is_some() && h.signed.is_some() && h.at_ns < before_ns)
             .collect();
         out.sort_by_key(|h| (h.who != *who, h.at_ns));
-        out
+        Ok(out)
     }
 
     /// Name the signed transaction a hold is for, and what it was signed as,
     /// before it is broadcast, so its receipt can find the hold.
-    pub fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) {
-        let mut all = self.holds();
+    pub fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) -> Result<(), String> {
+        let mut all = self.holds()?;
         if let Some(h) = all.iter_mut().find(|h| h.id == hold_id) {
             h.tx_hash = Some(tx_hash.to_ascii_lowercase());
             h.signed = Some(signed);
             self.save_holds(&all);
         }
-    }
-
-    fn give_back(&self, h: &GasHold) {
-        let mut a = self.account(&h.ledger, &h.who);
-        a.reserved = a.reserved.saturating_sub(h.amount);
-        a.available = a.available.saturating_add(h.amount);
-        self.save(&h.ledger, &h.who, &a);
+        Ok(())
     }
 
     /// Give hold `hold_id` back whole, for a transaction no provider holds;
-    /// the hold, if there was one.
-    pub fn release(&self, hold_id: u64) -> Option<GasHold> {
-        let h = self.take_hold(|h| h.id == hold_id)?;
-        self.give_back(&h);
-        Some(h)
+    /// the hold, if there was one. The balance is read before the hold is
+    /// taken: one that cannot be read leaves the hold where it is.
+    pub fn release(&self, hold_id: u64) -> Result<Option<GasHold>, String> {
+        let mut all = self.holds()?;
+        let Some(i) = all.iter().position(|h| h.id == hold_id) else {
+            return Ok(None);
+        };
+        let mut a = self.account(&all[i].ledger, &all[i].who)?;
+        let h = all.remove(i);
+        self.save_holds(&all);
+        a.reserved = a.reserved.saturating_sub(h.amount);
+        a.available = a.available.saturating_add(h.amount);
+        self.save(&h.ledger, &h.who, &a);
+        Ok(Some(h))
     }
 
     /// Settle the transaction `tx_hash` on its receipt, if it holds any
     /// balance: charge what it cost and the markup, never more than its
     /// hold, and give the rest back. Once: a second receipt finds no hold.
-    pub fn settle_tx(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
+    pub fn settle_tx(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Result<Option<GasCharge>, String> {
         let tx = tx_hash.to_ascii_lowercase();
-        let h = self.take_hold(|h| h.tx_hash.as_deref() == Some(tx.as_str()))?;
-        Some(self.charge(h, tx, gas_used, effective_gas_price))
+        let all = self.holds()?;
+        match all.iter().position(|h| h.tx_hash.as_deref() == Some(tx.as_str())) {
+            Some(i) => self.charge(all, i, tx, gas_used, effective_gas_price).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Settle hold `hold_id` at what its transaction cost on the chain,
@@ -413,46 +424,51 @@ impl Book {
     /// than the hold, the rest given back. Once, and only for a hold whose
     /// transaction was signed: one that names none was never broadcast.
     pub fn settle_hold(&self, hold_id: u64, gas_used: u128, effective_gas_price: u128) -> Result<GasCharge, String> {
-        let unsigned = |h: &GasHold| h.id == hold_id && h.tx_hash.is_none();
-        if self.holds().iter().any(unsigned) {
+        let all = self.holds()?;
+        let i = all.iter().position(|h| h.id == hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))?;
+        let Some(tx) = all[i].tx_hash.clone() else {
             return Err(format!(
                 "gas hold {hold_id} names no transaction: nothing was signed for it, so nothing landed to settle; release it instead"
             ));
-        }
-        let h = self.take_hold(|h| h.id == hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))?;
-        let tx = h.tx_hash.clone().unwrap_or_default();
-        Ok(self.charge(h, tx, gas_used, effective_gas_price))
+        };
+        self.charge(all, i, tx, gas_used, effective_gas_price)
     }
 
-    /// Charge hold `h`, already taken, for its transaction `tx`.
-    fn charge(&self, h: GasHold, tx: String, gas_used: u128, effective_gas_price: u128) -> GasCharge {
+    /// Charge hold `i` of the open holds `all` for its transaction `tx`,
+    /// and take it off them. The balance, the totals and the charges it
+    /// adds to are read before the hold is taken: if one of them cannot be
+    /// read, the hold stays, and is settled once it can.
+    fn charge(&self, mut all: Vec<GasHold>, i: usize, tx: String, gas_used: u128, effective_gas_price: u128) -> Result<GasCharge, String> {
+        let (ledger, who) = (all[i].ledger, all[i].who);
+        let mut a = self.account(&ledger, &who)?;
+        let mut t = self.totals(&ledger)?;
+        let key = self.charges_key(&ledger, &who);
+        let mut list: Vec<GasCharge> = get_json_or_default(self.host, &key)?;
+        let h = all.remove(i);
+        self.save_holds(&all);
         let cost = gas_used.saturating_mul(effective_gas_price).min(h.amount);
         let markup = markup_of(cost, h.markup_bps).min(h.amount - cost);
-        let mut a = self.account(&h.ledger, &h.who);
         a.reserved = a.reserved.saturating_sub(h.amount);
         a.available = a.available.saturating_add(h.amount - cost - markup);
         a.spent = a.spent.saturating_add(cost);
         a.markup = a.markup.saturating_add(markup);
         self.save(&h.ledger, &h.who, &a);
-        let mut t = self.totals(&h.ledger);
         t.spent = t.spent.saturating_add(cost);
         t.markup = t.markup.saturating_add(markup);
         self.save_totals(&h.ledger, &t);
         let charge = GasCharge { tx_hash: tx, gas_used, effective_gas_price, cost, markup, at_ns: self.host.now_ns() };
-        let key = self.charges_key(&h.ledger, &h.who);
-        let mut list: Vec<GasCharge> = get_json(self.host, &key).unwrap_or_default();
         list.push(charge.clone());
         if list.len() > self.charges_keep {
             let drop = list.len() - self.charges_keep;
             list.drain(0..drop);
         }
         set_json(self.host, &key, &list);
-        charge
+        Ok(charge)
     }
 
     /// What every payer's settled transactions on `ledger` came to.
-    pub fn totals(&self, ledger: &Principal) -> GasTotals {
-        get_json(self.host, &self.totals_key(ledger)).unwrap_or_default()
+    pub fn totals(&self, ledger: &Principal) -> Result<GasTotals, String> {
+        get_json_or_default(self.host, &self.totals_key(ledger))
     }
 
     pub fn save_totals(&self, ledger: &Principal, t: &GasTotals) {
@@ -460,36 +476,33 @@ impl Book {
     }
 
     /// `who`'s most recent settled charges on `ledger`, newest last.
-    pub fn charges(&self, ledger: &Principal, who: &Principal) -> Vec<GasCharge> {
-        get_json(self.host, &self.charges_key(ledger, who)).unwrap_or_default()
+    pub fn charges(&self, ledger: &Principal, who: &Principal) -> Result<Vec<GasCharge>, String> {
+        get_json_or_default(self.host, &self.charges_key(ledger, who))
     }
 
     /// Credit the markup's surplus on `ledger` back to the balances it came
     /// from, in proportion to the markup each has paid. An entry in the
     /// book: no ledger transfer, no fee. Returns what was credited. The
     /// canister asks first whether every cost the markup pays for is booked.
-    pub fn credit_surplus(&self, ledger: &Principal) -> u128 {
-        let mut t = self.totals(ledger);
+    /// Every balance is read before any is written, so one that cannot be
+    /// read credits none.
+    pub fn credit_surplus(&self, ledger: &Principal) -> Result<u128, String> {
+        let mut t = self.totals(ledger)?;
         let surplus = t.surplus();
-        let accounts = self.accounts(ledger);
+        let accounts = self.accounts(ledger)?;
         let shares = pro_rata(surplus, &accounts.iter().map(|(_, a)| a.markup).collect::<Vec<_>>());
         let mut given = 0u128;
-        for ((who, _), share) in accounts.iter().zip(shares) {
+        for ((who, mut a), share) in accounts.into_iter().zip(shares) {
             if share > 0 {
-                self.credit_markup_back(ledger, who, share);
+                a.available = a.available.saturating_add(share);
+                a.credited = a.credited.saturating_add(share);
+                self.save(ledger, &who, &a);
                 given = given.saturating_add(share);
             }
         }
         t.credited = t.credited.saturating_add(given);
         self.save_totals(ledger, &t);
-        given
-    }
-
-    fn credit_markup_back(&self, ledger: &Principal, who: &Principal, amount: u128) {
-        let mut a = self.account(ledger, who);
-        a.available = a.available.saturating_add(amount);
-        a.credited = a.credited.saturating_add(amount);
-        self.save(ledger, who, &a);
+        Ok(given)
     }
 }
 
@@ -501,7 +514,8 @@ impl Book {
 /// provider can hold the transaction. The signer keeps its own float (the
 /// signing account's balance on the chain) and decides from the chain
 /// which holds can still be mined; the payer keeps the balances and their
-/// pricing.
+/// pricing. Each answer that reads the payer's stored state is an error
+/// when that state cannot be read, and never an empty answer in its place.
 pub trait GasPayer {
     /// The ledger that holds the gas of a transaction on `chain_id`. A send
     /// asks it with the chain config it signs with, before any await.
@@ -510,24 +524,24 @@ pub trait GasPayer {
     /// `gas_limit` gas at `max_fee` wei a unit.
     fn hold_amount(&self, gas_limit: u64, max_fee: u128) -> u128;
     /// What `who` may spend on `ledger`.
-    fn available(&self, ledger: &Principal, who: &Principal) -> u128;
+    fn available(&self, ledger: &Principal, who: &Principal) -> Result<u128, String>;
     /// What all open holds on `ledger` come to.
-    fn held(&self, ledger: &Principal) -> u128;
+    fn held(&self, ledger: &Principal) -> Result<u128, String>;
     /// Hold the most the transaction may cost `who`, or refuse; stored
     /// before it returns.
     fn reserve(&self, who: &Principal, ledger: Principal, gas_limit: u64, max_fee: u128) -> Result<GasHold, String>;
     /// Name the hold's transaction, before it is broadcast.
-    fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx);
+    fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) -> Result<(), String>;
     /// Give the hold back whole: no provider holds its transaction.
-    fn release(&self, hold_id: u64);
+    fn release(&self, hold_id: u64) -> Result<(), String>;
     /// Every open hold, for a signer starting again after an upgrade.
-    fn holds(&self) -> Vec<GasHold>;
+    fn holds(&self) -> Result<Vec<GasHold>, String>;
     /// The signed holds on `ledger` made before `before_ns`, `who`'s first,
     /// then the oldest: those whose receipts were not found in time.
-    fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold>;
+    fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Result<Vec<GasHold>, String>;
     /// Settle the transaction `tx_hash` on its receipt, if it holds any
     /// balance; once.
-    fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge>;
+    fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Result<Option<GasCharge>, String>;
 }
 
 #[cfg(test)]
@@ -556,13 +570,13 @@ mod tests {
         let (l, who) = (p(1), p(2));
         let key = format!("gas:account:{}:{}", l.to_text(), who.to_text());
         TestHost.set(&key, br#"{"available":5,"deposited":5,"withdrawn":0,"created_ns":9}"#.to_vec());
-        let a = BOOK.account(&l, &who);
+        let a = BOOK.account(&l, &who).unwrap();
         assert_eq!((a.ledger, a.available, a.reserved, a.created_ns), (l, 5, 0, 9), "fields added later default");
-        BOOK.credit(&l, &who, 1);
+        BOOK.credit(&l, &who, 1).unwrap();
         let back: serde_json::Value = serde_json::from_slice(&TestHost.get(&key).unwrap()).unwrap();
         assert_eq!(back["available"], 6);
-        assert_eq!(BOOK.accounts(&l), vec![(who, BOOK.account(&l, &who))]);
-        assert!(BOOK.accounts(&p(3)).is_empty(), "another ledger's");
+        assert_eq!(BOOK.accounts(&l).unwrap(), vec![(who, BOOK.account(&l, &who).unwrap())]);
+        assert!(BOOK.accounts(&p(3)).unwrap().is_empty(), "another ledger's");
         let bytes = candid::encode_one(&a).unwrap();
         assert_eq!(candid::decode_one::<GasAccount>(&bytes).unwrap(), a);
     }
@@ -571,46 +585,46 @@ mod tests {
     fn a_hold_is_reserved_named_and_settled_once() {
         let (l, who) = (p(4), p(5));
         set_now(7_000);
-        BOOK.credit(&l, &who, 1_000_000);
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
         assert!(BOOK.reserve(&who, l, 21_000, 100, 100).unwrap_err().contains("this transaction may cost"));
         let h = BOOK.reserve(&who, l, 1_000, 10, 100).unwrap();
         assert_eq!((h.amount, h.at_ns, h.id), (10_100, 7_000, 7_000));
         assert_eq!(BOOK.reserve(&who, l, 1, 1, 0).unwrap().id, 7_001, "ids never repeat in one instant");
-        assert_eq!(BOOK.held(&l), 10_101);
-        BOOK.attach(h.id, "0xAB", signed_as(1));
-        let c = BOOK.settle_tx("0xab", 500, 10).unwrap();
+        assert_eq!(BOOK.held(&l).unwrap(), 10_101);
+        BOOK.attach(h.id, "0xAB", signed_as(1)).unwrap();
+        let c = BOOK.settle_tx("0xab", 500, 10).unwrap().unwrap();
         assert_eq!((c.cost, c.markup), (5_000, 50));
-        assert!(BOOK.settle_tx("0xab", 500, 10).is_none(), "once");
-        let a = BOOK.account(&l, &who);
+        assert!(BOOK.settle_tx("0xab", 500, 10).unwrap().is_none(), "once");
+        let a = BOOK.account(&l, &who).unwrap();
         assert_eq!((a.available, a.reserved, a.spent, a.markup), (1_000_000 - 5_050 - 1, 1, 5_000, 50));
-        assert_eq!(BOOK.totals(&l), GasTotals { spent: 5_000, markup: 50, refill_costs: 0, credited: 0 });
-        assert_eq!(BOOK.charges(&l, &who), vec![c]);
+        assert_eq!(BOOK.totals(&l).unwrap(), GasTotals { spent: 5_000, markup: 50, refill_costs: 0, credited: 0 });
+        assert_eq!(BOOK.charges(&l, &who).unwrap(), vec![c]);
     }
 
     #[test]
     fn a_hold_whose_receipt_cannot_be_read_is_settled_by_its_id() {
         let (l, who) = (p(11), p(12));
-        BOOK.credit(&l, &who, 1_000_000);
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
         let h = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
         assert!(BOOK.settle_hold(h.id, 1, 1).unwrap_err().contains("names no transaction"));
-        assert_eq!(BOOK.held(&l), 10_000, "a refusal leaves the hold");
-        BOOK.attach(h.id, "0xCD", signed_as(1));
+        assert_eq!(BOOK.held(&l).unwrap(), 10_000, "a refusal leaves the hold");
+        BOOK.attach(h.id, "0xCD", signed_as(1)).unwrap();
         let c = BOOK.settle_hold(h.id, 400, 10).unwrap();
         assert_eq!((c.tx_hash.as_str(), c.cost, c.markup), ("0xcd", 4_000, 0));
-        assert_eq!(BOOK.account(&l, &who).available, 996_000);
+        assert_eq!(BOOK.account(&l, &who).unwrap().available, 996_000);
         assert_eq!(BOOK.settle_hold(h.id, 400, 10).unwrap_err(), format!("no gas hold {}", h.id));
     }
 
     #[test]
     fn a_balance_keeps_its_newest_charges() {
         let (l, who) = (p(6), p(7));
-        BOOK.credit(&l, &who, 1_000_000);
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
         for tx in ["0x1", "0x2", "0x3"] {
             let h = BOOK.reserve(&who, l, 10, 1, 0).unwrap();
-            BOOK.attach(h.id, tx, signed_as(1));
+            BOOK.attach(h.id, tx, signed_as(1)).unwrap();
             BOOK.settle_tx(tx, 1, 1).unwrap();
         }
-        let kept: Vec<String> = BOOK.charges(&l, &who).into_iter().map(|c| c.tx_hash).collect();
+        let kept: Vec<String> = BOOK.charges(&l, &who).unwrap().into_iter().map(|c| c.tx_hash).collect();
         assert_eq!(kept, vec!["0x2", "0x3"]);
     }
 
@@ -626,16 +640,134 @@ mod tests {
         assert_eq!(t.surplus(), 50);
         assert_eq!(GasTotals { markup: 10, refill_costs: 30, ..t }.surplus(), 0, "a loss is no surplus");
         let l = p(8);
-        BOOK.credit(&l, &p(9), 1_000);
-        BOOK.credit(&l, &p(10), 1_000);
+        BOOK.credit(&l, &p(9), 1_000).unwrap();
+        BOOK.credit(&l, &p(10), 1_000).unwrap();
         for (who, markup) in [(p(9), 10), (p(10), 30)] {
-            let mut a = BOOK.account(&l, &who);
+            let mut a = BOOK.account(&l, &who).unwrap();
             a.markup = markup;
             BOOK.save(&l, &who, &a);
         }
         BOOK.save_totals(&l, &GasTotals { spent: 0, markup: 40, refill_costs: 0, credited: 0 });
-        assert_eq!(BOOK.credit_surplus(&l), 40);
-        assert_eq!((BOOK.account(&l, &p(9)).available, BOOK.account(&l, &p(10)).available), (1_010, 1_030));
-        assert_eq!(BOOK.credit_surplus(&l), 0, "credited once");
+        assert_eq!(BOOK.credit_surplus(&l).unwrap(), 40);
+        assert_eq!((BOOK.account(&l, &p(9)).unwrap().available, BOOK.account(&l, &p(10)).unwrap().available), (1_010, 1_030));
+        assert_eq!(BOOK.credit_surplus(&l).unwrap(), 0, "credited once");
+    }
+
+    /// A stored value that does not decode is a refusal that names its key,
+    /// and stays as it is: read as empty (until 2026-12) the open holds were
+    /// forgotten, and the next reserve wrote a list without them.
+    #[test]
+    fn holds_that_do_not_decode_are_a_refusal_and_never_written_over() {
+        let (l, who) = (p(20), p(21));
+        assert_eq!(BOOK.holds(), Ok(vec![]), "none stored is none");
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
+        let h = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
+        BOOK.attach(h.id, "0xEE", signed_as(1)).unwrap();
+        let good = TestHost.get("gas:holds").unwrap();
+        let before = BOOK.account(&l, &who).unwrap();
+        let corrupt = br#"[{"id":"not a number"}]"#.to_vec();
+        TestHost.set("gas:holds", corrupt.clone());
+        let e = BOOK.holds().unwrap_err();
+        assert!(e.contains("\"gas:holds\"") && e.contains("does not decode"), "{e}");
+        assert!(BOOK.held(&l).is_err() && BOOK.stale_holds(&l, &who, u64::MAX).is_err());
+        assert!(BOOK.reserve(&who, l, 1, 1, 0).unwrap_err().contains("gas:holds"));
+        assert!(BOOK.attach(h.id, "0xFF", signed_as(2)).is_err());
+        assert!(BOOK.release(h.id).is_err());
+        assert!(BOOK.settle_tx("0xee", 1, 1).is_err());
+        assert!(BOOK.settle_hold(h.id, 1, 1).unwrap_err().contains("gas:holds"));
+        assert_eq!(TestHost.get("gas:holds"), Some(corrupt), "nothing was written over it");
+        assert_eq!(BOOK.account(&l, &who).unwrap(), before, "and no refusal touched the balance");
+        // Put right, the hold is there to settle.
+        TestHost.set("gas:holds", good);
+        assert_eq!(BOOK.held(&l), Ok(10_000));
+        assert!(BOOK.settle_tx("0xee", 1, 1).unwrap().is_some());
+    }
+
+    /// A balance that does not decode is not an empty one: a credit to it
+    /// would store the credit alone, and a hold on it would be taken and its
+    /// amount given to no one.
+    #[test]
+    fn a_balance_that_does_not_decode_is_a_refusal_and_keeps_its_holds() {
+        let (l, who) = (p(22), p(23));
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
+        let h = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
+        let other = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
+        BOOK.attach(h.id, "0xA1", signed_as(1)).unwrap();
+        let key = format!("gas:account:{}:{}", l.to_text(), who.to_text());
+        let good = TestHost.get(&key).unwrap();
+        TestHost.set(&key, b"{\"available\":".to_vec());
+        let e = BOOK.account(&l, &who).unwrap_err();
+        assert!(e.contains(&key), "{e}");
+        assert!(BOOK.accounts(&l).is_err());
+        assert!(BOOK.credit(&l, &who, 5).is_err());
+        assert!(BOOK.covers(&l, &who, 1).unwrap_err().contains(&key));
+        assert!(BOOK.debit_for_withdrawal(&l, &who, 1).is_err());
+        assert!(BOOK.undo_withdrawal(&l, &who, 1).is_err());
+        assert!(BOOK.reserve(&who, l, 1, 1, 0).is_err());
+        assert!(BOOK.release(other.id).is_err());
+        assert!(BOOK.settle_tx("0xa1", 1, 1).is_err());
+        assert!(BOOK.settle_hold(h.id, 1, 1).is_err());
+        assert!(BOOK.credit_surplus(&l).is_err());
+        assert_eq!(TestHost.get(&key), Some(b"{\"available\":".to_vec()), "nothing was written over it");
+        assert_eq!(BOOK.holds().unwrap().len(), 2, "both holds are still open");
+        TestHost.set(&key, good);
+        assert!(BOOK.release(other.id).unwrap().is_some());
+        assert_eq!(BOOK.settle_hold(h.id, 1, 1).unwrap().cost, 1);
+        assert_eq!(BOOK.account(&l, &who).unwrap().available, 999_999);
+    }
+
+    /// A settlement adds to the ledger's totals and the balance's charges:
+    /// if either cannot be read, the hold stays and nothing is charged.
+    #[test]
+    fn totals_or_charges_that_do_not_decode_leave_the_hold_unsettled() {
+        let (l, who) = (p(24), p(25));
+        BOOK.credit(&l, &who, 1_000_000).unwrap();
+        let h = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
+        BOOK.attach(h.id, "0xB1", signed_as(1)).unwrap();
+        let before = BOOK.account(&l, &who).unwrap();
+        let totals = format!("gas:totals:{}", l.to_text());
+        let charges = format!("gas:charges:{}:{}", l.to_text(), who.to_text());
+        for key in [&totals, &charges] {
+            TestHost.set(key, b"oops".to_vec());
+            let e = BOOK.settle_tx("0xb1", 1, 1).unwrap_err();
+            assert!(e.contains(key.as_str()), "{e}");
+            assert!(BOOK.settle_hold(h.id, 1, 1).is_err());
+            assert_eq!(BOOK.held(&l), Ok(10_000), "the hold stays");
+            assert_eq!(BOOK.account(&l, &who).unwrap(), before);
+            assert_eq!(TestHost.get(key), Some(b"oops".to_vec()));
+            TestHost.remove(key);
+        }
+        TestHost.set(&totals, b"oops".to_vec());
+        assert!(BOOK.totals(&l).is_err() && BOOK.credit_surplus(&l).is_err());
+        TestHost.set(&charges, b"oops".to_vec());
+        assert!(BOOK.charges(&l, &who).is_err());
+        TestHost.remove(&totals);
+        TestHost.remove(&charges);
+        TestHost.set("gas:last_hold", b"\"x\"".to_vec());
+        assert!(BOOK.reserve(&who, l, 1, 1, 0).unwrap_err().contains("gas:last_hold"));
+        assert_eq!(BOOK.account(&l, &who).unwrap(), before, "a refused reserve holds nothing");
+        TestHost.remove("gas:last_hold");
+        assert!(BOOK.settle_tx("0xb1", 1, 1).unwrap().is_some());
+    }
+
+    /// One balance that cannot be read credits no surplus to any: the
+    /// shares are of all of them.
+    #[test]
+    fn a_surplus_is_not_shared_past_a_balance_that_does_not_decode() {
+        let l = p(26);
+        for (who, markup) in [(p(27), 10), (p(28), 30)] {
+            let mut a = BOOK.credit(&l, &who, 1_000).unwrap();
+            a.markup = markup;
+            BOOK.save(&l, &who, &a);
+        }
+        BOOK.save_totals(&l, &GasTotals { spent: 0, markup: 40, refill_costs: 0, credited: 0 });
+        let key = format!("gas:account:{}:{}", l.to_text(), p(28).to_text());
+        let good = TestHost.get(&key).unwrap();
+        TestHost.set(&key, b"[]".to_vec());
+        assert!(BOOK.credit_surplus(&l).unwrap_err().contains(&key));
+        assert_eq!(BOOK.account(&l, &p(27)).unwrap().available, 1_000, "none credited");
+        assert_eq!(BOOK.totals(&l).unwrap().credited, 0);
+        TestHost.set(&key, good);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(40));
     }
 }

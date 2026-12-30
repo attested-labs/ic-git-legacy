@@ -186,18 +186,22 @@ const JOURNAL: Journal<PendingCyclesDeposit> = Journal::new(
     SETTLED_KEEP,
 );
 
-pub fn pending() -> Vec<PendingCyclesDeposit> {
+/// The deposits not yet settled. A stored list that does not decode is an
+/// error that names its key, never an empty list (the journal's rule, as
+/// for every read of it below).
+pub fn pending() -> Result<Vec<PendingCyclesDeposit>, String> {
     JOURNAL.pending()
 }
 
-pub fn failed() -> Vec<FailedCyclesDeposit> {
+pub fn failed() -> Result<Vec<FailedCyclesDeposit>, String> {
     JOURNAL.failed()
 }
 
 /// Is deposit `id` one `who` made, pending or settled? What
-/// `finish_cycles_deposit` asks of a caller who is no operator.
+/// `finish_cycles_deposit` asks of a caller who is no operator. No one
+/// made a deposit in a list that cannot be read.
 pub fn is_depositor(id: u64, who: &Principal) -> bool {
-    JOURNAL.get(id).is_some_and(|p| p.who == *who) || JOURNAL.settled(id).is_some_and(|s| s.who == *who)
+    JOURNAL.get(id).is_ok_and(|p| p.is_some_and(|p| p.who == *who)) || JOURNAL.settled(id).is_ok_and(|s| s.is_some_and(|s| s.who == *who))
 }
 
 /// What settling a deposit's transfer came to.
@@ -223,7 +227,7 @@ fn book(who: Principal, amount: u64, ledger: Principal, id: u64) -> Booked {
 
 /// Settle deposit `id` on its transfer's outcome.
 fn settle(id: u64, moved: Moved) -> Result<Booked, String> {
-    match JOURNAL.resolve(id, moved) {
+    match JOURNAL.resolve(id, moved)? {
         Resolution::Happened(p) => Ok(book(p.who, p.amount, p.ledger, p.id)),
         Resolution::AlreadySettled(s) => Ok(Booked::Before(tenancy::balance(&s.who))),
         Resolution::Missing => Err(format!("no pending cycles deposit {id}")),
@@ -243,10 +247,12 @@ fn settle(id: u64, moved: Moved) -> Result<Booked, String> {
 /// `created_at_time` is `id`. One that happened is credited, less the
 /// `withdraw`'s fee; one that did not only leaves the list. Either way it
 /// is settled from then on, so `finish_cycles_deposit(id)` reports the
-/// balance.
+/// balance. The settled ids are read before the deposit leaves the failed
+/// list: if they cannot be read it stays there.
 fn resolve_failed_entry(id: u64, happened: bool) -> Result<Booked, String> {
-    let f = JOURNAL.take_failed(id).ok_or_else(|| format!("no failed cycles deposit {id}"))?;
-    JOURNAL.record_settled(Settled { id: f.id, who: f.who });
+    JOURNAL.settled(id)?;
+    let f = JOURNAL.take_failed(id)?.ok_or_else(|| format!("no failed cycles deposit {id}"))?;
+    JOURNAL.record_settled(Settled { id: f.id, who: f.who })?;
     Ok(if happened { book(f.who, f.amount, f.ledger, f.id) } else { Booked::Before(tenancy::balance(&f.who)) })
 }
 
@@ -311,7 +317,7 @@ fn claim(id: u64) -> Result<Claim, String> {
 
 async fn advance(id: u64) -> Result<u64, String> {
     let _claim = claim(id)?;
-    let p = JOURNAL.begin_attempt(id).ok_or_else(|| format!("no pending cycles deposit {id}"))?;
+    let p = JOURNAL.begin_attempt(id)?.ok_or_else(|| format!("no pending cycles deposit {id}"))?;
     let moved = pull(&p).await;
     Ok(deliver(settle(id, moved)?).await)
 }
@@ -328,8 +334,8 @@ fn check(who: &Principal, amount: u64) -> Result<(), String> {
 }
 
 /// Record a deposit before anything moves; returns its id.
-fn record(who: Principal, amount: u64) -> u64 {
-    let id = JOURNAL.next_id();
+fn record(who: Principal, amount: u64) -> Result<u64, String> {
+    let id = JOURNAL.next_id()?;
     JOURNAL.add(PendingCyclesDeposit {
         id,
         who,
@@ -339,24 +345,24 @@ fn record(who: Principal, amount: u64) -> u64 {
         last_error: None,
         uncertain: false,
         in_flight: false,
-    });
-    id
+    })?;
+    Ok(id)
 }
 
 /// Pull `amount` cycles the caller approved on the cycles ledger into their
 /// account here. Returns the new balance.
 pub async fn deposit_from_cycles_ledger(who: Principal, amount: u64) -> Result<u64, String> {
     check(&who, amount)?;
-    advance(record(who, amount)).await
+    advance(record(who, amount)?).await
 }
 
 /// Replay pending deposit `id` whose outcome was unknown. For the
 /// depositor or an operator. Returns the depositor's balance.
 pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u64, String> {
-    match JOURNAL.get(id) {
+    match JOURNAL.get(id)? {
         Some(p) if p.who == caller || operator => advance(id).await,
         Some(_) => Err("only the depositor, or an operator, may finish this cycles deposit".into()),
-        None => match JOURNAL.settled(id) {
+        None => match JOURNAL.settled(id)? {
             Some(s) if s.who == caller || operator => Ok(tenancy::balance(&s.who)),
             _ => Err(format!("no pending cycles deposit {id}")),
         },
@@ -386,7 +392,7 @@ mod tests {
     }
 
     fn pend(who: Principal) -> u64 {
-        record(who, AMOUNT)
+        record(who, AMOUNT).unwrap()
     }
 
     fn stranded_of(who: Principal) -> Vec<Stranded> {
@@ -405,7 +411,7 @@ mod tests {
         let who = p(21);
         let (a, b) = (pend(who), pend(who));
         assert!(b > a, "two deposits never share a created_at_time");
-        let mine: Vec<_> = pending().into_iter().filter(|d| d.who == who).collect();
+        let mine: Vec<_> = pending().unwrap().into_iter().filter(|d| d.who == who).collect();
         assert_eq!(mine.len(), 2);
         assert_eq!(mine[0].ledger, ledger_id());
         assert_eq!(tenancy::balance(&who), 0);
@@ -451,7 +457,7 @@ mod tests {
         let e = settle(id, Moved::Refused("cycles ledger transfer_from: InsufficientAllowance".into())).unwrap_err();
         assert!(e.contains("InsufficientAllowance"), "{e}");
         assert_eq!(tenancy::balance(&who), 0);
-        assert!(JOURNAL.get(id).is_none());
+        assert!(JOURNAL.get(id).unwrap().is_none());
         assert!(!is_depositor(id, &who));
     }
 
@@ -461,20 +467,20 @@ mod tests {
     fn a_lost_reply_is_settled_by_its_replay() {
         let who = p(27);
         let id = pend(who);
-        JOURNAL.begin_attempt(id).unwrap();
+        JOURNAL.begin_attempt(id).unwrap().unwrap();
         let e = settle(id, Moved::Unknown("cycles ledger transfer_from call: timeout".into())).unwrap_err();
         assert!(e.contains(&format!("finish_cycles_deposit({id})")), "{e}");
-        let kept = JOURNAL.get(id).unwrap();
+        let kept = JOURNAL.get(id).unwrap().unwrap();
         assert!(kept.uncertain && !kept.in_flight);
         assert_eq!(tenancy::balance(&who), 0);
         // From here a refusal is no proof that nothing moved.
         let e = settle(id, Moved::Refused("cycles ledger transfer_from: TemporarilyUnavailable".into())).unwrap_err();
         assert!(e.contains("stays pending"), "{e}");
-        assert!(JOURNAL.get(id).is_some());
+        assert!(JOURNAL.get(id).unwrap().is_some());
         // The replay: Duplicate { duplicate_of } classifies as its block.
         assert!(matches!(settle(id, block()).unwrap(), Booked::Now { net: NET, .. }));
         assert_eq!(tenancy::balance(&who), NET);
-        assert!(JOURNAL.get(id).is_none());
+        assert!(JOURNAL.get(id).unwrap().is_none());
     }
 
     /// An upgrade drops the reply of a call that is out: the next attempt
@@ -483,8 +489,8 @@ mod tests {
     fn an_attempt_whose_reply_was_never_handled_makes_it_uncertain() {
         let who = p(28);
         let id = pend(who);
-        assert!(!JOURNAL.begin_attempt(id).unwrap().uncertain);
-        assert!(JOURNAL.begin_attempt(id).unwrap().uncertain);
+        assert!(!JOURNAL.begin_attempt(id).unwrap().unwrap().uncertain);
+        assert!(JOURNAL.begin_attempt(id).unwrap().unwrap().uncertain);
         let e = settle(id, Moved::Refused("cycles ledger transfer_from: InsufficientFunds".into())).unwrap_err();
         assert!(e.contains("stays pending"), "{e}");
         assert_eq!(tenancy::balance(&who), 0);
@@ -498,13 +504,13 @@ mod tests {
             let e = settle(id, Moved::Lost("the transfer_from is too old to replay on the cycles ledger".into())).unwrap_err();
             assert!(e.contains("failed_cycles_deposits"), "{e}");
         }
-        assert!(failed().iter().any(|f| f.id == a && f.who == who && f.amount == AMOUNT));
+        assert!(failed().unwrap().iter().any(|f| f.id == a && f.who == who && f.amount == AMOUNT));
         // The ledger shows the first happened and the second did not.
         assert!(matches!(resolve_failed_entry(a, true).unwrap(), Booked::Now { net: NET, .. }));
         assert_eq!(resolve_failed_entry(b, false).unwrap(), Booked::Before(0));
         assert_eq!((tenancy::balance(&who), tenancy::balance(&other)), (NET, 0));
         assert!(resolve_failed_entry(a, true).is_err(), "resolved once");
-        assert!(!failed().iter().any(|f| f.id == a || f.id == b));
+        assert!(!failed().unwrap().iter().any(|f| f.id == a || f.id == b));
         assert!(is_depositor(a, &who) && is_depositor(b, &other));
     }
 
@@ -518,5 +524,36 @@ mod tests {
         assert!(claim(id).is_err(), "the refused claim released nothing");
         drop(first);
         assert!(claim(id).is_ok());
+    }
+
+    /// A list of deposits that does not decode is a refusal wherever it is
+    /// read (until 2026-12 an empty list, which the next deposit recorded
+    /// was written over it as): nothing is credited on it, and a deposit
+    /// leaves one list only once the list it goes to has been read.
+    #[test]
+    fn deposits_that_do_not_decode_are_a_refusal_and_never_written_over() {
+        let who = p(40);
+        let id = pend(who);
+        crate::kv::set_bytes(SETTLED_KEY, b"{".to_vec());
+        let e = settle(id, block()).unwrap_err();
+        assert!(e.contains(SETTLED_KEY) && e.contains("does not decode"), "{e}");
+        assert_eq!(tenancy::balance(&who), 0, "nothing credited");
+        assert!(pending().unwrap().iter().any(|d| d.id == id), "still pending");
+        crate::kv::remove(SETTLED_KEY);
+        settle(id, Moved::Lost("too old".into())).unwrap_err();
+        crate::kv::set_bytes(SETTLED_KEY, b"{".to_vec());
+        assert!(resolve_failed_entry(id, true).is_err());
+        assert!(failed().unwrap().iter().any(|f| f.id == id), "still on the failed list");
+        assert_eq!(tenancy::balance(&who), 0);
+        crate::kv::remove(SETTLED_KEY);
+        let good = crate::kv::get_bytes(PENDING_KEY).unwrap();
+        crate::kv::set_bytes(PENDING_KEY, b"oops".to_vec());
+        assert!(pending().unwrap_err().contains(PENDING_KEY));
+        assert!(record(who, AMOUNT).is_err() && settle(id, block()).is_err());
+        assert!(futures::executor::block_on(finish(who, true, id)).is_err());
+        assert!(!is_depositor(id, &who));
+        assert_eq!(crate::kv::get_bytes(PENDING_KEY), Some(b"oops".to_vec()));
+        crate::kv::set_bytes(PENDING_KEY, good);
+        assert!(matches!(resolve_failed_entry(id, true).unwrap(), Booked::Now { net: NET, .. }));
     }
 }

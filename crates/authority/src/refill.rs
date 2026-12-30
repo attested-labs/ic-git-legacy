@@ -137,11 +137,15 @@ pub fn absorb(ledger: &Principal, seen: Seen) -> bool {
     let r = &mut all[i];
     let changed = r.state != seen.state;
     r.state = seen.state;
+    // Booked once the ledger's totals read: while they do not (a stored
+    // value that does not decode, which the book refuses to read as none),
+    // the refill stays unbooked, and a later tick that sees it books it.
     if r.state.is_final() && !r.booked {
-        r.booked = true;
-        let mut t = crate::gas::totals(ledger);
-        t.refill_costs = t.refill_costs.saturating_add(r.state.cost(r.amount));
-        crate::gas::save_totals(ledger, &t);
+        if let Ok(mut t) = crate::gas::totals(ledger) {
+            r.booked = true;
+            t.refill_costs = t.refill_costs.saturating_add(r.state.cost(r.amount));
+            crate::gas::save_totals(ledger, &t);
+        }
     }
     save_refills(ledger, &all);
     changed
@@ -156,10 +160,11 @@ pub struct Seen {
     pub state: RefillState,
 }
 
-fn book_fee(ledger: &Principal, fee: u128) {
-    let mut t = crate::gas::totals(ledger);
+fn book_fee(ledger: &Principal, fee: u128) -> Result<(), String> {
+    let mut t = crate::gas::totals(ledger)?;
     t.refill_costs = t.refill_costs.saturating_add(fee);
     crate::gas::save_totals(ledger, &t);
+    Ok(())
 }
 
 /// Whether a refill on `ledger` is not finished: its cost is not booked
@@ -206,7 +211,7 @@ async fn read_pool(ledger: Principal) -> Result<u128, String> {
         let before = crate::gas::withdrawn(&ledger);
         let balance = balance_of(ledger).await?;
         let during = crate::gas::withdrawn(&ledger).wrapping_sub(before);
-        read = pool(balance, crate::gas::owed_on(&ledger), crate::gas::totals(&ledger).surplus(), during);
+        read = pool(balance, crate::gas::owed_on(&ledger)?, crate::gas::totals(&ledger)?.surplus(), during);
         if during == 0 {
             break;
         }
@@ -331,11 +336,22 @@ async fn run(cfg: &crate::evm::EvmConfig, minter: Principal, ledger: Principal, 
     // it, and the next tick waits for the minter to show the withdrawal.
     crate::kv::set_json(IN_FLIGHT_KEY, &crate::clock::now_ns());
     match approve(ledger, minter, amount.saturating_add(fee), fee).await {
-        Approved::Yes => book_fee(&ledger, fees),
+        // The totals were read for the pool a moment ago. If they do not
+        // read now, the fee paid is not booked, and no withdrawal is
+        // asked for on books that cannot take its cost.
+        Approved::Yes => {
+            if let Err(e) = book_fee(&ledger, fees) {
+                crate::kv::remove(IN_FLIGHT_KEY);
+                return Err(format!("the approval was made, but its fee could not be booked ({e}); no withdrawal was asked for"));
+            }
+        }
         Approved::Unknown(e) => {
-            book_fee(&ledger, fee);
+            let booked = book_fee(&ledger, fee);
             crate::kv::remove(IN_FLIGHT_KEY);
-            return Err(format!("the approval's outcome is unknown ({e}); no withdrawal was asked for"));
+            return Err(match booked {
+                Ok(()) => format!("the approval's outcome is unknown ({e}); no withdrawal was asked for"),
+                Err(b) => format!("the approval's outcome is unknown ({e}), and its fee could not be booked ({b}); no withdrawal was asked for"),
+            });
         }
         Approved::No(e) => {
             crate::kv::remove(IN_FLIGHT_KEY);
@@ -584,16 +600,16 @@ mod tests {
         assert!(!absorb(&ledger, seen(RefillState::Pending)), "adopted as pending");
         assert_eq!(refills(&ledger).len(), 1);
         assert!(absorb(&ledger, seen(RefillState::Sent { tx_hash: "0x1".into() })));
-        assert_eq!(crate::gas::totals(&ledger).refill_costs, 0);
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 0);
         absorb(&ledger, seen(RefillState::Done { tx_hash: "0x1".into(), fee: 30 }));
         absorb(&ledger, seen(RefillState::Done { tx_hash: "0x1".into(), fee: 30 }));
-        assert_eq!(crate::gas::totals(&ledger).refill_costs, 30, "booked once");
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 30, "booked once");
 
         let failed = |state| Seen { withdrawal_id: 8, amount: 1_000, recipient: "0xE".into(), state };
         absorb(&ledger, failed(RefillState::PendingReimbursement { tx_hash: "0x2".into() }));
-        assert_eq!(crate::gas::totals(&ledger).refill_costs, 30);
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 30);
         absorb(&ledger, failed(RefillState::Reimbursed { tx_hash: "0x2".into(), reimbursed: 990 }));
-        assert_eq!(crate::gas::totals(&ledger).refill_costs, 40, "what did not come back");
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 40, "what did not come back");
         assert!(refills(&ledger).iter().all(|r| r.booked));
         assert_eq!(unfinished(&ledger), None);
         absorb(&ledger, Seen { withdrawal_id: 9, amount: 1, recipient: "0xE".into(), state: RefillState::Pending });
@@ -601,12 +617,30 @@ mod tests {
 
         // The minter lists every withdrawal on every tick: reading the
         // finished ones again books nothing more.
-        let before = crate::gas::totals(&ledger).refill_costs;
+        let before = crate::gas::totals(&ledger).unwrap().refill_costs;
         for _ in 0..3 {
             absorb(&ledger, seen(RefillState::Done { tx_hash: "0x1".into(), fee: 30 }));
             absorb(&ledger, failed(RefillState::Reimbursed { tx_hash: "0x2".into(), reimbursed: 990 }));
         }
-        assert_eq!(crate::gas::totals(&ledger).refill_costs, before);
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, before);
+    }
+
+    /// Totals that do not decode book nothing and are not written over:
+    /// the refill stays unbooked until a tick that can read them.
+    #[test]
+    fn a_cost_is_booked_only_onto_totals_that_read() {
+        let ledger = l(153);
+        let key = format!("gas:totals:{}", ledger.to_text());
+        crate::kv::set_bytes(&key, b"oops".to_vec());
+        let done = || Seen { withdrawal_id: 11, amount: 1_000, recipient: "0xE".into(), state: RefillState::Done { tx_hash: "0x1".into(), fee: 30 } };
+        absorb(&ledger, done());
+        assert!(refills(&ledger).iter().all(|r| !r.booked), "not booked");
+        assert!(book_fee(&ledger, 5).unwrap_err().contains(&key));
+        assert_eq!(crate::kv::get_bytes(&key), Some(b"oops".to_vec()));
+        crate::kv::remove(&key);
+        absorb(&ledger, done());
+        assert!(refills(&ledger).iter().all(|r| r.booked));
+        assert_eq!(crate::gas::totals(&ledger).unwrap().refill_costs, 30);
     }
 
     /// The surplus waits while a refill may have costs not booked yet:
