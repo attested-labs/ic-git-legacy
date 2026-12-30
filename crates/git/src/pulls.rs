@@ -211,7 +211,22 @@ impl Reach {
             self.commits -= 1;
             let stored = store::get_object_stored(at);
             self.bytes += stored.as_ref().map_or(0, |s| s.zlib().len() as u64);
-            let parents = stored.filter(|s| s.object_type == ObjectType::Commit).and_then(|s| s.parents()).unwrap_or_default();
+            // A commit's parent lines count as its stored bytes do, and
+            // none is read past the bound: a commit of a megabyte of them
+            // is a few kilobytes of store.
+            let (mut lines, mut within) = (0u64, crate::graph::within(WALK_BYTES.saturating_sub(self.bytes)));
+            let read = stored.filter(|s| s.object_type == ObjectType::Commit).map(|s| {
+                s.parents_metered(usize::MAX, &mut |n| {
+                    lines += n as u64;
+                    within(n)
+                })
+            });
+            self.bytes += lines;
+            let parents = match read {
+                Some(Err(_)) => return None,
+                Some(Ok(parents)) => parents.unwrap_or_default(),
+                None => Vec::new(),
+            };
             self.parents.insert(*at, parents);
         }
         self.parents.get(at).map(Vec::as_slice)

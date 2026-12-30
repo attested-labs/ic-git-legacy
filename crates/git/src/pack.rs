@@ -217,7 +217,7 @@ pub fn history_in(objects: Objects, tips: &[Oid], work: &mut store::Work) -> Res
         // A commit's parents and a tag's target are read off the value's
         // first lines; a tree or a blob a ref or a tag names is not
         // inflated to learn it is neither.
-        if let Some((object_type, bytes)) = walk.read(&oid) {
+        if let Some((object_type, bytes)) = walk.read_metered(&oid, work)? {
             work(bytes)?;
             seen.insert(oid, object_type);
         }

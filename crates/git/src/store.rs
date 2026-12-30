@@ -161,6 +161,10 @@ pub const WORK_CHUNK: usize = 64 << 10;
 /// bounded by what it reads as well as by what it makes.
 const INFLATE_STEP_IN: usize = 4 << 10;
 
+/// The parent lines `StoredObject::parents_metered` reads between two
+/// reports of its work.
+const PARENTS_STEP: usize = 64;
+
 /// What a metered form reports its work to.
 pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
 
@@ -353,22 +357,39 @@ impl StoredObject {
     /// `tree` or `parent` line further on (`pack::read`), which is what
     /// this read does not look at.
     pub fn parents(&self) -> Option<Vec<Oid>> {
+        self.parents_metered(usize::MAX, &mut |_| Ok(())).unwrap_or(None)
+    }
+
+    /// `parents`, the first `most` of them, metered: the lines read are
+    /// work, reported as they are read. A commit may name any number of
+    /// parents, and a megabyte of parent lines deflates to a few
+    /// kilobytes of store, so the read of one commit's header is itself
+    /// work to meter and to bound; a walk that wants the first parent
+    /// alone reads one line. `Err` when `work` stops the read.
+    pub fn parents_metered(&self, most: usize, work: &mut Work) -> Result<Option<Vec<Oid>>, String> {
         use ic_git_types::commit::{parent_line, tree_line, PARENT};
         let mut content = ZlibDecoder::new(self.zlib());
         let mut tree = [0u8; 46];
-        content.read_exact(&mut tree).ok()?;
-        if tree[45] != b'\n' || tree_line(&tree[..45]).is_none() {
-            return None;
+        if content.read_exact(&mut tree).is_err() || tree[45] != b'\n' || tree_line(&tree[..45]).is_none() {
+            return Ok(None);
         }
+        work(tree.len())?;
         let mut parents = Vec::new();
         let mut line = [0u8; 48];
-        while content.read_exact(&mut line).is_ok() && line.starts_with(PARENT) {
+        while parents.len() < most && content.read_exact(&mut line).is_ok() && line.starts_with(PARENT) {
             if line[47] != b'\n' {
-                return None;
+                return Ok(None);
             }
-            parents.push(Oid::try_from(parent_line(&line[..47])?.as_slice()).ok()?);
+            let Some(parent) = parent_line(&line[..47]).and_then(|p| Oid::try_from(p.as_slice()).ok()) else { return Ok(None) };
+            parents.push(parent);
+            // Reported a step at a time, a step being a few kilobytes of
+            // lines: what is read past a meter's stop is under one.
+            if parents.len() % PARENTS_STEP == 0 {
+                work(PARENTS_STEP * line.len())?;
+            }
         }
-        Some(parents)
+        work(parents.len() % PARENTS_STEP * line.len())?;
+        Ok(Some(parents))
     }
 
     /// An annotated tag's target, read off its first line
@@ -1034,6 +1055,38 @@ mod tests {
         }
         assert_eq!(get_object_stored(&merge).unwrap().parents(), Some(vec![root, one]));
         assert_eq!(get_object_stored(&tree).unwrap().parents(), None, "no tree line");
+
+        // A commit names as many parents as it likes, and their lines
+        // deflate to little: the read is metered by the lines read, a
+        // meter stops it, and a reader of the first parent reads one.
+        let many: String = (0..5_000).map(|_| format!("parent {}\n", oid_hex(&root))).collect();
+        let wide = put_object(ObjectType::Commit, format!("tree {}\n{many}\nwide\n", oid_hex(&tree)).as_bytes());
+        let wide = get_object_stored(&wide).unwrap();
+        assert!(wide.zlib().len() < many.len() / 20, "{} stored for {} of lines", wide.zlib().len(), many.len());
+        let mut read = 0;
+        let all = wide.parents_metered(usize::MAX, &mut |n| {
+            read += n;
+            Ok(())
+        });
+        assert_eq!(all.unwrap().unwrap().len(), 5_000);
+        assert!(read >= many.len(), "{read} reported for {} read", many.len());
+        let mut read = 0;
+        let stopped = wide.parents_metered(usize::MAX, &mut |n| {
+            read += n;
+            match read > 10_000 {
+                true => Err("enough".to_string()),
+                false => Ok(()),
+            }
+        });
+        assert_eq!(stopped, Err("enough".to_string()));
+        assert!(read < 20_000, "{read} read past where it was stopped");
+        let mut read = 0;
+        let first = wide.parents_metered(1, &mut |n| {
+            read += n;
+            Ok(())
+        });
+        assert_eq!(first, Ok(Some(vec![root])));
+        assert!(read < 10_000, "{read} read for one parent");
     }
 
     use super::*;

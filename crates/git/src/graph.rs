@@ -229,11 +229,17 @@ pub const WALK_BYTES: u64 = 64 << 20;
 /// The walk reads nothing on its own account. `next` gives the next
 /// object not met before, and the asker says whether to go on: it has
 /// the question (a target, a count of commits, a meter) and so the
-/// bounds. `read` then reads that object and queues what it leads to: a
-/// commit's parents, read off its first lines (`StoredObject::parents`),
-/// and, where the walk follows tags, an annotated tag's target, off its
-/// first (`StoredObject::tag_target`). Anything else leads nowhere, and
-/// neither does what is not held.
+/// bounds. A read then reads that object and queues what it leads to: a
+/// commit's parents, read off its first lines (`StoredObject::
+/// parents_metered`), and, where the walk follows tags, an annotated
+/// tag's target, off its first (`StoredObject::tag_target`). Anything
+/// else leads nowhere, and neither does what is not held.
+///
+/// A commit names as many parents as it likes, and a megabyte of parent
+/// lines is a few kilobytes of store, so one commit's header is work
+/// too. A charged walk reads through the push's meter (`read_metered`);
+/// one nobody is charged for (`read`) counts the lines read into
+/// `bytes` and reads none past `WALK_BYTES`.
 pub struct Ancestors<G> {
     get: G,
     tags: bool,
@@ -270,17 +276,39 @@ impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
 
     /// Read `at` and queue what it leads to. Its type and the bytes of
     /// its stored value, which was read whole whatever of it was looked
-    /// at; `None` for one that is not held.
-    pub fn read(&mut self, at: &Oid) -> Option<(ObjectType, usize)> {
-        let stored = (self.get)(at)?;
+    /// at and is the asker's to report; `None` for one that is not held.
+    /// The parent lines read of a commit are reported to `work` as they
+    /// are read, and `Err` is `work` stopping the walk.
+    pub fn read_metered(&mut self, at: &Oid, work: &mut store::Work) -> Result<Option<(ObjectType, usize)>, String> {
+        let Some(stored) = (self.get)(at) else { return Ok(None) };
         let bytes = stored.zlib().len();
         self.bytes += bytes as u64;
         match stored.object_type {
-            ObjectType::Commit => self.queue.extend(stored.parents().unwrap_or_default()),
+            ObjectType::Commit => {
+                let mut lines = 0u64;
+                let parents = stored.parents_metered(usize::MAX, &mut |n| {
+                    lines += n as u64;
+                    work(n)
+                });
+                self.bytes += lines;
+                self.queue.extend(parents?.unwrap_or_default());
+            }
             ObjectType::Tag if self.tags => self.queue.extend(stored.tag_target()),
             _ => {}
         }
-        Some((stored.object_type, bytes))
+        Ok(Some((stored.object_type, bytes)))
+    }
+
+    /// `read_metered` for a walk nobody is charged for: it reads no
+    /// further than `WALK_BYTES` in all (`within`), stored values and
+    /// parent lines. A commit whose lines pass that leads nowhere, and
+    /// `bytes` then says the bound is met, which ends the asker's walk.
+    pub fn read(&mut self, at: &Oid) -> Option<(ObjectType, usize)> {
+        let mut within = within(WALK_BYTES.saturating_sub(self.bytes));
+        self.read_metered(at, &mut within).unwrap_or_else(|_| {
+            self.bytes = self.bytes.max(WALK_BYTES);
+            None
+        })
     }
 
     /// Queue `more`: for an asker that keeps what it has read of a
@@ -299,6 +327,25 @@ impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
         self.bytes
     }
 }
+
+/// A meter for a read nobody is charged for, which stops it once it is
+/// `WALK_SLACK` past `left` bytes: the commit that passes a walk's bound
+/// is read, as its stored value already was, unless it is made of parent
+/// lines, and then no more than that much of them.
+pub fn within(left: u64) -> impl FnMut(usize) -> Result<(), String> {
+    let mut spent = 0u64;
+    move |n| {
+        spent += n as u64;
+        match spent > left.saturating_add(WALK_SLACK) {
+            true => Err("past the walk's bound".to_string()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// How far past its bound one commit's parent lines take a free walk: a
+/// commit of a dozen parents is read whole wherever the bound falls.
+const WALK_SLACK: u64 = 4 << 10;
 
 /// How many commits `commit_of` loads from a repo's refs before it says
 /// no: a ballot is on a commit the repo may come to serve, which is at or
@@ -336,11 +383,12 @@ pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
 /// branch's own history runs along, which is where the served commit is
 /// looked for (site.rs) and what `standings` measures a depth on.
 pub fn first_parents(tip: Oid) -> impl Iterator<Item = Oid> {
-    // Each commit's parents are read off its first lines (StoredObject::
-    // parents): a walk run after a push is charged must not inflate every
-    // message it passes.
+    // Each commit's first parent is read off its first two lines
+    // (StoredObject::parents_metered): a walk run after a push is charged
+    // must not inflate every message it passes, nor every parent line of
+    // a commit made of them.
     std::iter::successors(Some(tip), |c| match store::get_object_stored(c) {
-        Some(s) if s.object_type == ObjectType::Commit => s.parents().and_then(|p| p.first().copied()),
+        Some(s) if s.object_type == ObjectType::Commit => s.parents_metered(1, &mut |_| Ok(())).ok().flatten().and_then(|p| p.first().copied()),
         _ => None,
     })
 }
@@ -444,7 +492,9 @@ mod tests {
                 met.push(at);
                 bytes += walk.read(&at).map_or(0, |(_, b)| b as u64);
             }
-            assert_eq!((walk.met(), walk.bytes()), (met.len(), bytes));
+            // The stored values read, and the parent lines of the commits.
+            assert_eq!(walk.met(), met.len());
+            assert!(bytes < walk.bytes() && walk.bytes() < bytes + 1_000, "{} for {bytes} stored", walk.bytes());
             met
         };
         assert_eq!(all(true), [tag, blob, absent, tip, left, right, root], "the diamond's root once");
@@ -459,6 +509,26 @@ mod tests {
             .count()
         };
         assert_eq!((from_tag(true), from_tag(false)), (5, 1), "a tag leads on where tags are followed");
+        // A commit's parent lines are work a charged walk reports as it
+        // reads them, and bytes a free one counts toward its bound.
+        let lines: String = (0..3_000).map(|_| format!("parent {}\n", store::oid_hex(&root))).collect();
+        let wide = store::put_object(ObjectType::Commit, format!("tree {}\n{lines}\nwide\n", store::oid_hex(&store::put_object(ObjectType::Tree, b""))).as_bytes());
+        let mut walk = Ancestors::stored([wide], false);
+        let (at, mut reported) = (walk.next().unwrap(), 0usize);
+        let stopped = walk.read_metered(&at, &mut |n| {
+            reported += n;
+            match reported > 50_000 {
+                true => Err("the meter".to_string()),
+                false => Ok(()),
+            }
+        });
+        assert_eq!(stopped, Err("the meter".to_string()), "stopped part-way through one commit's parents");
+        let mut walk = Ancestors::stored([wide], false);
+        let at = walk.next().unwrap();
+        let (_, stored) = walk.read(&at).unwrap();
+        assert!(walk.bytes() >= (stored + lines.len()) as u64, "{} counted for {} of lines", walk.bytes(), lines.len());
+        assert_eq!((walk.next(), walk.next()), (Some(root), None));
+
         // An asker that reads for itself queues what it found.
         let mut walk = Ancestors::stored([tip], false);
         assert_eq!(walk.next(), Some(tip));

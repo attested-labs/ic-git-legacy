@@ -217,7 +217,7 @@ impl<'a> Walk<'a> {
             // A commit's parents are read off its first lines and no
             // other type is inflated at all; the value's bytes are work
             // whatever its type, since it is read whole.
-            if let Some((_, bytes)) = walk.read(&oid) {
+            if let Some((_, bytes)) = walk.read_metered(&oid, work)? {
                 work(bytes)?;
             }
         }
