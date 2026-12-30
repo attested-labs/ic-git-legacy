@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Checks loader/index.html's verification core:
 //   - its unverifiableSubresource block is byte-identical to tools/verify.mjs's;
+//   - tools/verify.mjs defaults to the canisters, registry, endpoint and
+//     chain the core pins (Verifier.DEFAULTS);
 //   - run in node against mainnet (canister, Sepolia registry), it verifies the
 //     live sites, reads the registry through an EIP-1193 provider when one is
 //     on the right chain and falls back to the RPC when not, reads nothing
@@ -56,6 +58,23 @@ console.log('PASS  shared scanner block is identical to tools/verify.mjs');
   assert.ok(core, 'core/verifier.js hostOf pattern not found');
   assert.equal(cli, core, 'tools/verify.mjs hostOf differs from the core\'s');
   console.log('PASS  tools/verify.mjs recognises a serving host as the core does');
+}
+// Its defaults are the core's, written out in it (the tool is one file
+// with no dependency): the two canisters, the registry, the endpoint and
+// the chain, in its options and in the usage its header gives. Until
+// 2026-12 nothing held them to Verifier.DEFAULTS.
+{
+  const cli = read('./verify.mjs');
+  const D = new Function(read('../core/verifier.js') + '\nreturn Verifier.DEFAULTS;')();
+  const opts = /\nconst opts = \{\n([\s\S]*?)\n\};\n/.exec(cli);
+  assert.ok(opts, 'tools/verify.mjs: its options were not found');
+  const set = name => { const m = new RegExp('^  ' + name + ': "([^"]*)",', 'm').exec(opts[1]); assert.ok(m, 'tools/verify.mjs sets no default for --' + name); return m[1]; };
+  const used = name => { const m = new RegExp('^//     \\[--' + name + ' (\\S+)\\]', 'm').exec(cli); assert.ok(m, 'tools/verify.mjs: its usage names no --' + name); return m[1]; };
+  for (const [name, want] of [['canister', D.canister], ['git', D.git], ['registry', D.registry], ['rpc', D.rpc], ['chain', String(D.chainId)]]) {
+    assert.equal(set(name), want, 'tools/verify.mjs --' + name + ' defaults to ' + set(name) + ', the core to ' + want);
+    assert.equal(used(name), want, 'tools/verify.mjs: its usage gives --' + name + ' as ' + used(name) + ', the core has ' + want);
+  }
+  console.log('PASS  tools/verify.mjs defaults to the core\'s canisters, registry, endpoint and chain');
 }
 
 // The loader runs nowhere a canister is named in the host: every spelling

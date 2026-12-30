@@ -97,6 +97,7 @@ jobs:
       - name: Offline tests
         run: |
           node tools/certified-test.mjs
+          node tools/codec-test.mjs
           node tools/site-host-test.mjs
           node tools/core-releases-test.mjs
           node tools/cycles-watch-test.mjs

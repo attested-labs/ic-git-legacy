@@ -136,3 +136,38 @@
   asked.
   Nothing 1.6.0 took is refused, and check E accepts and refuses the
   same pages.
+
+1.8.0 c806f74ab7301fabe1f7788c57ad546c012d9c2f629101d9add4bf769703c079 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  The readers of the IC's answers know where their bytes end (review of
+  2026-12, medium). The CBOR and Candid readers indexed their buffer
+  bare: a read past the end gave undefined, which arithmetic made a
+  number of and a length an empty slice, so an answer cut short decoded
+  to something, and bytes after a complete value were never looked at.
+  Every read is now checked against the end, and each of these, which
+  1.7.0 took, is refused: a CBOR value or a Candid reply that ends
+  early; bytes after one; a string, array, map, vec, text or blob that
+  claims more than is left; a CBOR float or simple value other than
+  false, true, null and undefined (read as null before); a Candid opt
+  whose flag is neither 0 nor 1; a LEB128 number of more than 40 bytes,
+  and a count or a type index past 2^53; a certificate's /time that is
+  not one whole LEB128 number (C4). A Candid vec is refused by its count
+  when it claims more values than bytes are left, so a vec of null or
+  reserved, whose values fill no byte, is not read. A CBOR integer past
+  2^53 is a bigint, not a rounded number. Hash-tree lookup refuses a
+  node that is not the spec's where it walks one; verify and the
+  certified readers hash a tree first, which refused it already.
+  The registry's answer is read as tools/verify.mjs reads it: three ABI
+  words as hex after 0x, or nothing (no contract: no record). Anything
+  else -- no 0x, not hex, a word more, a bytes20 or a uint64 that
+  overflows its word -- is unread, where only the length was looked at:
+  verify fails R, judge() says unreadable, readSiteHost has no record to
+  hold a module to. The commit and hash are lower-cased. A chain id
+  (eth_chainId, a wallet's or the endpoint's) is hex after 0x or no
+  chain's.
+  Taken, where 1.7.0 refused: the Candid reader reads null, int, nat32,
+  int64 and reserved, and the empty principal (aaaaa-aa) is a principal.
+  The readers (principals, LEB128, Candid, CBOR, lookup) are one block,
+  between "=== codec ===" lines, which browser/index.html carries a copy
+  of (tools/sync-core.mjs writes it, as it now writes the scanner block
+  into tools/verify.mjs); no function a caller has changed. Check E
+  accepts and refuses the same pages as 1.7.0.

@@ -60,6 +60,14 @@
 //     [--host <one of the two>]                  read the site from this one only
 //     [--registry 0xa1362DAda583c56a395D305a8C7A458E0B62A209]
 //     [--rpc https://ethereum-sepolia-rpc.publicnode.com]
+//     [--chain 11155111]                         the chain the registry is on (Sepolia)
+//
+// The defaults are the core's (core/verifier.js DEFAULTS: canister, git,
+// registry, rpc, chainId), written out here so the tool stays one file
+// with no dependency; tools/loader-test.mjs fails when one differs. The
+// reference scan of check E is the core's too, between the two "shared"
+// lines below: `node tools/sync-core.mjs` writes it, so it is edited in
+// core/verifier.js and never here.
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -78,6 +86,7 @@ const opts = {
   host: null, // the one canister to read the site from; null: where ic-git's URL leads
   registry: "0xa1362DAda583c56a395D305a8C7A458E0B62A209",
   rpc: "https://ethereum-sepolia-rpc.publicnode.com",
+  chain: "11155111", // the chain the registry is on (core/verifier.js DEFAULTS.chainId): Sepolia
   contract: null,
   record: "auto",
 };
@@ -95,11 +104,15 @@ for (let i = 0; i < args.length; i++) {
 }
 const [repo, path] = positional;
 if (!repo || !path) {
-  console.error("usage: verify.mjs <repo> <path> [--contract 0x...] [--record auto|site|deploy] [--canister id] [--git id] [--host id] [--registry 0x...] [--rpc url]");
+  console.error("usage: verify.mjs <repo> <path> [--contract 0x...] [--record auto|site|deploy] [--canister id] [--git id] [--host id] [--registry 0x...] [--rpc url] [--chain id]");
   process.exit(2);
 }
 if (!["auto", "site", "deploy"].includes(opts.record)) {
   console.error(`--record must be auto, site, or deploy (got "${opts.record}")`);
+  process.exit(2);
+}
+if (!/^[1-9][0-9]{0,15}$/.test(opts.chain)) {
+  console.error(`--chain must be a chain id, in decimal (got "${opts.chain}")`);
   process.exit(2);
 }
 if (opts.host && opts.host !== opts.canister && opts.host !== opts.git) {
@@ -171,8 +184,9 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 // and a false accept reports "verified" over swappable code.
 
 // === shared: unverifiableSubresource ===
-// loader/index.html carries a byte-identical copy of this block
-// (tools/loader-test.mjs checks it); edit both or neither.
+// This block is the core's (core/verifier.js); tools/verify.mjs carries a
+// byte-identical copy, which `node tools/sync-core.mjs` writes and whose
+// --check fails when the two differ. Edits go to the core.
 const isWs = (c) => " \t\n\r\f".includes(c); // Rust is_ascii_whitespace
 
 // Where a tag name starting at `from` ends as the tokenizer reads it: at
@@ -644,6 +658,19 @@ const asked = opts.host || opts.canister;
 // root itself, `/site/<repo>/`, the one URL a site whose root is a single
 // file has (the canister answers an empty component with a miss).
 const sitePath = path.replace(/^\/+/, "");
+// The endpoint's chain first, as the core asks it (core/verifier.js
+// readRecord): a record read on another chain is no record, and an
+// endpoint that is misconfigured, or lies, could answer for the registry
+// from one. Until 2026-12 the tool never asked. An answer that is not a
+// chain id, as hex, is no chain's.
+{
+  const said = await rpc("eth_chainId", []);
+  const chain = typeof said === "string" && /^0x[0-9a-fA-F]+$/.test(said) ? parseInt(said, 16) : NaN;
+  if (chain !== Number(opts.chain)) {
+    console.error(`registry: ${shown(opts.rpc)} ${Number.isNaN(chain) ? `answered eth_chainId with ${shown(JSON.stringify(said)).slice(0, 120)}, which is no chain id` : `is on chain ${chain}`}, not on chain ${opts.chain}: no record is read through it`);
+    process.exit(1);
+  }
+}
 const siteUrl = `${gatewayOf(asked)}/site/${encodeURIComponent(repo)}/${sitePath.split("/").map(encodeURIComponent).join("/")}`;
 const [siteRet, deployRet, servedRes] = await Promise.all([
   rpc("eth_call", [{ to: opts.registry, data: encodeGet(keys.site) }, "latest"]),

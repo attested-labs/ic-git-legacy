@@ -19,6 +19,8 @@
 //     no file is written;
 //   - the RPC's answer not three words of hex, or words a bytes20 and a
 //     uint64 do not fill: no record, and git is never run;
+//   - the RPC endpoint on another chain than the registry's, or answering
+//     eth_chainId with no chain id: no record is read, and git is never run;
 //   - the served path a revision range (`<path>..<rev>`) or a pathspec
 //     (`*`), which `git show <commit>:<path>` reads as another object: the
 //     record names that object's output, and check D still fails;
@@ -82,7 +84,8 @@ git(named, 'add', '.');
 git(named, 'commit', '-qm', 'named');
 const N = git(named, 'rev-parse', 'HEAD').trim();
 
-// The preload: fetch answered from the case in VERIFY_CASE. An eth_call for
+// The preload: fetch answered from the case in VERIFY_CASE. eth_chainId
+// gets the case's chain, Sepolia's unless it gives one. An eth_call for
 // the "#site" key (its ABI data holds "#site" as hex) gets the case's
 // record, or its RPC error; any other key no record. A URL with an empty
 // path component is a miss, as the canister answers it (site.rs, served:
@@ -91,7 +94,8 @@ writeFileSync(join(dir, 'net.mjs'), `
 const c = JSON.parse(process.env.VERIFY_CASE);
 globalThis.fetch = async (url, init) => {
   if (init && init.method === 'POST') {
-    const { params } = JSON.parse(init.body);
+    const { method, params } = JSON.parse(init.body);
+    if (method === 'eth_chainId') return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'chain' in c ? c.chain : '0xaa36a7' }));
     const site = params[0].data.includes(Buffer.from('#site').toString('hex'));
     const answer = !site ? { result: '0x' + '0'.repeat(192) } : c.rpcError ? { error: c.rpcError } : { result: c.record };
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, ...answer }));
@@ -122,13 +126,13 @@ chmodSync(join(bin, 'git'), 0o755);
 
 let n = 0;
 // Runs verify.mjs on one case: { record, body, headers, from, say,
-// rpcError }, for the site's path (index.html unless given). Returns
-// { status, out, calls }: its exit status, what it printed, and each call
-// git got.
-function run(c, path = 'index.html') {
+// rpcError, chain }, for the site's path (index.html unless given), with
+// any further arguments. Returns { status, out, calls }: its exit status,
+// what it printed, and each call git got.
+function run(c, path = 'index.html', more = []) {
   const log = join(dir, `git-${++n}.log`);
   writeFileSync(log, '');
-  const r = spawnSync(process.execPath, ['--import', pathToFileURL(join(dir, 'net.mjs')).href, VERIFY, 'ic-git', path], {
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(join(dir, 'net.mjs')).href, VERIFY, 'ic-git', path, ...more], {
     env: { ...process.env, PATH: bin + ':' + process.env.PATH, REAL_GIT, VERIFY_CASE: JSON.stringify(c), GIT_LOG: log, GIT_FROM: c.from || sha1, GIT_SAY: c.say || '' },
     encoding: 'utf8',
   });
@@ -187,6 +191,22 @@ try {
       assert.match(r.out, /no record/, r.out);
       assert.equal(r.calls.length, 0, 'git ran: ' + JSON.stringify(r.calls));
     }
+  });
+  check('an RPC endpoint on another chain, or one that names none: no record is read through it, git never run', () => {
+    for (const [chain, want] of [['0x1', /is on chain 1, not on chain 11155111/], ['0xaa36a8', /is on chain 11155112, not/],
+      ['11155111', /which is no chain id/], [11155111, /which is no chain id/], ['0xaa36a7 ', /which is no chain id/], [null, /which is no chain id/], ['0x\x1b[2J', /which is no chain id/]]) {
+      const r = run({ ...honest, chain });
+      assert.equal(r.status, 1, r.out);
+      assert.match(r.out, want, r.out);
+      assert.doesNotMatch(r.out, /VERIFIED|PASS|registry: commit/, r.out);
+      assert.ok(!RAW.test(r.out), 'printed raw: ' + JSON.stringify(r.out));
+      assert.equal(r.calls.length, 0, 'git ran: ' + JSON.stringify(r.calls));
+    }
+    // The chain asked for is the one the endpoint must be on.
+    const other = run({ ...honest, chain: '0x1' }, 'index.html', ['--chain', '1']);
+    assert.equal(other.status, 0, other.out);
+    assert.match(other.out, /\nVERIFIED\n/, other.out);
+    assert.equal(run(honest, 'index.html', ['--chain', '0x1']).status, 2);
   });
   check('a served path that is a revision range: what git show prints for it is no file, check D fails', () => {
     const path = 'browser/index.html..' + E.slice(0, 12);
