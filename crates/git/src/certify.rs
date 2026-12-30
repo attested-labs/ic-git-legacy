@@ -394,6 +394,9 @@ struct State {
     pending: BTreeSet<(bool, String)>,
     /// The site a rebuild is part-way through.
     work: Option<Work>,
+    /// Per repo, what its entries were last made from (`made_from`):
+    /// a change that leaves it as it was makes nothing again.
+    made: BTreeMap<String, String>,
     /// In tests, a smaller cap.
     cap: usize,
     /// `CROSS_CAP`; in tests, a smaller one.
@@ -719,6 +722,14 @@ fn next_step(_chain: u64) {}
 pub fn site_changed(repo: &str) {
     // Its site host, if it has one, is copied to (site_hosts.rs).
     crate::site_hosts::changed(repo);
+    // A change that left the site as it was has nothing to make again: a
+    // push to a branch the site does not serve, a ballot that moved
+    // nothing. Until 2026-12 each took the site's every entry out of the
+    // tree and walked its bundle to put them back.
+    let from = made_from(repo);
+    if STATE.with(|s| s.borrow().made.get(repo) == Some(&from)) {
+        return;
+    }
     // A repo with no site, before and after, has nothing here: a push to
     // it recomputes nothing.
     if site_entries(repo) {
@@ -776,6 +787,7 @@ pub fn domains_taken(repo: &str, holder: &str, lost: &[String]) {
 /// would make. A site left with no entries at any domain, and none to
 /// make, has none here, as one that never had a domain.
 fn drop_hosts(s: &mut State, repo: &str, lost: &[String]) {
+    s.made.remove(repo);
     if let Some(w) = s.work.as_mut().filter(|w| w.repo == repo) {
         w.hosts.retain(|h| !lost.contains(h));
     }
@@ -875,6 +887,27 @@ fn domain_url(sub: &str) -> String {
     format!("/{sub}")
 }
 
+/// Everything a site's entries are made from, as text to compare: its
+/// config (the root and the domains), the commit it serves or why it
+/// serves none, whether a site host has its domains, and the caps. The
+/// objects under the commit are named by their content and cannot
+/// change. A site whose entries were made from the same has the same
+/// entries, so a change that leaves this as it was is not one
+/// (`site_changed`). Kept on the heap with the entries: after an upgrade
+/// there are neither, and the rebuild makes both.
+fn made_from(repo: &str) -> String {
+    let Some(cfg) = site::get_config(repo) else { return "no site".to_string() };
+    let serves = match site::served_commit(repo) {
+        Ok(commit) => crate::store::oid_hex(&commit),
+        Err(why) => format!("nothing: {why}"),
+    };
+    let (cap, cross_cap, domain_cap) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.cap, s.cross_cap, s.domain_cap)
+    });
+    format!("{} {serves} hosted={} caps={cap},{cross_cap},{domain_cap}", serde_json::to_string(&cfg).unwrap_or_default(), site::hosted(repo))
+}
+
 /// Whether the site had entries or is a site now. Its pages are certified
 /// as far as the message's budget goes (`Meter::change`), and the rest in
 /// the steps a rebuild takes (`step`), with no entry until then
@@ -885,10 +918,13 @@ fn domain_url(sub: &str) -> String {
 /// (`BODY_CACHE`), took that message past its instructions, and the trap
 /// undid the push's ref with it, every time (an audit low).
 fn site_entries(repo: &str) -> bool {
+    let from = made_from(repo);
     let (entries, more) = STATE.with(|s| {
         let s = &mut *s.borrow_mut();
         let had = clear(s, repo);
         let (has, work) = begin(s, repo);
+        // Made, or being made in the steps that follow, from this.
+        s.made.insert(repo.to_string(), from);
         let mut more = false;
         if let Some(mut work) = work {
             if advance(s, &mut work, &Meter::change()) {
@@ -915,6 +951,7 @@ fn site_entries(repo: &str) -> bool {
 /// domains' entries, and its place in a rebuild. Whether it had any.
 fn clear(s: &mut State, repo: &str) -> bool {
     let wild = HttpCertificationPath::wildcard(format!("/site/{repo}"));
+    s.made.remove(repo);
     s.pending.remove(&(false, repo.to_string()));
     s.pending.remove(&(true, repo.to_string()));
     if s.work.as_ref().is_some_and(|w| w.repo == repo) {
@@ -1763,6 +1800,45 @@ mod tests {
             assert!(served_at_domain_as_certified("hosted", domain, "GET", ""), "{domain}");
         }
         site::set_domains("hosted", vec![], vec![]).unwrap();
+    }
+
+    /// A change that leaves a site as it was makes nothing again: a push
+    /// to a branch it does not serve reads no object and leaves the
+    /// tree as it is. A push to the branch it serves, and a change of
+    /// its root, are changes, and are certified as before.
+    #[test]
+    fn a_change_that_leaves_a_site_as_it_was_makes_nothing_again() {
+        store::create_repo("same").unwrap();
+        crate::mirror::ungated_for_tests("same");
+        let first = site("same", b"<h1>one</h1>");
+        rebuild();
+        site::set_config("same", String::new()).unwrap();
+        assert!(served_as_certified("/site/same/index.html"));
+        let (certified, read) = (root(), store::loaded_for_tests());
+        store::set_ref("same", "refs/heads/topic", first).unwrap();
+        site::advance("same");
+        site::advance("same");
+        assert_eq!((root(), store::loaded_for_tests()), (certified, read), "nothing made, nothing read");
+
+        site("same", b"<h1>two</h1>");
+        site::advance("same");
+        let two = root();
+        assert_ne!(two, certified, "the served branch moved");
+        assert!(served_as_certified("/site/same/index.html"));
+        site::set_config("same", "docs".into()).unwrap();
+        assert_ne!(root(), two, "the root changed");
+        assert!(served_as_certified("/site/same/a.txt"));
+        // A rebuild forgets what the entries were made from with the
+        // entries, and makes both.
+        rebuild();
+        assert!(served_as_certified("/site/same/a.txt"));
+        let (certified, read) = (root(), store::loaded_for_tests());
+        site::advance("same");
+        site::advance("same");
+        assert!(store::loaded_for_tests() >= read);
+        let read = store::loaded_for_tests();
+        site::advance("same");
+        assert_eq!((root(), store::loaded_for_tests()), (certified, read));
     }
 
     #[test]
