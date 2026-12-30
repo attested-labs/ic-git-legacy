@@ -169,6 +169,16 @@ Code lives in crates/compiler/src: compile.rs (R0), lang.rs (R1/R2/R3);
 crates/authority/src/deploy.rs (deploy path); crates/authority/src/fleet.rs
 (R4).
 
+Where the ladder's own canister methods are: from 2026-12 the methods
+named below (compile_wat, compile_lang and the rest, measure_compile, the
+compile jobs, compile_module and the link calls, the worker fleet, run_wasm
+and run_wat) are in an authority built with the `bench` cargo feature only
+(canisters/authority/src/bench.rs; candid in canisters/authority/bench.did).
+A release is built without it, so the canister that holds the keys carries
+neither them nor the R6 interpreter (wasmi); tools/e2e-local.sh builds with
+it. The deploy path is in every build: it calls the compiler itself
+(compile.rs, lang.rs), not these methods.
+
 R0 -- wat2wasm on-chain. DONE.
 compile_wat(text) -> wasm via the pure-Rust `wat` crate, plus a wasmparser
 validation pass (compile_wat_checked) so type-invalid modules are rejected
@@ -440,8 +450,8 @@ interpreted compile time -- we would be first to measure both.
    architecture (interpreter as canister code, guest as data) is size-feasible.
 3. Feed a program through it and measure interpretation cost. DONE for a
    synthetic guest (the run_wat method: compile WAT via R0, then interpret via
-   wasmi, all on-chain). Still PENDING for a real Rust compile, which needs
-   rustc.wasm from step 1.
+   wasmi, all on-chain; in a `bench` build only, see "The ladder" above).
+   Still PENDING for a real Rust compile, which needs rustc.wasm from step 1.
 4. Make wasmi pausable/resumable across update calls for real crates. NOT DONE.
 
 #### Spike results (MEASURED, this repo)

@@ -18,6 +18,7 @@ pub mod evm;
 // real poll's types unused in those builds only.
 #[cfg_attr(all(feature = "testing", not(test)), allow(dead_code))]
 pub mod feed;
+#[cfg(feature = "bench")]
 pub mod fleet;
 pub mod for_git;
 pub mod funding;

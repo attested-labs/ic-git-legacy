@@ -173,7 +173,10 @@ section "build"
 # The site host module first: the git canister carries it (crates/git/
 # build.rs, docs/LARGE_SITES.md, section 1).
 (cd "$ROOT" && ./tools/build-site-host.sh)
-(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister)
+# The authority with its `bench` feature: the build spike's bench
+# (canisters/authority/src/bench.rs), which a release is built without and
+# "operator guard" and "ingress filter" below call.
+(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister --features authority_canister/bench)
 REL=$ROOT/target/wasm32-unknown-unknown/release
 # A second build of the git canister: the same code, carrying another site
 # host module (the same wasm gzipped at another level, so another hash),
@@ -185,7 +188,9 @@ gzip -1 -n -c "$REL/site_canister.wasm" >"$WORK/site_host_variant.wasm.gz"
 cp "$REL/git_canister.wasm" "$WORK/git_canister_variant.wasm"
 GITC_VARIANT=$WORK/git_canister_variant.wasm
 AUTH_WASM=$REL/authority_canister.wasm
-AUTH_DID=$ROOT/canisters/authority/authority.did
+# Its candid is authority.did with the bench's methods (bench.did) added.
+AUTH_DID=$WORK/authority-bench.did
+"$ROOT/tools/bench-did.sh" >"$AUTH_DID"
 GITC_WASM=$WORK/git_canister.wasm
 GITC_DID=$ROOT/canisters/git/git.did
 # What only the git canister answers: the rest a call for either reaches
@@ -615,6 +620,7 @@ expect "no call moves a ref by hand, an operator's included" "$(ic "$OP" set_ref
 expect "  ...nor writes an object" "$(ic "$OP" put_object '("blob", blob "x")')" 'takes no such call|has no update method'
 # The build spike's bench compiles, links and runs what the caller sends,
 # on the canister's cycles with no one charged: updates and queries alike.
+# Only a build with the `bench` feature has it, as this run's is.
 expect "tenant: run_wat refused" "$(ic "$TEN" run_wat '("(module (func (export \"_start\") (loop br 0)))")')" 'is not an operator'
 expect "tenant: measure_compile refused" "$(ic "$TEN" measure_compile '(4294967295 : nat32)')" 'is not an operator'
 expect "tenant: compile_job_start refused" "$(ic "$TEN" compile_job_start '("fn f() = 1;")')" 'is not an operator'

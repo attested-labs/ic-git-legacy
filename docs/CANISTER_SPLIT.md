@@ -158,6 +158,13 @@ input, which makes it the natural place for K-of-N adversarial
 verification (ROADMAP.md, "Fault tolerance for the fan-out"). It holds no
 keys, so it is the least urgent cut.
 
+Until that cut the compiler is linked into the authority. From 2026-12 a
+release carries only what the deploy path calls (`compile.rs`, `lang.rs`):
+`fleet.rs`, `interp.rs` (wasmi) and the build spike's own methods are in a
+build with the authority's `bench` cargo feature alone
+(canisters/authority/src/bench.rs), which tools/e2e-local.sh makes and no
+release is.
+
 ## 4. The interface, and why it is the real prize
 
 Before phase 1, `evm.rs` reached back into git state in exactly two places
@@ -1049,7 +1056,8 @@ The two canisters:
         checks `can_admin` (`set_site` too: the authority decides and
         sends the site config across), membership and ballots, accounts,
         app canisters, the signers, names, the feed, the queue and its
-        statuses, and the compile endpoints until the compiler canister.
+        statuses, and the compile endpoints until the compiler canister
+        (from 2026-12 in a build with the `bench` feature only).
       - **Clients:** nothing on umobs forwards to the git canister.
         Clients change (step 14).
     - **The reproducible build.** It produces both modules. The recipe in

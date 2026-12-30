@@ -44,21 +44,43 @@ pub const RULES: &[(&str, Rule)] = &[
     ("gas_float_refresh", Operator),
     ("gas_refill_now", Operator),
     ("gas_credit_surplus", Operator),
+    // The build spike's bench (canisters/authority/src/bench.rs): in a
+    // build with the `bench` feature only, so a release has neither the
+    // methods nor their rules.
+    #[cfg(feature = "bench")]
     ("compile_wat", Operator),
+    #[cfg(feature = "bench")]
     ("compile_wat_info", Operator),
+    #[cfg(feature = "bench")]
     ("compile_lang", Operator),
+    #[cfg(feature = "bench")]
     ("compile_lang_info", Operator),
+    #[cfg(feature = "bench")]
     ("compile_lang_metered", Operator),
+    #[cfg(feature = "bench")]
     ("measure_compile", Operator),
+    #[cfg(feature = "bench")]
     ("compile_job_start", Operator),
+    #[cfg(feature = "bench")]
     ("compile_job_step", Operator),
+    #[cfg(feature = "bench")]
     ("compile_job_take", Operator),
+    #[cfg(feature = "bench")]
     ("compile_module", Operator),
+    #[cfg(feature = "bench")]
     ("link_module_objects", Operator),
+    #[cfg(feature = "bench")]
     ("compile_and_link_info", Operator),
+    #[cfg(feature = "bench")]
     ("set_compiler_workers", Operator),
+    #[cfg(feature = "bench")]
     ("compile_distributed", Operator),
+    #[cfg(feature = "bench")]
     ("compile_distributed_info", Operator),
+    #[cfg(feature = "bench")]
+    ("run_wasm", Operator),
+    #[cfg(feature = "bench")]
+    ("run_wat", Operator),
     ("evm_set_config", Operator),
     ("evm_set_fee_bounds", Operator),
     ("evm_set_fee_fallback", Operator),
@@ -77,8 +99,6 @@ pub const RULES: &[(&str, Rule)] = &[
     ("sol_balance", Operator),
     ("sol_send", Operator),
     ("sol_signature_status", Operator),
-    ("run_wasm", Operator),
-    ("run_wat", Operator),
     // Tenants, each taken only from a caller it could be for (`standing`).
     // On a repo, named first: its owner, a member, or the one it is
     // offered to. The rest by the method: an account that covers the new
@@ -150,6 +170,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("get_account", READ),
     ("get_repo_info", READ),
     ("get_pricing", READ),
+    #[cfg(feature = "bench")]
     ("get_compiler_workers", READ),
     ("get_deploy_config", READ),
     ("get_deploy_status", READ),
