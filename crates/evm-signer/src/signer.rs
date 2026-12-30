@@ -604,25 +604,59 @@ impl Signer {
                 "no EVM RPC preset for chain id {chain_id}; provide rpc_urls"
             ));
         }
+        // Set on its own, kept across a change of RPC or chain.
+        let (fee_fallback, fee_bounds) = self.kept_fees();
         let cfg = EvmConfig {
             evm_rpc,
             key_name,
             chain_id,
             rpc_urls,
-            // Set on its own, kept across a change of RPC or chain.
-            fee_fallback: self.get_config().and_then(|c| c.fee_fallback),
-            fee_bounds: self.get_config().and_then(|c| c.fee_bounds),
+            fee_fallback,
+            fee_bounds,
         };
         set_json(self.host, CONFIG_KEY, &cfg);
         Ok(())
     }
 
-    pub fn get_config(&self) -> Option<EvmConfig> {
-        get_json(self.host, CONFIG_KEY)
+    /// The fee fallback and the fee bounds of the stored config, which
+    /// `set_config` keeps. From a config that does not decode as a whole
+    /// they are read each alone, and each that reads is kept: `set_config`
+    /// is how the operators replace such a config, and until 2026-12 it
+    /// then wrote one without them, the ceiling on what a send may be
+    /// signed at included, and said nothing.
+    fn kept_fees(&self) -> (Option<FeeFallback>, Option<FeeBounds>) {
+        match self.stored_config() {
+            Ok(cfg) => cfg.map_or((None, None), |c| (c.fee_fallback, c.fee_bounds)),
+            Err(_) => {
+                let whole: serde_json::Value = get_json(self.host, CONFIG_KEY).unwrap_or_default();
+                let part = |name: &str| whole.get(name).cloned();
+                (
+                    part("fee_fallback").and_then(|v| serde_json::from_value(v).ok()),
+                    part("fee_bounds").and_then(|v| serde_json::from_value(v).ok()),
+                )
+            }
+        }
     }
 
+    /// The config as stored, telling none set from one that does not
+    /// decode.
+    fn stored_config(&self) -> Result<Option<EvmConfig>, String> {
+        try_get_json(self.host, CONFIG_KEY)
+    }
+
+    pub fn get_config(&self) -> Option<EvmConfig> {
+        self.stored_config().ok().flatten()
+    }
+
+    /// The config, or why nothing is sent: none is set, or the stored one
+    /// does not decode. The second is said as what it is: "no EVM config"
+    /// sent the operators to set one, over fee bounds they had set.
     fn require_config(&self) -> Result<EvmConfig, String> {
-        self.get_config().ok_or_else(|| "no EVM config; call evm_set_config first".into())
+        match self.stored_config() {
+            Ok(Some(cfg)) => Ok(cfg),
+            Ok(None) => Err("no EVM config; call evm_set_config first".into()),
+            Err(e) => Err(format!("the EVM config does not read ({e}); evm_set_config writes it again, keeping the fee fallback and bounds it can read")),
+        }
     }
 }
 
@@ -1446,7 +1480,7 @@ impl Signer {
                 max_fee,
                 at_ns: self.host.now_ns(),
             });
-            let margin = self.unit_cost(cfg.chain_id, max_fee)
+            let margin = self.unit_cost(cfg.chain_id, max_fee)?
                 .saturating_mul(self.owner.float_txs().margin.unwrap_or(0) as u128);
             let need = self.gas.hold_amount(gas_limit, max_fee);
             let payer_short = self.gas.available(&ledger, &who)? < need;
@@ -3172,6 +3206,32 @@ mod tests {
         assert_eq!(S.history(Some("many-a")).len(), MAX_LOG);
         assert!(get_json::<String>(&TestHost, &tx_key("0xaa0000")).is_none(), "a dropped record's hash is filed no longer");
         assert_eq!(get_json::<String>(&TestHost, &tx_key("0xAA0003")).as_deref(), Some("many-a"));
+    }
+
+    /// A stored config that does not decode is said to be that, not "no
+    /// config", and setting it again keeps the fee fallback and bounds
+    /// that still read.
+    #[test]
+    fn a_config_that_does_not_decode_keeps_its_fee_bounds_when_set_again() {
+        let bounds = FeeBounds { tip_floor_wei: 1_000_000, max_fee_gwei: 500, max_tip_gwei: 50 };
+        // As a build that renamed a field would leave it: no chain_id.
+        let stored = serde_json::json!({ "evm_rpc": "aaaaa-aa", "key_name": "key", "chain": 1, "fee_fallback": { "max_fee_gwei": "many" }, "fee_bounds": bounds });
+        TestHost.set(CONFIG_KEY, serde_json::to_vec(&stored).unwrap());
+        assert!(S.get_config().is_none());
+        let e = S.require_config().unwrap_err();
+        assert!(e.contains("does not read") && !e.contains("no EVM config"), "{e}");
+        assert!(S.set_fee_bounds(None).is_err(), "nothing is written over it by a setter of one field");
+
+        S.set_config("aaaaa-aa".into(), "key".into(), 11155111, vec![]).unwrap();
+        let cfg = S.require_config().unwrap();
+        assert_eq!(cfg.fee_bounds, Some(bounds), "the bounds that read are kept");
+        assert_eq!(cfg.fee_fallback, None, "a fallback that does not read is not");
+
+        // One that is no JSON at all can still be replaced.
+        TestHost.set(CONFIG_KEY, b"not a config".to_vec());
+        S.set_config("aaaaa-aa".into(), "key".into(), 11155111, vec![]).unwrap();
+        assert_eq!(S.require_config().unwrap().fee_bounds, None);
+        TestHost.remove(CONFIG_KEY);
     }
 
     /// A payer whose balance pays for a transaction at no fee it could be
