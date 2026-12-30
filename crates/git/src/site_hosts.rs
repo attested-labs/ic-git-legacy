@@ -113,6 +113,25 @@ fn save(repo: &str, h: &SiteHost) {
 
 fn forget(repo: &str) {
     crate::kv::remove(&format!("{PREFIX}{repo}"));
+    set_unsure(repo, false);
+}
+
+/// `sitehost-unsure:<repo>`: the answer to a copy's last call, the one
+/// that names the commit the host serves, was lost (`finish`), so it
+/// serves that commit or the one on its record, and which is not known
+/// until a copy ends or it is cleared.
+const UNSURE: &str = "sitehost-unsure:";
+
+fn unsure(repo: &str) -> bool {
+    crate::kv::get_bytes(&format!("{UNSURE}{repo}")).is_some()
+}
+
+fn set_unsure(repo: &str, unsure: bool) {
+    let key = format!("{UNSURE}{repo}");
+    match unsure {
+        true => crate::kv::set_bytes(&key, Vec::new()),
+        false => crate::kv::remove(&key),
+    }
 }
 
 /// Every site host, by repo: what the authority tops up.
@@ -909,6 +928,7 @@ async fn begin<H: Host>(repo: &str, host: &H) -> Result<Option<Plan>, Failed> {
                 return Ok(None);
             }
             host.clear().await.map_err(Failed::Call)?.map_err(|e| refused(repo, e))?;
+            set_unsure(repo, false);
             if let Some(mut h) = get(repo) {
                 h.commit = None;
                 h.manifest = Some(cleared());
@@ -924,6 +944,17 @@ async fn begin<H: Host>(repo: &str, host: &H) -> Result<Option<Plan>, Failed> {
     let Some(mut h) = get(repo) else { return Ok(None) };
     if h.commit.as_deref() == Some(commit.as_str()) && h.manifest.as_deref() == Some(hex::encode(manifest).as_str()) && h.error.is_none() {
         return Ok(None);
+    }
+    // Before anything that can make the copy wait: a host that may serve
+    // a commit the voters do not approve serves nothing first.
+    if may_serve_unapproved(repo, &h) {
+        host.clear().await.map_err(Failed::Call)?.map_err(|e| refused(repo, e))?;
+        set_unsure(repo, false);
+        let Some(mut now) = get(repo) else { return Ok(None) };
+        now.commit = None;
+        now.manifest = Some(cleared());
+        save(repo, &now);
+        h = now;
     }
     if let Err(e) = count_copy(repo) {
         h.error = Some(e.clone());
@@ -951,6 +982,22 @@ async fn begin<H: Host>(repo: &str, host: &H) -> Result<Option<Plan>, Failed> {
         lacking.extend(ask.iter().filter(|(oid, _)| lacks.contains(oid)).cloned());
     }
     Ok(Some(Plan { commit, manifest, lacking, sent_blobs: 0, sent_bytes: 0, instructions: 0 }))
+}
+
+/// Whether the host of a repo that requires votes may be serving a
+/// commit they do not approve now: the one on its record is out of the
+/// approved set (its approval withdrawn, and the site back at an older
+/// approved commit, or on to a newer), or it may serve another than its
+/// record's (`unsure`), whichever that is. The copy that replaces it can wait, for its owner to
+/// pay (`pay`), for the next day (`count_copy`), for the steps of a large
+/// site, and until 2026-12 the host served the withdrawn commit all that
+/// while, at the site's domains, where this canister had stopped at
+/// once. It is cleared first: it serves nothing until the copy ends, and
+/// is sent the site whole, at its owner's cost. A move from one approved
+/// commit to another clears nothing.
+fn may_serve_unapproved(repo: &str, h: &SiteHost) -> bool {
+    let Some(approved) = crate::mirror::approved(repo) else { return false };
+    unsure(repo) || h.commit.as_ref().is_some_and(|hex| !store::parse_oid(hex).is_ok_and(|c| approved.contains(&c)))
 }
 
 /// A step of blobs: the next the host lacks, up to `COPY_STEP` bytes of
@@ -1017,7 +1064,16 @@ async fn finish<H: Host>(repo: &str, host: &H, plan: Plan, start: u64) -> Result
     host.stage(Stage { reset: first, pages: batch }).await.map_err(call)?.map_err(|e| refused(repo, e))?;
     sent(repo, bytes as u64);
     let c = Commit { repo: repo.to_string(), commit: commit.clone(), pages: pages.len() as u32, manifest: ByteBuf::from(manifest.to_vec()) };
-    host.commit(c).await.map_err(call)?.map_err(|e| refused(repo, e))?;
+    let committed = match host.commit(c).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            // It may serve this commit now, or the one before.
+            set_unsure(repo, true);
+            return Err(call(e));
+        }
+    };
+    committed.map_err(|e| refused(repo, e))?;
+    set_unsure(repo, false);
     if let Some(mut h) = get(repo) {
         h.commit = Some(commit);
         h.manifest = Some(hex::encode(manifest));
@@ -1138,6 +1194,8 @@ mod tests {
     struct Local {
         asked: RefCell<Vec<&'static str>>,
         fail_puts: Cell<u32>,
+        /// The next commit is made, and its answer lost.
+        lose_commit: Cell<bool>,
     }
 
     impl Host for Local {
@@ -1159,7 +1217,14 @@ mod tests {
         }
         fn commit<'a>(&'a self, c: Commit) -> Fut<'a, Result<bool, String>> {
             self.asked.borrow_mut().push("commit");
-            Box::pin(async move { Ok(site_canister::commit_staged(Principal::anonymous(), c)) })
+            let lost = self.lose_commit.replace(false);
+            Box::pin(async move {
+                let made = site_canister::commit_staged(Principal::anonymous(), c);
+                match lost {
+                    true => Err("the answer was lost".to_string()),
+                    false => Ok(made),
+                }
+            })
         }
         fn clear<'a>(&'a self) -> Fut<'a, Result<(), String>> {
             self.asked.borrow_mut().push("clear");
@@ -1293,6 +1358,99 @@ mod tests {
         block_on(sync("gov", &host)).unwrap();
         assert_eq!(get("/").body, b"<h1>hi</h1>");
         assert_eq!(get_host("gov").sent_blobs, 4);
+    }
+
+    /// The audit's medium: an approval withdrawn with another commit
+    /// approved leaves the site with a commit to serve, so its host was
+    /// not cleared but copied to, and a copy waits: for its owner to pay,
+    /// for the next day. The host served the withdrawn commit meanwhile.
+    /// It serves nothing from the first try on, and the site whole once
+    /// the copy is paid for. A move between approved commits clears
+    /// nothing.
+    #[test]
+    fn a_host_serves_no_commit_whose_approval_was_withdrawn_while_its_copy_waits() {
+        let till = Till::open();
+        store::create_repo("gov2").unwrap();
+        crate::site::set_config("gov2", "dist".into()).unwrap();
+        let mut seq = 0;
+        let mut approve = |cs: &[&store::Oid]| {
+            seq += 1;
+            let keys = cs.iter().map(|c| crate::mirror::commit_key(c.as_slice())).collect();
+            assert!(crate::mirror::set_approved("gov2", seq, Some(keys)));
+            crate::site::advance("gov2");
+        };
+        let c1 = site("gov2", b"one");
+        approve(&[&c1]);
+        record_for_tests("gov2", Principal::anonymous());
+        let host = Local::default();
+        block_on(sync("gov2", &host)).unwrap();
+        let live = || site_canister::status_now().commit;
+        let get = |url: &str| site_canister::serve::http_request(url, "GET", None);
+        assert_eq!(live(), Some(store::oid_hex(&c1)));
+
+        // On to a second approved commit: copied, with no clear, and the
+        // first served until the second is.
+        let c2 = site("gov2", b"two");
+        approve(&[&c1, &c2]);
+        host.asked.borrow_mut().clear();
+        block_on(sync("gov2", &host)).unwrap();
+        assert!(!host.asked.borrow().contains(&"clear"), "{:?}", host.asked.borrow());
+        assert_eq!(live(), Some(store::oid_hex(&c2)));
+
+        // The second's approval withdrawn, and a third approved: the site
+        // serves the third here. Its owner does not pay for the copy.
+        let c3 = site("gov2", b"three");
+        approve(&[&c1, &c3]);
+        assert_eq!(crate::site::served_commit("gov2"), Ok(c3));
+        till.refuse.set(true);
+        host.asked.borrow_mut().clear();
+        let e = block_on(sync("gov2", &host)).unwrap_err();
+        assert!(matches!(e, Failed::Unpaid(_)), "{e:?}");
+        assert_eq!(host.asked.borrow().first(), Some(&"clear"), "{:?}", host.asked.borrow());
+        assert_eq!(live(), None, "the withdrawn commit is not served while the copy waits");
+        assert_eq!(get("/").status_code, 404);
+        assert_eq!(get_host("gov2").commit, None);
+        // Tried again unpaid: cleared once, not each time.
+        host.asked.borrow_mut().clear();
+        assert!(block_on(sync("gov2", &host)).is_err());
+        assert!(!host.asked.borrow().contains(&"clear"), "{:?}", host.asked.borrow());
+        // Paid: the third, whole.
+        till.refuse.set(false);
+        block_on(sync("gov2", &host)).unwrap();
+        assert_eq!(live(), Some(store::oid_hex(&c3)));
+        assert_eq!(get("/app.js").body, b"three");
+
+        // Withdrawn on the day's last copy, a fifth approved: the count
+        // makes the copy wait, and the host serves nothing meanwhile.
+        let mut m = meter("gov2");
+        m.copies = COPIES_PER_DAY;
+        save_meter("gov2", &m);
+        let c5 = site("gov2", b"five");
+        approve(&[&c1, &c5]);
+        let e = block_on(sync("gov2", &host)).unwrap_err();
+        assert!(matches!(e, Failed::Later(_)), "{e:?}");
+        assert_eq!(live(), None);
+        save_meter("gov2", &Meter::default());
+        block_on(sync("gov2", &host)).unwrap();
+        assert_eq!(live(), Some(store::oid_hex(&c5)));
+
+        // The answer to a copy's last call lost: the host serves the
+        // commit it was sent, and its record names the one before, which
+        // stays approved. The one it serves withdrawn, it is cleared all
+        // the same.
+        let c6 = site("gov2", b"six");
+        approve(&[&c5, &c6]);
+        host.lose_commit.set(true);
+        let e = block_on(sync("gov2", &host)).unwrap_err();
+        assert!(matches!(e, Failed::Call(_)), "{e:?}");
+        assert_eq!((live(), get_host("gov2").commit), (Some(store::oid_hex(&c6)), Some(store::oid_hex(&c5))));
+        let c7 = site("gov2", b"seven");
+        approve(&[&c5, &c7]);
+        till.refuse.set(true);
+        host.asked.borrow_mut().clear();
+        assert!(block_on(sync("gov2", &host)).is_err());
+        assert_eq!(host.asked.borrow().first(), Some(&"clear"), "{:?}", host.asked.borrow());
+        assert_eq!(live(), None);
     }
 
     fn get_host(repo: &str) -> SiteHost {
