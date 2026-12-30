@@ -9,14 +9,13 @@
 //! is served to git as it is stored, and one a client sent may inflate here
 //! and not in git (`sound_zlib`).
 
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use ic_stable_structures::StableBTreeMap;
 use sha1::Digest;
 use sha2::Sha256;
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::ops::Bound;
 
 use crate::kv::page;
@@ -111,22 +110,6 @@ fn canonical_header(object_type: ObjectType, len: usize) -> String {
     format!("{} {len}\0", object_type.as_str())
 }
 
-/// The oid of an object: SHA-1 of its canonical form, computed with
-/// collision detection (the SHAttered attack and its kin). A pushed object
-/// is hashed by `oid_of_metered`, which refuses one; an object this side
-/// builds itself is never one, and a detected collision there traps, so
-/// the message's writes are undone rather than an object kept under an id
-/// another can share.
-fn compute_oid(object_type: ObjectType, content: &[u8]) -> Oid {
-    let mut hasher = sha1_checked::Sha1::new();
-    sha1_checked::Digest::update(&mut hasher, canonical_header(object_type, content.len()).as_bytes());
-    sha1_checked::Digest::update(&mut hasher, content);
-    match checked_oid(hasher) {
-        Ok(oid) => oid,
-        Err(e) => panic!("{e}"),
-    }
-}
-
 /// The hasher's oid, or why there is none: a detected collision attack.
 fn checked_oid(hasher: sha1_checked::Sha1) -> Result<Oid, String> {
     let r = hasher.try_finalize();
@@ -138,7 +121,7 @@ fn checked_oid(hasher: sha1_checked::Sha1) -> Result<Oid, String> {
 
 /// Store a git object. Returns the oid (SHA-1 of the canonical form).
 pub fn put_object(object_type: ObjectType, content: &[u8]) -> Oid {
-    let oid = compute_oid(object_type, content);
+    let oid = oid_of(object_type, content);
     // contains_key is a keys-only probe; on a duplicate it skips the deflate,
     // which dominates the cost of the extra traversal on the miss path.
     if !has_object(&oid) {
@@ -151,10 +134,13 @@ pub fn put_object(object_type: ObjectType, content: &[u8]) -> Oid {
 // before it stores it (pack::prepare): the oid, the value the store keeps
 // under it, and the write.
 //
-// The metered forms do the same work a chunk at a time, and call `work`
-// with each chunk's bytes, stopping at its first `Err`: a pack's read
-// stops wherever its payer's cover, or the message, runs out
+// The metered forms do the work a chunk at a time, and call `work` with
+// each chunk's bytes, stopping at its first `Err`: a pack's read stops
+// wherever its payer's cover, or the message, runs out
 // (pack::prepare_metered), and never traps for want of instructions.
+// Each reader and writer here is written once, as its metered form; the
+// form with no meter is that one under a meter that stops nothing
+// (`unmetered`), so the two cannot come to read a value differently.
 
 /// The most bytes of work between two calls of a metered form's `work`:
 /// a read may go past its payer's cover by the work since its last check
@@ -211,7 +197,14 @@ impl<'a> Prefix<'a> {
 /// What a metered form reports its work to.
 pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
 
-/// `oid_of`, metered.
+/// The meter that stops nothing: what a form with no meter hands the
+/// metered one.
+fn unmetered(_: usize) -> Result<(), String> {
+    Ok(())
+}
+
+/// `oid_of`, metered: a collision attack detected in the hash is an
+/// `Err`, as `work` stopping the read is.
 pub fn oid_of_metered(object_type: ObjectType, content: &[u8], work: &mut Work) -> Result<Oid, String> {
     let mut hasher = sha1_checked::Sha1::new();
     sha1_checked::Digest::update(&mut hasher, canonical_header(object_type, content.len()).as_bytes());
@@ -222,7 +215,7 @@ pub fn oid_of_metered(object_type: ObjectType, content: &[u8], work: &mut Work) 
     checked_oid(hasher)
 }
 
-/// `stored_value`, metered, with what it has deflated so far in `storing`
+/// `stored_value`, metered: the same bytes, whatever the chunks. With what it has deflated so far in `storing`
 /// at each chunk: what the value will be is checked as it grows, not
 /// guessed before (a delta's object of a megabyte may deflate to a few
 /// kilobytes, or not at all).
@@ -239,6 +232,8 @@ pub fn stored_value_fast_metered(object_type: ObjectType, content: &[u8], work: 
     stored_value_metered_at(object_type, content, Compression::fast(), work, &std::cell::Cell::new(0))
 }
 
+/// The one deflate of a stored value: every form of `stored_value` is
+/// this, at its level and under its meter.
 fn stored_value_metered_at(object_type: ObjectType, content: &[u8], level: Compression, work: &mut Work, storing: &std::cell::Cell<u64>) -> Result<Vec<u8>, String> {
     let mut value = Vec::with_capacity(5 + content.len() / 2);
     value.push(object_type as u8);
@@ -301,22 +296,32 @@ fn inflate_with(d: &mut flate2::Decompress, zlib: &[u8], most: u64, work: &mut W
     Ok((out, d.total_in() as usize))
 }
 
-/// `parse_stored`, metered.
+/// (type, content) of a value made by `stored_value`, metered
+/// (`inflate_metered`): the value is read where it lies, with no copy of
+/// its stream made to read it from.
 pub fn parse_stored_metered(value: &[u8], work: &mut Work) -> Result<(ObjectType, Vec<u8>), String> {
-    let stored = stored_object(value.to_vec());
-    let (content, _) = inflate_metered(stored.zlib(), stored.size as u64, work)?;
-    Ok((stored.object_type, content))
+    let (object_type, size) = stored_header(value);
+    let (content, _) = inflate_metered(&value[5..], size as u64, work)?;
+    Ok((object_type, content))
 }
 
 /// `get_object_parsed`, metered: `None` for an object the store has not.
 pub fn get_object_parsed_metered(oid: &Oid, work: &mut Work) -> Option<Result<(ObjectType, Vec<u8>), String>> {
     let stored = get_object_stored(oid)?;
-    Some(inflate_metered(stored.zlib(), stored.size as u64, work).map(|(content, _)| (stored.object_type, content)))
+    Some(stored.content_metered(work).map(|content| (stored.object_type, content)))
 }
 
-/// The oid of an object: SHA-1 of its canonical form.
+/// The oid of an object: SHA-1 of its canonical form, computed with
+/// collision detection (the SHAttered attack and its kin). A pushed object
+/// is hashed by `oid_of_metered`, which refuses one; an object this side
+/// builds itself is never one, and a detected collision there traps, so
+/// the message's writes are undone rather than an object kept under an id
+/// another can share.
 pub fn oid_of(object_type: ObjectType, content: &[u8]) -> Oid {
-    compute_oid(object_type, content)
+    match oid_of_metered(object_type, content, &mut unmetered) {
+        Ok(oid) => oid,
+        Err(e) => panic!("{e}"),
+    }
 }
 
 /// The value the store keeps for an object: type, inflated size, and
@@ -327,12 +332,7 @@ pub fn stored_value(object_type: ObjectType, content: &[u8]) -> Vec<u8> {
 
 /// `stored_value`, deflated at `level`.
 fn stored_value_at(object_type: ObjectType, content: &[u8], level: Compression) -> Vec<u8> {
-    let mut value = Vec::with_capacity(5 + content.len() / 2);
-    value.push(object_type as u8);
-    value.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    let mut enc = ZlibEncoder::new(value, level);
-    enc.write_all(content).expect("in-memory write");
-    enc.finish().expect("in-memory finish")
+    stored_value_metered_at(object_type, content, level, &mut unmetered, &std::cell::Cell::new(0)).expect("no meter stops it")
 }
 
 /// Write a value made by `stored_value` under the oid `oid_of` gave.
@@ -354,18 +354,49 @@ pub fn sound_zlib(zlib: &[u8], len: usize) -> bool {
     miniz_oxide::inflate::decompress_slice_iter_to_slice(&mut out, std::iter::once(zlib), true, false) == Ok(len)
 }
 
-/// (type, content) of a value made by `stored_value`.
-pub fn parse_stored(value: &[u8]) -> (ObjectType, Vec<u8>) {
-    let stored = stored_object(value.to_vec());
-    (stored.object_type, stored.content())
+/// The type and the content's length a value made by `stored_value`
+/// states, ahead of its stream.
+fn stored_header(value: &[u8]) -> (ObjectType, u32) {
+    (
+        ObjectType::from_pack_code(value[0]).expect("stored object has valid type code"),
+        u32::from_le_bytes(value[1..5].try_into().unwrap()),
+    )
 }
 
 fn stored_object(value: Vec<u8>) -> StoredObject {
-    StoredObject {
-        object_type: ObjectType::from_pack_code(value[0]).expect("stored object has valid type code"),
-        size: u32::from_le_bytes(value[1..5].try_into().unwrap()),
-        value,
+    let (object_type, size) = stored_header(&value);
+    StoredObject { object_type, size, value }
+}
+
+/// The type and content a value holds, when it is what it claims to be
+/// under `oid`: a known type code, a stream that inflates to the length
+/// stated and no further, and content that hashes to `oid`. Else why not.
+/// For a value this store did not make or cannot vouch for: one another
+/// canister sends (`import_object`), one whose stream git refuses
+/// (`restreamed`). The inflate stops at the first byte past the stated
+/// length, which is enough to know the stream lies (and is the length
+/// the refusal names); a stream of zeros would otherwise inflate without
+/// bound.
+fn claimed(oid: &Oid, value: &[u8]) -> Result<(ObjectType, Vec<u8>), String> {
+    if value.len() < 5 {
+        return Err("too short to be a stored object".into());
     }
+    let object_type = ObjectType::from_pack_code(value[0]).ok_or_else(|| format!("unknown type code {}", value[0]))?;
+    let len = u32::from_le_bytes(value[1..5].try_into().unwrap()) as usize;
+    let content = match inflate_metered(&value[5..], len as u64, &mut unmetered) {
+        Ok((content, _)) => content,
+        Err(e) => match e.strip_prefix("zlib: ") {
+            Some(why) => return Err(format!("the stream does not inflate: {why}")),
+            None => return Err(format!("inflates to {} bytes, {len} stated", len as u64 + 1)),
+        },
+    };
+    if content.len() != len {
+        return Err(format!("inflates to {} bytes, {len} stated", content.len()));
+    }
+    if oid_of(object_type, &content) != *oid {
+        return Err("the content hashes to something else".into());
+    }
+    Ok((object_type, content))
 }
 
 /// A stored object as read from stable memory - type and inflated size are
@@ -400,7 +431,7 @@ impl StoredObject {
     /// `tree` or `parent` line further on (`pack::read`), which is what
     /// this read does not look at.
     pub fn parents(&self) -> Option<Vec<Oid>> {
-        self.parents_metered(usize::MAX, &mut |_| Ok(())).unwrap_or(None)
+        self.parents_metered(usize::MAX, &mut unmetered).unwrap_or(None)
     }
 
     /// `parents`, the first `most` of them, metered: the lines read are
@@ -445,7 +476,7 @@ impl StoredObject {
     /// carries, and a walk that follows tags (graph.rs) is not charged for
     /// it. `None` for a tag whose first line names no object.
     pub fn tag_target(&self) -> Option<Oid> {
-        self.tag_target_metered(&mut |_| Ok(())).unwrap_or(None)
+        self.tag_target_metered(&mut unmetered).unwrap_or(None)
     }
 
     /// `tag_target`, metered as `parents_metered` is. `Err` when `work`
@@ -463,13 +494,13 @@ impl StoredObject {
         &self.value[5..]
     }
 
-    /// Inflate the content.
+    /// Inflate the content: `content_metered` with no meter, and so
+    /// with its bound, the size the value states. A stored stream
+    /// inflates, to no more than that (a push's is checked before it is
+    /// stored, another canister's by `import_object`); one that did not
+    /// would trap here.
     pub fn content(&self) -> Vec<u8> {
-        let mut content = Vec::with_capacity(self.size as usize);
-        ZlibDecoder::new(self.zlib())
-            .read_to_end(&mut content)
-            .expect("stored object is valid zlib");
-        content
+        self.content_metered(&mut unmetered).expect("stored object is valid zlib")
     }
 }
 
@@ -500,8 +531,7 @@ pub fn loaded_for_tests() -> u64 {
 
 /// Fetch an object as (type, content).
 pub fn get_object_parsed(oid: &Oid) -> Option<(ObjectType, Vec<u8>)> {
-    let stored = get_object_stored(oid)?;
-    Some((stored.object_type, stored.content()))
+    get_object_parsed_metered(oid, &mut unmetered).map(|read| read.expect("stored object is valid zlib"))
 }
 
 /// Fetch an object in canonical form: "<type> <len>\0" + content.
@@ -788,24 +818,7 @@ pub fn import_object(oid: Oid, value: Vec<u8>) -> Result<(), String> {
     if oid.as_slice().len() != 20 {
         return Err(format!("object {hex}: an oid is 20 bytes"));
     }
-    if value.len() < 5 {
-        return Err(format!("object {hex}: too short to be a stored object"));
-    }
-    let object_type = ObjectType::from_pack_code(value[0]).ok_or_else(|| format!("object {hex}: unknown type code {}", value[0]))?;
-    let len = u32::from_le_bytes(value[1..5].try_into().unwrap()) as usize;
-    let mut content = Vec::with_capacity(len);
-    // One byte past the stated length is enough to know the stream lies;
-    // a stream of zeros would otherwise inflate without bound.
-    ZlibDecoder::new(&value[5..])
-        .take(len as u64 + 1)
-        .read_to_end(&mut content)
-        .map_err(|e| format!("object {hex}: the stream does not inflate: {e}"))?;
-    if content.len() != len {
-        return Err(format!("object {hex}: inflates to {} bytes, {len} stated", content.len()));
-    }
-    if compute_oid(object_type, &content) != oid {
-        return Err(format!("object {hex}: the content hashes to something else"));
-    }
+    claimed(&oid, &value).map_err(|why| format!("object {hex}: {why}"))?;
     OBJECTS.with(|o| o.borrow_mut().insert(oid, value));
     Ok(())
 }
@@ -901,7 +914,7 @@ pub fn restream_page(after: Option<&Oid>, budget: usize, more: &mut dyn FnMut() 
         if value.len() >= 5 && sound_zlib(&value[5..], len) {
             continue;
         }
-        match restreamed(oid, value, len) {
+        match restreamed(oid, value) {
             Some(fresh) => {
                 put_stored(*oid, fresh);
                 out.restreamed.push(oid_hex(oid));
@@ -916,13 +929,11 @@ pub fn restream_page(after: Option<&Oid>, budget: usize, more: &mut dyn FnMut() 
 }
 
 /// `value` with a stream deflated here at the fastest level, of the
-/// content the store reads in it: when that is `len` bytes and hashes to
-/// `oid`.
-fn restreamed(oid: &Oid, value: &[u8], len: usize) -> Option<Vec<u8>> {
-    let object_type = ObjectType::from_pack_code(*value.first()?)?;
-    let mut content = Vec::with_capacity(len);
-    ZlibDecoder::new(value.get(5..)?).take(len as u64 + 1).read_to_end(&mut content).ok()?;
-    (content.len() == len && compute_oid(object_type, &content) == *oid).then(|| stored_value_at(object_type, &content, Compression::fast()))
+/// content the store reads in it: when that is the length it states and
+/// hashes to `oid` (`claimed`).
+fn restreamed(oid: &Oid, value: &[u8]) -> Option<Vec<u8>> {
+    let (object_type, content) = claimed(oid, value).ok()?;
+    Some(stored_value_at(object_type, &content, Compression::fast()))
 }
 
 // --- schema version ----------------------------------------------------------
@@ -1270,6 +1281,111 @@ mod tests {
         assert_eq!(oid_hex(&oid_of(ObjectType::Blob, b"")), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
         let metered = oid_of_metered(ObjectType::Tree, b"", &mut |_| Ok(())).unwrap();
         assert_eq!(oid_hex(&metered), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    }
+
+    /// The form with no meter is the metered one: the same oid and the
+    /// same stored bytes for content of no chunk, of one and of several,
+    /// at either level, and the bytes one deflate of the whole content
+    /// makes; read back, the same content by every reader, and a meter
+    /// hears of all of it.
+    #[test]
+    fn a_form_with_no_meter_is_the_metered_one() {
+        let noise: Vec<u8> = (0..3 * WORK_CHUNK as u32 + 17).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for content in [&b""[..], b"one chunk", &noise, &b"several chunks ".repeat(20_000)] {
+            let mut heard = 0;
+            let oid = oid_of_metered(ObjectType::Blob, content, &mut |n| {
+                heard += n;
+                Ok(())
+            });
+            assert_eq!((oid, heard), (Ok(oid_of(ObjectType::Blob, content)), content.len()));
+            for level in [Compression::default(), Compression::fast()] {
+                let mut whole = ZlibEncoder::new(as_sent(ObjectType::Blob, content.len(), b""), level);
+                whole.write_all(content).unwrap();
+                let whole = whole.finish().unwrap();
+                let mut heard = 0;
+                let metered = stored_value_metered_at(ObjectType::Blob, content, level, &mut |n| {
+                    heard += n;
+                    Ok(())
+                }, &std::cell::Cell::new(0));
+                assert_eq!((metered.as_ref(), heard), (Ok(&whole), content.len()));
+                assert_eq!(stored_value_at(ObjectType::Blob, content, level), whole);
+            }
+            let value = stored_value(ObjectType::Blob, content);
+            let stored = StoredObject::of(value.clone());
+            let mut heard = 0;
+            let metered = stored.content_metered(&mut |n| {
+                heard += n;
+                Ok(())
+            });
+            assert_eq!(metered.as_deref(), Ok(content));
+            assert!(heard >= content.len().max(1), "{heard} heard of {}", content.len());
+            assert_eq!(stored.content(), content);
+            assert_eq!(parse_stored_metered(&value, &mut unmetered), Ok((ObjectType::Blob, content.to_vec())));
+            let oid = put_object(ObjectType::Blob, content);
+            assert_eq!(get_object_parsed(&oid), Some((ObjectType::Blob, content.to_vec())));
+            assert_eq!(get_object_parsed_metered(&oid, &mut unmetered), Some(Ok((ObjectType::Blob, content.to_vec()))));
+        }
+        // A meter that stops a form stops it at the chunk it is on.
+        let mut heard = 0;
+        let mut stop = |n: usize| {
+            heard += n;
+            match heard > WORK_CHUNK {
+                true => Err("enough".to_string()),
+                false => Ok(()),
+            }
+        };
+        assert_eq!(oid_of_metered(ObjectType::Blob, &noise, &mut stop), Err("enough".to_string()));
+        assert_eq!(heard, 2 * WORK_CHUNK);
+    }
+
+    /// No read of a value inflates past the length it states, the one
+    /// with no meter included: the metered read refuses, and the other
+    /// traps on a value no write path stores.
+    #[test]
+    fn no_read_inflates_past_the_length_a_value_states() {
+        let zeros = stored_value(ObjectType::Blob, &vec![0u8; 4 << 20]);
+        let lying = StoredObject::of(as_sent(ObjectType::Blob, 100, &zeros[5..]));
+        let mut heard = 0;
+        let read = lying.content_metered(&mut |n| {
+            heard += n;
+            Ok(())
+        });
+        assert_eq!(read, Err("more than 100 bytes inflated".to_string()));
+        assert!(heard <= INFLATE_STEP_IN, "{heard} heard before the refusal");
+        assert!(std::panic::catch_unwind(|| lying.content()).is_err());
+    }
+
+    /// A value is taken for its oid's object (an import's, a restream's)
+    /// only when it is: each way it is not is named, and a stream of more
+    /// than its stated length is not inflated to its end to say so.
+    #[test]
+    fn a_value_is_what_it_claims_or_is_refused() {
+        let content = b"what it claims".repeat(100);
+        let oid = oid_of(ObjectType::Tree, &content);
+        let value = stored_value(ObjectType::Tree, &content);
+        assert_eq!(claimed(&oid, &value), Ok((ObjectType::Tree, content.clone())));
+        let refused = |value: &[u8]| claimed(&oid, value).unwrap_err();
+        assert_eq!(refused(&value[..4]), "too short to be a stored object");
+        let mut coded = value.clone();
+        coded[0] = 7;
+        assert_eq!(refused(&coded), "unknown type code 7");
+        let mut typed = value.clone();
+        typed[0] = ObjectType::Blob as u8;
+        assert_eq!(refused(&typed), "the content hashes to something else");
+        assert_eq!(refused(&as_sent(ObjectType::Tree, content.len() + 1, &value[5..])), format!("inflates to {} bytes, {} stated", content.len(), content.len() + 1));
+        assert_eq!(refused(&as_sent(ObjectType::Tree, content.len() - 1, &value[5..])), format!("inflates to {} bytes, {} stated", content.len(), content.len() - 1));
+        assert!(refused(&value[..value.len() - 6]).starts_with("the stream does not inflate: "));
+        assert!(refused(&as_sent(ObjectType::Tree, content.len(), b"not zlib")).starts_with("the stream does not inflate: "));
+        let zeros = stored_value(ObjectType::Blob, &vec![0u8; 4 << 20]);
+        assert_eq!(refused(&as_sent(ObjectType::Blob, 100, &zeros[5..])), "inflates to 101 bytes, 100 stated");
+
+        // As an import meets them: refused by name, nothing written.
+        assert_eq!(import_object(oid, typed), Err(format!("object {}: the content hashes to something else", oid_hex(&oid))));
+        assert!(!has_object(&oid));
+        assert_eq!(import_object(oid, value.clone()), Ok(()));
+        assert_eq!(get_object_parsed(&oid), Some((ObjectType::Tree, content)));
+        // One already here is not read again.
+        assert_eq!(import_object(oid, vec![9]), Ok(()));
     }
 
     #[test]
