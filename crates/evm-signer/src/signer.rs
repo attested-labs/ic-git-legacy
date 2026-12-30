@@ -1109,12 +1109,7 @@ impl Signer {
                 // balance short), which the odd provider shares, so that one
                 // timing out leaves it definite. NonceTooLow is the one such
                 // answer that does not say the transaction is nowhere (below).
-                // One provider saying so is enough, as one acceptance is:
-                // two that refuse it for the balance do not outvote a third
-                // that says the nonce is used.
-                if results.iter().any(|(_, r)| matches!(r, RpcResult::Ok(s) if may_be_this_one(s))) {
-                    SendRawTransactionStatus::NonceTooLow
-                } else if let Some(status) = agreed_refusal(&results) {
+                if let Some(status) = agreed_refusal(&results) {
                     status
                 } else {
                     let maybe_sent = results
@@ -1177,8 +1172,16 @@ fn may_be_this_one(status: &SendRawTransactionStatus) -> bool {
 /// The refusal at least all but one provider gave, when none took the
 /// transaction (the caller has checked): the one refusal to reach that
 /// many, or none. With three providers, two; with two, one, as the
-/// threshold read had it.
+/// threshold read had it. A nonce too low needs no such count: one
+/// provider saying the nonce is used is enough, as one acceptance is,
+/// and two that refuse for the balance do not outvote it.
 fn agreed_refusal(results: &[(RpcService, RpcResult<SendRawTransactionStatus>)]) -> Option<SendRawTransactionStatus> {
+    if let Some(status) = results.iter().find_map(|(_, r)| match r {
+        RpcResult::Ok(s) if may_be_this_one(s) => Some(s.clone()),
+        _ => None,
+    }) {
+        return Some(status);
+    }
     let bar = results.len().saturating_sub(1).max(1);
     let gave = |s: &SendRawTransactionStatus| results.iter().filter(|(_, r)| matches!(r, RpcResult::Ok(x) if x == s)).count();
     let mut reached = [
@@ -2316,14 +2319,22 @@ mod tests {
         assert_eq!(agreed_refusal(&three), Some(InsufficientFunds));
         let three = of(vec![RpcResult::Ok(NonceTooLow), timeout(), RpcResult::Ok(NonceTooLow)]);
         assert_eq!(agreed_refusal(&three), Some(NonceTooLow));
-        let three = of(vec![RpcResult::Ok(NonceTooLow), RpcResult::Ok(NonceTooHigh), timeout()]);
+        let three = of(vec![RpcResult::Ok(InsufficientFunds), RpcResult::Ok(NonceTooHigh), timeout()]);
         assert_eq!(agreed_refusal(&three), None, "one each is not all but one");
+        // One provider's nonce too low is enough, whatever the others say:
+        // it leaves the outcome unknown (`may_be_this_one`).
+        let three = of(vec![RpcResult::Ok(InsufficientFunds), RpcResult::Ok(InsufficientFunds), RpcResult::Ok(NonceTooLow)]);
+        assert_eq!(agreed_refusal(&three), Some(NonceTooLow));
+        let three = of(vec![RpcResult::Ok(NonceTooLow), RpcResult::Ok(NonceTooHigh), timeout()]);
+        assert_eq!(agreed_refusal(&three), Some(NonceTooLow));
         let three = of(vec![RpcResult::Ok(NonceTooHigh), timeout(), timeout()]);
         assert_eq!(agreed_refusal(&three), None);
         let two = of(vec![RpcResult::Ok(NonceTooLow), timeout()]);
         assert_eq!(agreed_refusal(&two), Some(NonceTooLow), "with two providers, one");
-        let two = of(vec![RpcResult::Ok(NonceTooLow), RpcResult::Ok(InsufficientFunds)]);
+        let two = of(vec![RpcResult::Ok(NonceTooHigh), RpcResult::Ok(InsufficientFunds)]);
         assert_eq!(agreed_refusal(&two), None, "two refusals that common is neither");
+        let two = of(vec![RpcResult::Ok(NonceTooLow), RpcResult::Ok(InsufficientFunds)]);
+        assert_eq!(agreed_refusal(&two), Some(NonceTooLow));
     }
 
     /// A nonce already used is used by a transaction of this address, and
