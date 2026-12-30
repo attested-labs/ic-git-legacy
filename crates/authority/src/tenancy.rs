@@ -239,9 +239,9 @@ fn account(p: &Principal) -> Account {
 /// the cover spent though the balance is not, and refusing every push
 /// until the rounded balance next moved. A credit is a deposit of at
 /// least MIN_DEPOSIT, or a refund of a charge: either pays for the write
-/// many times over.
-fn save_account(p: &Principal, a: &Account) {
-    let was = account(p).balance;
+/// many times over. `was` is the balance the account was read with, by
+/// the caller that then changed it: nothing waits between the two.
+fn save_account(p: &Principal, was: u64, a: &Account) {
     crate::records::account_set(&p.to_text(), a);
     if Cover::rounded(was) != Cover::rounded(a.balance) || a.balance > was {
         crate::mirrors::mark_cover(p);
@@ -289,8 +289,13 @@ pub fn cover_of(p: &Principal) -> Cover {
 /// who pays is charged it. A git side that never answered a cover names
 /// nobody because it keeps no payers: its policy is not wrong for that.
 pub fn payer_named(repo: &str, named: Option<Principal>) {
-    let Some(m) = meta(repo) else { return };
-    let pays = payer(&m);
+    if let Some(m) = meta(repo) {
+        payer_named_in(repo, &m, named);
+    }
+}
+
+fn payer_named_in(repo: &str, m: &RepoMeta, named: Option<Principal>) {
+    let pays = payer(m);
     if pays == named || (named.is_none() && !crate::mirrors::covers_answered()) {
         return;
     }
@@ -329,27 +334,33 @@ pub fn check_deposit(attached: u128) -> Result<(), String> {
 /// Add cycles to a principal's balance.
 pub fn credit(p: &Principal, amount: u64) -> Account {
     let mut a = account(p);
+    let was = a.balance;
     if a.created_ns == 0 {
         a.created_ns = now_ns();
     }
     a.balance = a.balance.saturating_add(amount);
     a.deposited = a.deposited.saturating_add(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
     a
 }
 
 /// Take cycles from a principal's balance, refusing to overdraw.
 pub fn debit(p: &Principal, amount: u64, what: &str) -> Result<(), String> {
-    let mut a = account(p);
-    if a.balance < amount {
+    debit_account(p, account(p), amount, what)
+}
+
+/// `debit`, from the account as its caller just read it, for one that
+/// read the balance to decide what to take.
+fn debit_account(p: &Principal, mut a: Account, amount: u64, what: &str) -> Result<(), String> {
+    let was = a.balance;
+    if was < amount {
         return Err(format!(
-            "insufficient balance for {what}: need {amount} cycles, have {}",
-            a.balance
+            "insufficient balance for {what}: need {amount} cycles, have {was}"
         ));
     }
     a.balance -= amount;
     a.spent = a.spent.saturating_add(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
     Ok(())
 }
 
@@ -471,15 +482,20 @@ pub fn meta(repo: &str) -> Option<RepoMeta> {
 /// `mirrors::flush` next; a flow that cannot (post_upgrade) leaves the
 /// marks to `mirrors::resume`.
 fn save_meta(repo: &str, m: &RepoMeta) {
-    let prev = meta(repo);
+    save_meta_over(repo, meta(repo).as_ref(), m);
+}
+
+/// `save_meta`, over the record as stored: `prev`, which the caller read
+/// in this message and nothing has written since.
+fn save_meta_over(repo: &str, prev: Option<&RepoMeta>, m: &RepoMeta) {
     crate::records::repo_meta_set(repo, m);
     // A repo's label is its own from its first record on (`label_holder`).
-    if let (None, Some(label)) = (&prev, &m.label) {
+    if let (None, Some(label)) = (prev, &m.label) {
         crate::kv::set_json(&label_key(label), &repo);
     }
-    index_people_and_app(repo, prev.as_ref(), m);
+    index_people_and_app(repo, prev, m);
     let (push, votes, approvers) = mirrored(m);
-    let was = prev.as_ref().map(mirrored);
+    let was = prev.map(mirrored);
     if was.as_ref().map(|w| &w.0) != Some(&push) {
         crate::mirrors::mark(repo, Mirror::PushPolicy);
         // A new payer: the git side may never have heard what they cover.
@@ -492,6 +508,19 @@ fn save_meta(repo: &str, m: &RepoMeta) {
         crate::mirrors::mark(repo, Mirror::Approved);
         note_approved_set(repo, m);
     }
+}
+
+/// Save a record that differs from the stored one only in what it counts:
+/// the bytes stored and the rent clock. No mirror and no index reads
+/// either, so `save_meta` would read the stored record back and build
+/// what is mirrored of each to find them equal: this writes the record
+/// and nothing else. A push's charge and the rent tick save this way.
+fn save_counts(repo: &str, m: &RepoMeta) {
+    debug_assert!(
+        meta(repo).is_some_and(|was| mirrored(&was) == mirrored(m) && people(&was) == people(m) && was.app_canister == m.app_canister && was.label == m.label),
+        "save_counts of {repo} with more than its counts changed"
+    );
+    crate::records::repo_meta_set(repo, m);
 }
 
 // --- the git side's mirrors (mirror.rs) -----------------------------------------
@@ -967,9 +996,10 @@ pub fn is_exempt(repo: &str) -> bool {
 /// `credit`, this does not count as a deposit.
 pub fn refund(p: &Principal, amount: u64) {
     let mut a = account(p);
+    let was = a.balance;
     a.balance = a.balance.saturating_add(amount);
     a.spent = a.spent.saturating_sub(amount);
-    save_account(p, &a);
+    save_account(p, was, &a);
 }
 
 // --- permissions -----------------------------------------------------------------
@@ -2352,6 +2382,22 @@ pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
 /// what is left of it is refused, and a refused push pays no more of it
 /// than is left.
 pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
+    charge_in(repo, meta(repo), c)
+}
+
+/// A push's charge as the git side sends it: the payer it names is held
+/// to who pays (`payer_named`), and the push is charged (`charge`), on
+/// one read of the repo's record.
+pub fn charge_named(repo: &str, c: PushCharge) -> Result<(), String> {
+    let m = meta(repo);
+    if let Some(m) = &m {
+        payer_named_in(repo, m, c.payer);
+    }
+    charge_in(repo, m, c)
+}
+
+/// `charge`, of the repo whose record the caller just read.
+fn charge_in(repo: &str, m: Option<RepoMeta>, c: PushCharge) -> Result<(), String> {
     use PushFeeRefused::{Allowance, Balance};
     if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ || c.job > MAX_JOB_BYTES as u64 {
         return Err(format!(
@@ -2359,7 +2405,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
             c.bytes, c.read, c.job
         ));
     }
-    let mut m = existing(repo)?;
+    let mut m = m.ok_or_else(|| format!("no such repo: {repo}"))?;
     let p = pricing();
     // The job's bytes are charged and not stored: only `bytes` counts
     // toward the repo's rent below.
@@ -2371,7 +2417,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         if !c.refused && m.owner.is_some() {
             first_bytes(&mut m);
             m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
-            save_meta(repo, &m);
+            save_counts(repo, &m);
         }
         count_charged(c.payer, fee);
         return Ok(());
@@ -2381,10 +2427,11 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         // Taken whatever the repo owes in rent: the work is done.
         let (hourly, now) = (push_fees_per_hour(&p), now_ns());
         let left = push_allowance(&owner, hourly, now);
-        let balance = balance(&owner);
+        let account = account(&owner);
+        let balance = account.balance;
         let take = fee.min(balance).min(left);
         if take > 0 {
-            debit(&owner, take, "a refused push")?;
+            debit_account(&owner, account, take, "a refused push")?;
             set_push_allowance(&owner, left - take, now);
             crate::funding::earn(take);
         }
@@ -2410,7 +2457,7 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         }
         first_bytes(&mut m);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
-        save_meta(repo, &m);
+        save_counts(repo, &m);
     }
     count_charged(c.payer, fee);
     Ok(())
@@ -2578,12 +2625,13 @@ pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 pub fn charge_carried(payer: Option<Principal>, bytes: u64, what: &str) -> Result<(), String> {
     let Some(owner) = payer else { return Ok(()) };
     let fee = pricing().push_per_byte.saturating_mul(bytes);
-    let have = balance(&owner);
+    let account = account(&owner);
+    let have = account.balance;
     if have >= fee {
-        return debit(&owner, fee, what);
+        return debit_account(&owner, account, fee, what);
     }
     if have > 0 {
-        let _ = debit(&owner, have, what);
+        let _ = debit_account(&owner, account, have, what);
     }
     Err(format!("insufficient balance for {what}: the {bytes} bytes carried from the git side cost {fee} cycles, and the {have} the balance had were taken"))
 }
@@ -3063,7 +3111,7 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             // operator pays from then on, not back to the repo's creation.
             if m.rent_paid_to_ns < now {
                 m.rent_paid_to_ns = now;
-                save_meta(&name, &m);
+                save_counts(&name, &m);
             }
             continue;
         }
@@ -3071,26 +3119,37 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             continue;
         }
         let owner = m.owner.expect("non-exempt repo has an owner");
+        // The page's record is the stored one: nothing here waits, and
+        // only this loop writes it. Its push policy says whether the repo
+        // is behind, so a record that changes that is saved over this
+        // one; any other changed its clock alone.
+        let was = m.clone();
+        let save = |m: &RepoMeta| {
+            if m.delinquent == was.delinquent {
+                save_counts(&name, m);
+            } else {
+                save_meta_over(&name, Some(&was), m);
+            }
+        };
         let due = rent_due(&p, m.storage_bytes, m.rent_paid_to_ns, now);
         if due > 0 {
-            match debit(&owner, due, "rent") {
-                Ok(()) => {
-                    collected = collected.saturating_add(due);
-                    m.delinquent = false;
+            let account = account(&owner);
+            let have = account.balance;
+            if have >= due {
+                let _ = debit_account(&owner, account, due, "rent");
+                collected = collected.saturating_add(due);
+                m.delinquent = false;
+            } else {
+                if have > 0 {
+                    let _ = debit_account(&owner, account, have, "rent (partial)");
+                    collected = collected.saturating_add(have);
                 }
-                Err(_) => {
-                    let have = balance(&owner);
-                    if have > 0 {
-                        let _ = debit(&owner, have, "rent (partial)");
-                        collected = collected.saturating_add(have);
-                    }
-                    m.delinquent = true;
-                    // The clock stops where the payment does.
-                    m.rent_paid_to_ns = rent_paid_to(m.rent_paid_to_ns, now, due, have);
-                    charged += 1;
-                    save_meta(&name, &m);
-                    continue;
-                }
+                m.delinquent = true;
+                // The clock stops where the payment does.
+                m.rent_paid_to_ns = rent_paid_to(m.rent_paid_to_ns, now, due, have);
+                charged += 1;
+                save(&m);
+                continue;
             }
             charged += 1;
         } else {
@@ -3099,7 +3158,7 @@ fn charge_rent_page(after: Option<&str>, limit: usize) -> (Option<String>, u32, 
             m.delinquent = false;
         }
         m.rent_paid_to_ns = now;
-        save_meta(&name, &m);
+        save(&m);
     }
     // Rent is for the bytes the git canister holds: it funds the git
     // canister.
@@ -5427,6 +5486,62 @@ mod tests {
         assert!(super::domains_turn("t-other").is_ok(), "another repo's is its own");
         drop(turn);
         assert!(super::domains_turn("t-turn").is_ok());
+    }
+
+    /// A push's charge, and a rent tick that moves a repo's clock, write
+    /// the record and mark no mirror: nothing mirrored reads what they
+    /// change. A tick that leaves a repo behind changes who its push
+    /// policy says pays, and marks it. The git side's charge holds the
+    /// payer it names to who pays on the same read (`charge_named`).
+    #[test]
+    fn counts_are_saved_without_marks_and_a_repo_behind_is_marked() {
+        use crate::mirrors;
+        const DAY: u64 = 24 * 3600 * 1_000_000_000;
+        let owner = p(71);
+        let bytes = 64 * 1024 * 1024;
+        let c = PushCharge { bytes, read: 0, payer: Some(owner), refused: false, job: 0 };
+        let pr = pricing();
+        credit(&owner, pr.create_repo + 2 * push_cover(&pr).charge_job(bytes, 0, 0));
+        create_repo("t-counts", &owner, false).unwrap();
+        run(mirrors::flush_all());
+
+        charge_named("t-counts", c).unwrap();
+        assert_eq!(meta("t-counts").unwrap().storage_bytes, bytes);
+        assert!(mirrors::pending("t-counts").is_empty(), "named as it is, and only the count changed");
+        charge_named("t-counts", PushCharge { payer: None, ..c }).unwrap();
+        assert_eq!(meta("t-counts").unwrap().storage_bytes, 2 * bytes);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy], "nobody named, and the owner pays");
+        assert_eq!(charge_named("t-none", c), Err("no such repo: t-none".to_string()));
+        run(mirrors::flush_all());
+
+        // The balance pays some of a month's rent: the repo is behind, and
+        // its policy says so.
+        let month = rent_due(&pr, 2 * bytes, 0, 30 * DAY);
+        assert!(month > 1, "the test's bytes owe rent");
+        credit(&owner, month / 2 - balance(&owner));
+        run(mirrors::flush_all());
+        crate::clock::set_test_now(now_ns() + 30 * DAY);
+        charge_rent_all();
+        let m = meta("t-counts").unwrap();
+        assert!(m.delinquent && balance(&owner) == 0);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy]);
+        index_people_once();
+        assert_eq!(repos_of(&owner), ["t-counts"], "the indexes as they were");
+        run(mirrors::flush_all());
+
+        // Paid up, it is behind no longer, and the policy says that; a
+        // tick after it moves the clock alone, and marks nothing.
+        credit(&owner, 10 * month);
+        run(mirrors::flush_all());
+        charge_rent_all();
+        assert!(!meta("t-counts").unwrap().delinquent);
+        assert_eq!(mirrors::pending("t-counts"), vec![Mirror::PushPolicy]);
+        run(mirrors::flush_all());
+        crate::clock::set_test_now(now_ns() + DAY);
+        let had = balance(&owner);
+        charge_rent_all();
+        assert!(balance(&owner) < had && meta("t-counts").unwrap().rent_paid_to_ns == now_ns());
+        assert!(mirrors::pending("t-counts").is_empty());
     }
 
     /// A create_repo whose reservation another call settled while it
