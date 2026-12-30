@@ -402,6 +402,24 @@ on a line after its author, passed the fast-forward check and moved the
 deploy branch back, and a site could serve a tree git did not show its
 reviewers.
 
+An annotated tag likewise: its object is the one on its first line
+(crates/types/src/tag.rs, which every reader here goes through), and a
+push that brings a tag not in git's form is refused, in a pack or in an
+upload's parts: a first line that is not `object` and an id (`a tag
+does not start with its object`, `a tag's object id is malformed`), no
+`type` line after it or no `tag` line after that, or a second `object`,
+`type` or `tag` line in the header (`a tag names more than one
+object`). What follows the header's empty line is the message, a
+signature with it, and is free text. Until 2026-12 a tag was not
+checked, and one reader took the first `object` line of the header
+wherever it stood while another took the first line alone, so the walk
+of what a push must bring and the walk of what the refs reach could
+follow one tag to two places (an audit finding). A tag stored before
+then is read the same one way: the object on its first line, or, where
+that line names none, nothing at all; such a tag is an object that
+leads nowhere (a clone is sent the tag alone, and a rev that names it
+is refused as naming no commit).
+
 A push's checks cost what the push brings. Every command is checked for
 objects it reaches that the store does not hold, and an update for being
 a fast-forward; the commands of one push share that work: the history

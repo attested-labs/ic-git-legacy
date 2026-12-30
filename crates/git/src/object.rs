@@ -129,15 +129,15 @@ pub fn ident_time(ident: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
-/// The object an annotated tag points at.
-pub fn tag_target(content: &[u8]) -> Result<Oid, String> {
-    for line in header_lines(content) {
-        let line = std::str::from_utf8(line).map_err(|_| "non-utf8 tag header")?;
-        if let Some(hex) = line.strip_prefix("object ") {
-            return store::parse_oid(hex.get(..40).ok_or("short object line")?);
-        }
-    }
-    Err("tag without object".into())
+/// The object an annotated tag names: the one on its first line, the
+/// one reading every reader here takes (`ic_git_types::tag::target`;
+/// `StoredObject::tag_target` is the same of a tag not inflated whole).
+/// No push brings a tag that is not in git's form (`pack::read`, the
+/// upload). `None` for one stored before 2026-12 whose first line is no
+/// object line: it names nothing, wherever else in it an `object` line
+/// stands, and is an object that leads nowhere.
+pub fn tag_target(content: &[u8]) -> Option<Oid> {
+    ic_git_types::tag::target(content).map(|id| Oid::try_from(id.as_slice()).expect("20 bytes"))
 }
 
 /// Resolve a slash-separated path within a commit's tree to the object at
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(refs.parents, vec![blob]);
 
         let tag = format!("object {}\ntype commit\ntag v1\n\nmsg\n", store::oid_hex(&tree_oid));
-        assert_eq!(tag_target(tag.as_bytes()).unwrap(), tree_oid);
+        assert_eq!(tag_target(tag.as_bytes()), Some(tree_oid));
     }
 
     /// A commit is read as git reads it, and only so: the tree on its

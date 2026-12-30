@@ -352,6 +352,9 @@ fn part(repo: &str, oid: Oid, object_type: ObjectType, size: u64, offset: u64, p
         if object_type == ObjectType::Tree {
             ic_git_types::tree::check(&content).map_err(|e| format!("tree {hex}: {e}"))?;
         }
+        if object_type == ObjectType::Tag {
+            ic_git_types::tag::check(&content).map_err(|e| format!("tag {hex}: {e}"))?;
+        }
         Some(store::stored_value_fast_metered(object_type, &content, &mut work)?)
     } else {
         None
@@ -558,7 +561,9 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
                 walk.queue.push(refs.tree);
                 walk.queue.extend(refs.parents);
             }
-            ObjectType::Tag => walk.queue.push(object::tag_target(&content).map_err(|e| format!("tag {hex}: {e}"))?),
+            // One stored before 2026-12 that names no object on its
+            // first line leads nowhere (`object::tag_target`).
+            ObjectType::Tag => walk.queue.extend(object::tag_target(&content)),
             ObjectType::Tree => {
                 // Every entry is queued and read by the type it is stored
                 // as, whatever its mode says: a blob's mode on a stored
@@ -1032,6 +1037,44 @@ mod tests {
         assert!(b.contains(" refused: ") && b.contains("would hold more than"), "{b}");
         let held: u64 = STATE.with(|s| s.borrow().parts.values().map(|h| h.bytes.len() as u64).sum());
         assert_eq!(held, half as u64);
+    }
+
+    /// A tag sent in parts is held to git's form as one in a pack is
+    /// (`ic_git_types::tag`): one whose object is not on its first line,
+    /// or that names two, is refused at the last part, and nothing is
+    /// stored; in a batch likewise. One git writes is stored.
+    #[test]
+    fn a_tag_of_two_readings_does_not_come_in_parts() {
+        fresh("tags");
+        let (o, other) = (store::oid_hex(&oid(ObjectType::Blob, b"a")), store::oid_hex(&oid(ObjectType::Blob, b"b")));
+        for (forged, why) in [
+            (format!("type blob\nobject {o}\ntag v\n\nlate\n"), "a tag does not start with its object"),
+            (format!("object {o}\ntype blob\ntag v\nobject {other}\n\ntwo\n"), "a tag names more than one object"),
+            (format!("object {o}\ntag v\n\nno type\n"), "a tag does not name its object's type after its object"),
+            (format!("object {}\ntype blob\ntag v\n", &o[..39]), "a tag's object id is malformed"),
+        ] {
+            let id = oid(ObjectType::Tag, forged.as_bytes());
+            let hex = store::oid_hex(&id);
+            let report = send("tags", &request(Some(&format!("ic-part {hex} tag {} 0", forged.len())), forged.as_bytes()));
+            assert!(report.contains(&format!("unpack tag {hex}: {why}")), "{report}");
+            let report = send("tags", &batch(&[(ObjectType::Tag, forged.clone().into_bytes())]));
+            assert!(report.contains(&format!("unpack tag {hex}: {why}")), "{report}");
+            assert!(!store::has_object(&id));
+        }
+        let good = format!("object {o}\ntype blob\ntag v\ntagger a <a@a> 0 +0000\n\nm\n-----BEGIN PGP SIGNATURE-----\n\nobject {other}\n-----END PGP SIGNATURE-----\n");
+        let hex = store::oid_hex(&oid(ObjectType::Tag, good.as_bytes()));
+        assert_eq!(line_of(&send("tags", &request(Some(&format!("ic-part {hex} tag {} 0", good.len())), good.as_bytes()))), format!("ic-part {hex} stored"));
+    }
+
+    /// A tag stored before the check that names no object on its first
+    /// line leads the walk nowhere, and does not stop it: the tip is
+    /// staged with what the tag's header names further on not held.
+    #[test]
+    fn a_walk_goes_no_further_than_a_tag_with_no_object() {
+        fresh("oldtag");
+        let old = store::put_object(ObjectType::Tag, format!("type commit\nobject {}\ntag old\n", "66".repeat(20)).as_bytes());
+        let hex = store::oid_hex(&old);
+        assert_eq!(line_of(&send("oldtag", &request(Some(&format!("ic-stage {hex}")), b""))), format!("ic-stage {hex} staged"));
     }
 
     /// A tree's entry is read as the object it is stored as, whatever its

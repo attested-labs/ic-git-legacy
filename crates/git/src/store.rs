@@ -474,7 +474,11 @@ impl StoredObject {
     /// (`object <hex>`, which git requires first) without inflating the
     /// rest: a tag's message is the pusher's to make as long as a push
     /// carries, and a walk that follows tags (graph.rs) is not charged for
-    /// it. `None` for a tag whose first line names no object.
+    /// it. `None` for a tag whose first line names no object. The line
+    /// is read as every reader of a tag reads it
+    /// (`ic_git_types::tag::target`, which `object::tag_target` asks of
+    /// a tag's whole content): the two agree on every tag, one in git's
+    /// form and one stored before a push was held to it.
     pub fn tag_target(&self) -> Option<Oid> {
         self.tag_target_metered(&mut unmetered).unwrap_or(None)
     }
@@ -482,11 +486,9 @@ impl StoredObject {
     /// `tag_target`, metered as `parents_metered` is. `Err` when `work`
     /// stops the read.
     pub fn tag_target_metered(&self, work: &mut Work) -> Result<Option<Oid>, String> {
-        let mut line = [0u8; 48];
-        if Prefix::of(self.zlib()).read(&mut line, work)? < line.len() || !line.starts_with(b"object ") || line[47] != b'\n' {
-            return Ok(None);
-        }
-        Ok(std::str::from_utf8(&line[7..47]).ok().and_then(|hex| parse_oid(hex).ok()))
+        let mut line = [0u8; ic_git_types::tag::OBJECT_LINE];
+        let read = Prefix::of(self.zlib()).read(&mut line, work)?;
+        Ok(ic_git_types::tag::target(&line[..read]).and_then(|id| Oid::try_from(id.as_slice()).ok()))
     }
 
     /// The raw zlib(content) stream, pack-entry compatible.
@@ -1249,6 +1251,15 @@ mod tests {
         assert_eq!(get_object_stored(&late).unwrap().tag_target(), None);
         let short = put_object(ObjectType::Tag, b"object 12\n");
         assert_eq!(get_object_stored(&short).unwrap().tag_target(), None);
+        // The id as git writes it, and the line's end after it.
+        for line in [format!("object {}\n", oid_hex(&target).to_uppercase()), format!("object {} \ntype blob\n", oid_hex(&target)), format!("object {}", oid_hex(&target))] {
+            let tag = put_object(ObjectType::Tag, line.as_bytes());
+            assert_eq!(get_object_stored(&tag).unwrap().tag_target(), None, "{line:?}");
+        }
+        // The first line alone is a tag's object, to this read as to
+        // the read of its whole content (`object::tag_target`).
+        let bare = put_object(ObjectType::Tag, format!("object {}\n", oid_hex(&target)).as_bytes());
+        assert_eq!(get_object_stored(&bare).unwrap().tag_target(), Some(target));
     }
 
     /// Ref names are held to git's own rules (check-ref-format), not only

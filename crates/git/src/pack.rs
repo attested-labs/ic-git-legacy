@@ -97,7 +97,10 @@ fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String>
             out.extend(refs.parents);
             out
         }
-        ObjectType::Tag => vec![object::tag_target(content)?],
+        // A tag stored before 2026-12 whose first line names no object
+        // has no child: it leads nowhere, to this walk as to the walk of
+        // the refs (`object::tag_target`).
+        ObjectType::Tag => object::tag_target(content).into_iter().collect(),
         ObjectType::Tree => object::tree_entries(content)?
             .into_iter()
             .filter(|e| !object::is_gitlink_mode(&e.mode))
@@ -700,6 +703,12 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         if object_type == ObjectType::Tree {
             ic_git_types::tree::check(&content).map_err(|e| format!("tree {}: {e}", store::oid_hex(&oid)))?;
         }
+        // And a tag: its object is on its first line and nowhere else,
+        // or a reader that looked further would follow another
+        // (ic_git_types::tag).
+        if object_type == ObjectType::Tag {
+            ic_git_types::tag::check(&content).map_err(|e| format!("tag {}: {e}", store::oid_hex(&oid)))?;
+        }
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
@@ -1171,6 +1180,108 @@ mod tests {
             let forged = store::put_object(ObjectType::Tree, &forged);
             let e = prepare(&build_pack(&[(old, ObjectType::Blob), (new, ObjectType::Blob), (good, ObjectType::Tree), (forged, ObjectType::Tree)])).err().unwrap_or_default();
             assert!(e.contains(&format!("tree {}", store::oid_hex(&forged))) && e.contains(why), "{e}");
+        }
+    }
+
+    /// Nor a tag with two readings (`ic_git_types::tag`): its object is
+    /// on its first line, and a tag that names one anywhere else, or two,
+    /// or no type, was one object to the reader that looked through the
+    /// header and another, or none, to the one that read the first line.
+    /// The pack is refused, whether the store already holds the tag or
+    /// not, and one git writes goes through.
+    #[test]
+    fn a_pack_with_a_tag_of_two_readings_is_refused() {
+        let blob = store::put_object(ObjectType::Blob, b"tagged");
+        let (o, other) = (store::oid_hex(&blob), "44".repeat(20));
+        let good = store::put_object(ObjectType::Tag, format!("object {o}\ntype blob\ntag v\ntagger a <a@a> 0 +0000\n\nobject {other}\n").as_bytes());
+        assert!(prepare(&build_pack(&[(blob, ObjectType::Blob), (good, ObjectType::Tag)])).is_ok());
+        for (forged, why) in [
+            (format!("type blob\nobject {o}\ntag v\n\nan object that is not first\n"), "does not start with its object"),
+            (format!("object {o}\ntype blob\ntag v\nobject {other}\n\ntwo objects\n"), "names more than one object"),
+            (format!("object {o}\ntag v\n\nno type\n"), "does not name its object's type"),
+            (format!("object {}\ntype blob\ntag v\n\na short id\n", &o[..39]), "object id is malformed"),
+            (format!("object {}\ntype blob\ntag v\n\nnot hex\n", o.replace(|c: char| c.is_ascii_digit(), "x")), "object id is malformed"),
+            (format!("object {o}\ntype branch\ntag v\n\nno such type\n"), "which is no type of object"),
+            (format!("object {o}\ntype blob\n\nno name\n"), "does not give its name"),
+        ] {
+            let forged = store::put_object(ObjectType::Tag, forged.as_bytes());
+            let e = prepare(&build_pack(&[(blob, ObjectType::Blob), (forged, ObjectType::Tag)])).err().unwrap_or_default();
+            assert!(e.contains(&format!("tag {}", store::oid_hex(&forged))) && e.contains(why), "{e}");
+        }
+        // A type that is another than the object's own is not asked
+        // about: the check reads the tag alone, and every reader here
+        // follows the object by the type it is stored as.
+        let says_commit = store::put_object(ObjectType::Tag, format!("object {o}\ntype commit\ntag v\n").as_bytes());
+        assert!(prepare(&build_pack(&[(blob, ObjectType::Blob), (says_commit, ObjectType::Tag)])).is_ok());
+    }
+
+    /// The tags git itself writes come in: annotated, signed (the
+    /// signature is the end of the message, which is free text), a tag
+    /// of a tag, a tag of a blob. And every reader reads them alike.
+    #[test]
+    fn a_pack_of_tags_git_made_is_taken_and_read_one_way() {
+        let hex_pack: String = include_str!("../testdata/annotated-tags-pack.hex").lines().filter(|l| !l.starts_with('#')).collect();
+        ingest_pack(&hex::decode(hex_pack.trim()).unwrap()).unwrap();
+        let id = |hex: &str| store::parse_oid(hex).unwrap();
+        let (commit, blob) = (id("db4c2b0ce4759d49af2b6963f374c426cdc73d98"), id("587be6b4c3f93f93c489c0111bba5596147a26cb"));
+        let (v1, v2) = (id("d59750a1a8bf44059fb562dfcd06b5bf8d4919e1"), id("2fee48b5906b713b0d2b6d3628365eb22d02c22d"));
+        let (nested, onblob) = (id("239fc266807ba1e0d31b66aa4b453efa0c5309bc"), id("6060c2366b42c639f897284ffb7f8004dc49889f"));
+        for (tag, target) in [(v1, commit), (v2, commit), (nested, v2), (onblob, blob)] {
+            assert_eq!(readings(&tag), vec![Some(target); 4], "{}", store::oid_hex(&tag));
+        }
+        let signed = store::get_object_stored(&v2).unwrap().content();
+        assert!(signed.windows(27).any(|w| w == b"-----BEGIN SSH SIGNATURE---"));
+        // A clone that wants the tag of a tag is sent both tags, the
+        // commit, its tree and the blob.
+        assert_eq!(closure(&[nested], &[]).unwrap().len(), 5);
+    }
+
+    /// What each reader of a tag takes for its object: the one with the
+    /// content in hand, the one that inflates the first line, the walk
+    /// of what an object reaches (a push's check, a clone) and the walk
+    /// of a history that follows tags.
+    fn readings(tag: &Oid) -> Vec<Option<Oid>> {
+        let stored = store::get_object_stored(tag).unwrap();
+        let content = stored.content();
+        let mut walk = crate::graph::Ancestors::stored([*tag], true);
+        let first = walk.next().unwrap();
+        walk.read(&first);
+        vec![object::tag_target(&content), stored.tag_target(), children(ObjectType::Tag, &content).unwrap().first().copied(), walk.next()]
+    }
+
+    /// A tag stored before a push was held to git's form
+    /// (`ic_git_types::tag::check`) is read like any other, by every
+    /// reader: its object is the one on its first line, whatever the
+    /// rest of it is, and one whose first line is no object line names
+    /// nothing. Such a tag is an object that leads nowhere: a walk goes
+    /// no further, a clone is sent the tag alone, a ref may stay on it,
+    /// and nothing fails for its being there.
+    #[test]
+    fn a_tag_stored_before_the_check_has_one_reading_too() {
+        let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nold tags\n", store::oid_hex(&store::put_object(ObjectType::Tree, b""))).as_bytes());
+        let (o, other) = (store::oid_hex(&commit), "55".repeat(20));
+        // An object line first: that object, though the rest is not in
+        // git's form (and the object a second line names is not held).
+        for old in [format!("object {o}\n"), format!("object {o}\ntag old\n\nno type\n"), format!("object {o}\ntype commit\ntag old\nobject {other}\n\ntwo\n")] {
+            assert!(ic_git_types::tag::check(old.as_bytes()).is_err());
+            let tag = store::put_object(ObjectType::Tag, old.as_bytes());
+            assert_eq!(readings(&tag), vec![Some(commit); 4], "{old}");
+            assert_eq!(closure(&[tag], &[]).unwrap().len(), 3, "{old}");
+        }
+        // No object line first: no object, to any reader, though the
+        // header names one further on (which the reader of the whole
+        // header took until 2026-12) that the store does not hold.
+        for old in [format!("type commit\nobject {other}\ntag old\n\nlate\n"), format!("object {other} \ntype commit\ntag old\n"), "tag old\n\nnone\n".to_string(), String::new()] {
+            let tag = store::put_object(ObjectType::Tag, old.as_bytes());
+            assert_eq!(readings(&tag), vec![None; 4], "{old}");
+            // A clone is sent the tag and nothing under it.
+            assert_eq!(closure(&[tag], &[]).unwrap(), vec![(tag, ObjectType::Tag)], "{old}");
+            // A push that names it finds nothing missing, and the walk
+            // of the refs reads it and goes no further.
+            let mut known = BTreeMap::new();
+            assert_eq!(connected(&tag, &mut known), Ok(()));
+            assert_eq!(known, BTreeMap::from([(tag, ObjectType::Tag)]));
+            assert_eq!(history(&[tag]), BTreeMap::from([(tag, ObjectType::Tag)]));
         }
     }
 
