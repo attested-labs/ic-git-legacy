@@ -1,7 +1,7 @@
 ic-git verifier for Firefox -- source and build instructions
 
 This archive is the Firefox package, extension-firefox/, with what it is
-built from, taken from the ic-git repository
+built from (core/, the Chrome package extension/, two tools), taken from the ic-git repository
 (https://github.com/attested-labs/ic-git) by git archive; the commit is
 this zip's comment (unzip -z). Nothing in the package is minified.
 
@@ -19,6 +19,18 @@ Every file in the package is hand-written source, except one:
 
   verifier.js   Hand-written; a byte-for-byte copy of core/verifier.js.
 
+  content.js, site-hosts.js, shared.js
+                Hand-written; byte-for-byte copies of the same files in
+                extension/, the Chrome package, which both packages
+                load.
+
+  rules.json    Plain JSON, not minified, written by
+                tools/extension-rules.mjs from the canister ids and
+                domains pinned in core/verifier.js (DEFAULTS); the same
+                tool writes host_permissions and the content scripts'
+                matches in manifest.json. Until 2026-12 both were
+                written by hand, to the same content.
+
 To rebuild bls12-381.js and compare (needs Node 20 or later and npm, with
 access to registry.npmjs.org):
 
@@ -30,6 +42,13 @@ access to registry.npmjs.org):
   cmp core/bls12-381.js extension-firefox/bls12-381.js
   cmp core/verifier.js extension-firefox/verifier.js
       both print nothing: the package carries the files unchanged
+
+  for f in content.js site-hosts.js shared.js; do cmp extension/$f extension-firefox/$f; done
+      prints nothing: the three files are the Chrome package's
+
+  node tools/extension-rules.mjs --check
+      exits 0: rules.json and the manifest's host lists, in both
+      packages, are what the tool writes (Node alone, no network)
 
 To rebuild the file itself instead of checking it:
 node tools/vendor-bls.mjs (rewrites core/bls12-381.js).

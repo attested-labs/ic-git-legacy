@@ -82,7 +82,12 @@
 // (SiteHosts.cover), and rules.json's rule 18 runs no script on a page
 // that says it is an ic-git site at a host not yet known, until the
 // listener below has read its canister.
-importScripts('bls12-381.js', 'verifier.js', 'site-hosts.js');
+//
+// What this worker and Firefox's do alike is in shared.js (Shared), one
+// copy for both: which page of which site a URL is, the stored state, the
+// registry's two endpoints, what a tab is told, the upkeep. What is here
+// is Chrome's own: the rules, the tabs, and the bytes a tab is given.
+importScripts('bls12-381.js', 'verifier.js', 'site-hosts.js', 'shared.js');
 // Everything Chrome removes for one origin that a page there keeps and
 // reads back, or that answers for it: removed once, when the origin is
 // first covered (clearOrigin). A tab's sessionStorage is the tab's, and no
@@ -97,35 +102,13 @@ SiteHosts.setup({
   options: () => ({ provider: twoRpcs, providerOnly: true, providerName: 'two RPCs' }),
 });
 
-const HOSTS = [Verifier.DEFAULTS.canister, Verifier.DEFAULTS.git];
-// A site's host is one of HOSTS, or a site host's id.
-const isSiteHost = host => !HOSTS.includes(host);
-// A page at an origin of its own: a pinned domain's, or a site host's.
-const own = at => Boolean(at && (at.domain || at.siteHost));
-const originOf = host => 'https://' + host + '.raw.icp0.io';
-// The pinned domains, each the site of one repo. Where its page is
-// checked: at the repo's site host, when the git canister names one and
-// it is known for that repo's (SiteHosts.resolve); else on the git
-// canister's own host.
-const PINNED_DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo }));
-// And the names learned under a zone (Verifier.DEFAULTS.zones; site-
-// hosts.js `name`), each the site its site host certifies it for: `id` is
-// that host. Read after SiteHosts.ready.
-const DOMAINS = () => [...PINNED_DOMAINS, ...SiteHosts.names()];
-const hostOfDomain = d => d.id || SiteHosts.hostFor(d.repo) || Verifier.DEFAULTS.git;
+// From shared.js, as Firefox's worker has them.
+const { HOSTS, isSiteHost, own, PINNED_DOMAINS, DOMAINS, hostOfDomain, REFRESH_MINUTES, SITE_SANDBOX, sandboxed, twoRpcs,
+  exclusive, load, save, PAGES, siteUrl, keyOf, siteOf, allowedKey, allowed, summary, shown, looks, answeredByWorker, checked,
+  nameAt, resolveRepo, settled } = Shared;
 const domainsOf = (host, repo) => DOMAINS().filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => d.domain);
 // The domain a URL is at, pinned or learned, or undefined.
 const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS().find(d => o === 'https://' + d.domain); } catch (_) { return undefined; } };
-// Before a URL at a domain is read as a site's (siteOf): at a name under
-// a zone, whose it is; at a pinned domain, which host its repo has. Each
-// asked if it is not known or the answer is old.
-const settled = async href => {
-  await SiteHosts.ready;
-  const z = SiteHosts.zoneName(href);
-  if (z) return nameAt(z);
-  const d = PINNED_DOMAINS.find(d => { try { return new URL(href).origin === 'https://' + d.domain; } catch (_) { return false; } });
-  if (d) await resolveRepo(d.repo);
-};
 // A domain is another site's than it was, or a site's for the first time:
 // every page kept for the sites it was and is goes, with its rules (two
 // pinned policies at one address would each refuse the other's scripts,
@@ -140,68 +123,18 @@ const forgetSites = repos => exclusive(async () => {
   }
   await save(sites);
 });
-// Learn whose a name under a zone is (again, with `force`). The first
-// time it is a site's, what its origin kept from before goes (clearOnce),
-// and its service workers.
-async function nameAt(name, force) {
-  const was = SiteHosts.named(name);
-  const now = await SiteHosts.name(name, force).catch(() => was);
-  if ((was && was.id) === (now && now.id) && (was && was.repo) === (now && now.repo)) return;
-  await forgetSites([was && was.repo, now && now.repo].filter(Boolean));
-  if (now) { await clearWorkers([name]).catch(() => {}); await clearOnce().catch(() => {}); }
-}
-// Ask which host a pinned domain's repo has (again, with `force`). When
-// the answer changes, the domain is another site's in state from then on
-// (the site on the other host), and what was kept for the repo goes.
-async function resolveRepo(repo, force) {
-  const was = SiteHosts.hostFor(repo);
-  const now = await SiteHosts.resolve(repo, force).catch(() => was);
-  if (now !== was) await forgetSites([repo]);
-}
-// The registry is read through both; they must return the same answer.
-const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];
-const REFRESH_MINUTES = 10;
 const PINNED_PRIORITY = 2, ALLOW_PRIORITY = 3;
 // Session rule ids: a site's pinned policy from 100, and at its pinned
 // domains its id plus 1,000,000; a tab's backend allow rules from 10000
 // (one per canister, below 50000); a tab's "open anyway" from 50000 for its
 // policy and from 60000 for its calls.
 const BACKEND_RULE_BASE = 10_000, ALLOW_BASE = 50_000, TAB_CALLS_BASE = 60_000, DOMAIN_RULE_BASE = 1_000_000;
-// The sandbox the git canister sends, certified, on every page of its /site
-// family (crates/git/src/site.rs SITE_SANDBOX): an origin of its own for
-// each page, so one tenant's script cannot reach another's pages, storage
-// or the canister's own. Never allow-same-origin, which would undo it.
-// tools/extension-hosts-test.mjs holds it to the canister's, word for word.
-const SITE_SANDBOX = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
-const sandboxed = policy => policy.replace(/[\s;]*$/, '') + '; ' + SITE_SANDBOX;
 // The IC's API on every host that serves it: canister calls, subnet reads
 // and the status endpoint, under /api/vN/. Not a canister's own /api/
 // routes on the gateway (ic-git's JSON API, whatever a repo is named).
 const API_HOSTS = '^https://([a-z0-9-]+\\.)*(icp-api\\.io|icp0\\.io|ic0\\.app)/api/v[0-9]+/(canister/|subnet/|status)';
 // Where a site's page can be: the hosts and the pinned domains.
 const SITE_DOMAINS = [...HOSTS.map(h => h + '.raw.icp0.io'), ...PINNED_DOMAINS.map(d => d.domain)];
-
-const twoRpcs = {
-  async request({ method, params = [] }) {
-    const answers = await Promise.all(RPCS.map(async url => {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      const body = await res.json();
-      if (body.error) throw new Error(new URL(url).host + ': ' + (body.error.message || JSON.stringify(body.error)));
-      return body.result;
-    }));
-    if (answers[0] !== answers[1]) throw new Error('the two registry endpoints disagree on ' + method);
-    return answers[0];
-  },
-};
-
-// --- state (storage.session: it outlives this worker, not the browser) ---
-const load = async () => (await chrome.storage.session.get('sites')).sites || {};
-const save = async sites => chrome.storage.session.set({ sites });
 
 // A page of a repo's site, as a DNR regex. The entrypoint (`path` empty):
 // /site/<repo>/ or its index.html, and the root of each domain pinned to
@@ -211,8 +144,6 @@ const save = async sites => chrome.storage.session.set({ sites });
 // covered by no record and keep the static policy, as does an address at
 // an origin of a site's own until its page is checked.
 const escape = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-// A site's page: under /site/ on a host, or at a site host's own origin.
-const siteUrl = (host, repo, path = '') => (isSiteHost(host) ? SiteHosts.origin(host) + '/' : originOf(host) + '/site/' + encodeURIComponent(repo) + '/') + path;
 // A user name in the URL is no part of the origin, so it is allowed, as
 // siteOf allows it. Without `domains`, the site's host only.
 const entryRegexOf = (urls, path = '') => '^https://([^/?#@]*@)?(' + urls
@@ -223,37 +154,8 @@ const entryRegex = (host, repo, domains = true, path = '') => entryRegexOf([site
 const entryCondition = (host, repo, domains = true, path = '') => ({ regexFilter: entryRegex(host, repo, domains, path), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
 // That page at the domains pinned to a site, and nothing on its host.
 const domainCondition = (host, repo, path = '') => ({ regexFilter: entryRegexOf(domainsOf(host, repo).map(d => 'https://' + d + '/'), path), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
-// A page's key in state: its site's (host and repo), and for a page other
-// than the entrypoint its path after a line feed, which no URL's path
-// holds. siteKey: the site's part of it.
-const keyOf = (host, repo, path = '') => host + '/' + repo + (path ? '\n' + path : '');
+// The site's part of a page's key in state (keyOf).
 const siteKey = key => key.split('\n')[0];
-
-// Which page of which site a URL is -- { host, repo, path, domain,
-// siteHost } -- or null. `path` is empty for the entrypoint. On the two
-// hosts only a site's entrypoint is a page of it. A pinned domain's pages
-// are its site's, the same site as on the host that serves it (the git
-// canister's, or the repo's site host: `siteHost`), with the same checked
-// state; `domain` says the page is at the domain. A known site host's
-// pages are its site's, a site of its own (`siteHost`; its host is the
-// site host's id). Reads the known site hosts, and which of the pinned
-// domains' repos have one: after SiteHosts.ready, and for a URL at a
-// pinned domain after settled().
-function siteOf(href) {
-  if (SiteHosts.covers(href)) return SiteHosts.at(href);
-  try {
-    const u = new URL(href);
-    const d = DOMAINS().find(d => u.origin === 'https://' + d.domain);
-    if (d) {
-      const path = SiteHosts.pagePath(u.pathname), host = hostOfDomain(d);
-      return path === null ? null : { host, repo: d.repo, domain: d.domain, path, ...(isSiteHost(host) ? { siteHost: true } : {}) };
-    }
-    const host = HOSTS.find(h => u.origin === originOf(h));
-    if (!host) return null;
-    const m = /^\/site\/([^/]+)\/(index\.html)?$/.exec(u.pathname);
-    return m ? { host, repo: decodeURIComponent(m[1]), path: '' } : null;
-  } catch (_) { return null; } // not a URL, or a malformed escape
-}
 
 // Session rule ids: one per page, the lowest free from 100 up (below the
 // backends' base), remembered in state.
@@ -354,42 +256,12 @@ const clearWorkers = domains => chrome.browsingData.remove({ origins: domains.ma
 // When each tab last had them removed, so a page that is still controlled
 // after that is stopped, not reloaded again.
 const clearedFor = new Map();
-// And once for each pinned domain, the first time a package that covers
-// it runs (storage.local keeps which): everything else its origin keeps
-// (ORIGIN_DATA), which a page that ran there before could have left for
-// the checked page to read as its own. Not again after: what the checked
-// page keeps is its user's. A package before this one removed service
-// workers and their caches only, so a domain it covered is cleared once by
-// this one.
-async function clearOnce() {
-  const { clearedDomains = [] } = await chrome.storage.local.get('clearedDomains');
-  await SiteHosts.ready;
-  for (const d of DOMAINS().map(d => d.domain).filter(d => !clearedDomains.includes(d))) {
-    if (await clearOrigin('https://' + d).then(() => true, () => false)) clearedDomains.push(d);
-  }
-  await chrome.storage.local.set({ clearedDomains });
-}
-async function clearAll() {
-  await SiteHosts.ready;
-  await clearWorkers(DOMAINS().map(d => d.domain)).catch(() => {});
-  await clearOnce().catch(() => {});
-  // A tab already at a pinned domain was loaded before this package ran
-  // there (at install, or by a worker since removed): it loads again.
-  for (const d of DOMAINS()) for (const t of await chrome.tabs.query({ url: 'https://' + d.domain + '/*' }).catch(() => [])) chrome.tabs.reload(t.id).catch(() => {});
-}
-chrome.runtime.onInstalled.addListener(clearAll);
-chrome.runtime.onStartup.addListener(clearAll);
+// What else a domain's origin kept from before it was covered is removed
+// once (Shared.clearOnce, with clearOrigin above), and all of it is done
+// at install and at every start (Shared.clearAll).
 
 // --- verification ---
 const inFlight = new Map();
-// Updates to the stored sites run one at a time: two repos finishing together
-// would otherwise take the same rule id and overwrite each other's entry.
-let stateQueue = Promise.resolve();
-const exclusive = fn => {
-  const p = stateQueue.then(fn);
-  stateQueue = p.catch(() => {});
-  return p;
-};
 
 // Full check: registry record, served bytes, object walk, reference scan,
 // the policy to pin, and the backends the page may call -- all as `host`
@@ -397,25 +269,9 @@ const exclusive = fn => {
 function verifySite(host, repo, path = '') {
   const key = keyOf(host, repo, path);
   if (inFlight.has(key)) return inFlight.get(key);
-  const run = (async () => {
-    // At a site host, the repo it serves is its own certified word, and
-    // must be the one it was learned with.
-    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
-    const r = await Verifier.verify(opts);
-    // The backends only matter for a page that will run: a page that failed
-    // runs nothing, and its stop page should say why it failed, not what
-    // its backend is.
-    if (r.verified) {
-      const be = await Verifier.checkBackends(repo, { ...opts, host: r.host }).catch(e => ({ ok: false, warning: '', backends: [], allowed: [],
-        check: { id: 'G', ok: false, label: 'the canisters the page may call are approved or system canisters', detail: e.message || String(e) } }));
-      r.checks.push(be.check);
-      r.verified = be.ok;
-      r.backends = be.backends;
-      r.allowedBackends = be.allowed;
-      r.warning = be.warning;
-    }
-    return exclusive(() => record(host, repo, r, path));
-  })();
+  // The core's check and its judging of the backends (Shared.checked),
+  // then what it found pinned and kept.
+  const run = checked(host, repo, path).then(r => exclusive(() => record(host, repo, r, path)));
   inFlight.set(key, run);
   run.finally(() => inFlight.delete(key)).catch(() => {});
   return run;
@@ -425,7 +281,6 @@ function verifySite(host, repo, path = '') {
 // other than its entrypoint are kept up to PAGES of them: past that the
 // one checked longest ago goes, its rule with it, and is checked again
 // when a tab next loads it.
-const PAGES = 16;
 async function record(host, repo, r, path = '') {
   const sites = await load();
   const key = keyOf(host, repo, path);
@@ -475,28 +330,17 @@ async function recheck(site) {
 }
 
 // --- tabs: what each one is showing ---
-const allowedKey = (tabId, key) => tabId + ':' + key;
-
-async function allowed(tabId, key) {
-  const { allowed = {} } = await chrome.storage.session.get('allowed');
-  return Boolean(allowed[allowedKey(tabId, key)]);
-}
-
 function badge(tabId, state, site) {
   // A verified page with a warning on its backends (ungoverned, or a stale
   // certificate): shown, and said in the core's words.
   if (state === 'verified' && site && site.warning) state = 'warned';
+  // The states both workers show (Shared.looks), and Chrome's own: here a
+  // page that did not verify is shown with its scripts blocked.
   const look = {
-    verified: ['OK', '#1a7f37', 'verified at commit ' + (site && site.commit || '').slice(0, 12) + '; its backends are approved or system canisters'],
-    warned: ['OK', '#b35c00', 'verified at commit ' + (site && site.commit || '').slice(0, 12) + ', but ' + (site && site.warning || '')],
-    checking: ['...', '#6b6b6b', 'checking against its registry record'],
+    ...looks(site),
     failed: ['!', '#b3261e', 'NOT verified -- its scripts are blocked'],
     unpinnable: ['!', '#b3261e', 'verified, but its scripts cannot be pinned -- they are blocked'],
-    allowed: ['!', '#b35c00', 'NOT verified -- running anyway, as you chose'],
-    uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
     learning: ['...', '#6b6b6b', 'this page says it is an ic-git site: checking whether its canister is a site host; its scripts are blocked until then'],
-    claims: ['!', '#b35c00', 'this page says it is an ic-git site, but its canister could not be confirmed as a site host of the git canister: its scripts are blocked'],
-    moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
     none: ['', '#6b6b6b', 'no verdict on this page'],
   }[state];
   chrome.action.setBadgeText({ tabId, text: look[0] }).catch(() => {});
@@ -514,16 +358,12 @@ const tell = (tabId, msg) => chrome.tabs.sendMessage(tabId, msg).catch(() => {})
 // that comes later cannot put OK on a stop page or on another page.
 const given = new Map();
 
-// Which site a tab's OK is about, once the badge says it: kept in
-// storage.session as well, because Chrome ends an idle worker (after 30
-// seconds) and keeps the tab's badge, and a worker started again has an
-// empty `given`. moved() reads it there when `given` has nothing for the
-// tab; whatever takes a tab's verdict back takes this too (`forget`).
-const shown = {
-  get: async tabId => { const k = 'shown:' + tabId; return (await chrome.storage.session.get(k))[k]; },
-  set: (tabId, key) => chrome.storage.session.set({ ['shown:' + tabId]: key }).catch(() => {}),
-  drop: tabId => chrome.storage.session.remove('shown:' + tabId).catch(() => {}),
-};
+// Which site a tab's OK is about, once the badge says it, is kept in
+// storage.session as well (Shared.shown, here the page's key), because
+// Chrome ends an idle worker (after 30 seconds) and keeps the tab's badge,
+// and a worker started again has an empty `given`. moved() reads it there
+// when `given` has nothing for the tab; whatever takes a tab's verdict
+// back takes this too (`forget`).
 const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
 
 // The badge is a verdict on the page at the address the tab shows, and
@@ -609,10 +449,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     const domain = hostId ? SiteHosts.domain(hostId) : at ? at.domain : DOMAINS().map(d => d.domain).find(d => { try { return new URL(href).origin === 'https://' + d; } catch (_) { return false; } });
     const again = domain && Date.now() - (clearedFor.get(tabId) || 0) < 60_000;
     const cleared = domain && !again && await clearWorkers([domain]).then(() => true, () => false);
-    const site = { repo: at ? at.repo : '', status: 'failed', openAnyway: false, checks: [{ id: 'W', ok: false, label: 'the page comes from the network, not a service worker',
-      detail: cleared ? 'a service worker at ' + domain + ' answered for it; it has been removed, and the page loads again'
-        : domain ? 'a service worker at ' + domain + ' still answers for it after it was removed'
-        : 'a service worker answers for it, which this extension cannot check: no page it may hold registers one, so it was put there some other way; remove this site\'s data in the browser\'s settings' }] };
+    const site = answeredByWorker(at ? at.repo : '', domain, cleared);
     await tabRules(tabId, null, []);
     if (cleared) {
       clearedFor.set(tabId, Date.now());
@@ -726,15 +563,6 @@ async function written(tabId, host, repo, ok, navStart, ownOrigin, path = '') {
   return { ok: true };
 }
 
-// What the page needs to draw, and nothing it could misuse. At an origin
-// of its own (`domain`: a pinned domain, a site host) no "open anyway".
-const summary = (site, domain) => ({
-  repo: site.repo, commit: site.commit || null, checks: site.checks || [],
-  via: site.via || null, policyError: site.policyError || null,
-  backends: site.backends || [], warning: site.warning || '',
-  openAnyway: !domain && site.openAnyway !== false,
-});
-
 // "Open anyway": run this tab's copy of the site without the pinned
 // policy, until the tab closes. Behind a deliberate second click in the
 // page; recorded so the badge keeps saying so. On the site's host only,
@@ -836,24 +664,10 @@ chrome.webRequest.onHeadersReceived.addListener(d => {
   });
 }, { urls: ['https://*.icp0.io/*'], types: ['main_frame'] }, ['responseHeaders']);
 
-// The site hosts' rules and content scripts persist, but a package update
-// may have changed what they are: made again at install and at start.
-chrome.runtime.onInstalled.addListener(() => SiteHosts.cover().catch(() => {}));
-chrome.runtime.onStartup.addListener(() => SiteHosts.cover().catch(() => {}));
-
-// Keep what is pinned current: a republished record or a redeploy changes
-// the policy, and the next visit should not be the one to find out.
-// Created once: this runs on every worker start, and creating it again
-// would restart its period, so a worker woken by visits would never refresh.
-chrome.alarms.get('refresh').then(a => { if (!a) chrome.alarms.create('refresh', { periodInMinutes: REFRESH_MINUTES }); });
-chrome.alarms.onAlarm.addListener(async alarm => {
-  if (alarm.name !== 'refresh') return;
-  await SiteHosts.reread().catch(() => {});
-  // Which of the pinned domains' repos have a site host: asked again.
-  for (const repo of new Set(PINNED_DOMAINS.map(d => d.repo))) await resolveRepo(repo, true);
-  // And whose each learned name is.
-  for (const n of SiteHosts.names()) await nameAt(n.domain, true);
-  // Each site's entrypoint. Its other pages are checked again when a tab
-  // next loads one (visit), which is when it matters.
-  for (const site of Object.values(await load())) if (!site.path) await verifySite(site.host, site.repo).catch(() => {});
-});
+// What both workers do at install, at every start and every ten minutes
+// (shared.js): what each domain's origin kept from before it was covered
+// is removed, the site hosts' rules and content scripts are made again,
+// and what is pinned is kept current -- a republished record or a redeploy
+// changes the policy, and the next visit should not be the one to find
+// out. With this worker's own of each.
+Shared.setup({ clearOrigin, clearWorkers, forgetSites, verifySite });

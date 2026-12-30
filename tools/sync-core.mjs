@@ -8,11 +8,21 @@
 //     is that file's hash;
 //   - extension/ and extension-firefox/, as bls12-381.js and verifier.js,
 //     whole: an extension can load only files inside its own package.
+// Two parts of the core are carried on their own, each between the two
+// marker lines it has in the core:
+//   - browser/index.html (the console), its "// === codec ===" block: the
+//     readers of the IC's answers (principals, LEB128, Candid, CBOR,
+//     hash-tree lookup). Until 2026-12 the console kept its own, which had
+//     drifted from the core's;
+//   - tools/verify.mjs, its "// === shared: unverifiableSubresource ==="
+//     block: check E's walk. Until 2026-12 it was pasted in by hand and
+//     held to the core's by tools/loader-test.mjs alone.
 // It also copies extension/content.js, the content script both extensions
-// share, and extension/site-hosts.js, which both workers load, to
-// extension-firefox/.
-// Edits go to core/verifier.js, extension/content.js and
-// extension/site-hosts.js, and are synced
+// share, and extension/site-hosts.js and extension/shared.js, which both
+// workers load, to extension-firefox/. Until 2026-12 what is in shared.js
+// was written out in each background.js, and the two had drifted.
+// Edits go to core/verifier.js, extension/content.js,
+// extension/site-hosts.js and extension/shared.js, and are synced
 // from here; core/bls12-381.js is regenerated, never edited.
 //
 // The core is also a package other projects carry a copy of (ic-vote's
@@ -44,20 +54,37 @@ const block = (file, START, END) => {
 };
 const core = block('core/verifier.js', '// === core ===', '// === end core ===');
 const bls = block('core/bls12-381.js', '// === bls ===', '// === end bls ===');
-const loaderUrl = new URL('../loader/index.html', import.meta.url);
-const loader = readFileSync(loaderUrl, 'utf8');
-let want = loader;
-for (const { text, START, END } of [bls, core]) {
-  const a = want.indexOf(START), b = want.indexOf(END);
-  if (a === -1 || b < a) {
-    console.error(`loader/index.html has no ${START} block to replace`);
+// A part of the core, from its START line to its END line.
+const part = (START, END) => {
+  const a = core.text.indexOf(START), b = core.text.indexOf(END);
+  if (a === -1 || b < a || core.text.indexOf(START, a + 1) !== -1) {
+    console.error(`core/verifier.js must hold one "${START}" .. "${END}" block`);
     process.exit(2);
   }
-  want = want.slice(0, a) + text + want.slice(b + END.length);
-}
-const copies = [
-  { name: 'loader/index.html', url: loaderUrl, now: loader, want },
-];
+  return { text: core.text.slice(a, b + END.length), START, END };
+};
+const codec = part('// === codec ===', '// === end codec ===');
+const scanner = part('// === shared: unverifiableSubresource ===', '// === end shared ===');
+const copies = [];
+// `file` with each block written over the one between the same two lines
+// there, which it must hold once.
+const spliced = (file, blocks) => {
+  const url = new URL('../' + file, import.meta.url);
+  const now = readFileSync(url, 'utf8');
+  let want = now;
+  for (const { text, START, END } of blocks) {
+    const a = want.indexOf(START), b = want.indexOf(END);
+    if (a === -1 || b < a) {
+      console.error(`${file} has no ${START} block to replace`);
+      process.exit(2);
+    }
+    want = want.slice(0, a) + text + want.slice(b + END.length);
+  }
+  copies.push({ name: file, url, now, want });
+};
+spliced('loader/index.html', [bls, core]);
+spliced('browser/index.html', [codec]);
+spliced('tools/verify.mjs', [scanner]);
 const whole = (name, want) => {
   const url = new URL('../' + name, import.meta.url);
   copies.push({ name, url, now: existsSync(url) ? readFileSync(url, 'utf8') : '', want });
@@ -68,6 +95,7 @@ whole('extension/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/content.js', readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8'));
 whole('extension-firefox/site-hosts.js', readFileSync(new URL('../extension/site-hosts.js', import.meta.url), 'utf8'));
+whole('extension-firefox/shared.js', readFileSync(new URL('../extension/shared.js', import.meta.url), 'utf8'));
 const stale = copies.filter(c => c.now !== c.want);
 
 // --- the release list (core/RELEASES) ---

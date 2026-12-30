@@ -8,7 +8,8 @@
 //     that owns it, and nothing tampered is ever reported certified --
 //     a flipped signature, an altered leaf, a wrong root key, a canister
 //     outside the delegated ranges, a nested delegation, a pruned path, a
-//     reply with no certificate, and the core loaded without the BLS code;
+//     reply with no certificate, a reply or a certificate cut short at any
+//     byte or with a byte after it, and the core loaded without the BLS code;
 //   - freshness: a certificate older than the bound is stale, not failed;
 //   - checkBackends, offline over the same vectors: a canister under the NNS
 //     root is a system canister; one under anyone else is ungoverned and
@@ -223,6 +224,38 @@ for (const id of [UMOBS, LEDGER]) {
   pass('a reply without a certificate, an HTTP error, and a bad id fail C1 before anything is believed');
 }
 
+// --- where the bytes end. The CBOR reader once indexed its buffer bare: a
+// read past the end gave undefined, which arithmetic made a number of, so
+// a reply cut short decoded to something, and bytes after a complete value
+// were never looked at. Every proper prefix of a reply is refused as
+// truncated, and a reply or a certificate with a byte after it as over-long,
+// at C1, before anything is believed.
+for (const id of [UMOBS, LEDGER]) {
+  const whole = unhex(vectors[id].reply_hex);
+  for (let n = 0; n < whole.length; n++) {
+    const detail = failedAt(await run(id, whole.slice(0, n)), 'C1');
+    assert.match(detail, /^cbor: truncated/, n + ' of ' + whole.length + ' bytes: ' + detail);
+  }
+  assert.match(failedAt(await run(id, concat(whole, Uint8Array.of(0))), 'C1'), /^cbor: 1 bytes follow the value/);
+  const { body, cert } = parts(id);
+  assert.match(failedAt(await run(id, enc({ ...body, certificate: concat(enc(cert), Uint8Array.of(0xf6)) })), 'C1'), /^cbor: 1 bytes follow the value/);
+  assert.match(failedAt(await run(id, enc({ ...body, certificate: enc(cert).slice(0, -1) })), 'C1'), /^cbor: truncated/);
+  pass(`${id}: each of the reply's ${whole.length} proper prefixes is refused as truncated, and a reply or a certificate with a byte after it as over-long (C1)`);
+}
+// The delegation's certificate, inside the signed-over envelope but not
+// itself under the outer signature, is read the same way (C2).
+{
+  const { body, cert } = parts(UMOBS);
+  for (const [what, bytes, want] of [
+    ['a byte after it', concat(cert.delegation.certificate, Uint8Array.of(0)), /^cbor: 1 bytes follow the value/],
+    ['its last byte gone', cert.delegation.certificate.slice(0, -1), /^cbor: truncated/]]) {
+    const c = structuredClone(cert);
+    c.delegation = { ...c.delegation, certificate: bytes };
+    assert.match(failedAt(await run(UMOBS, rebuild(body, c)), 'C2'), want, what);
+  }
+  pass('a delegation certificate with a byte after it, or one short, is refused (C2)');
+}
+
 // --- forged shapes. A hash tree's labels, leaves and pruned hashes are byte
 // strings, and so are the bounds of a delegation's canister ranges. The
 // reader once took other CBOR in their place: an array hashed as its
@@ -339,6 +372,36 @@ for (const id of [UMOBS, LEDGER]) {
   r = await judge([UMOBS], { canister: owner, provider: { request: async () => { throw new Error('rpc down'); } } });
   assert.equal(r.backends[0].kind, 'unreadable'); assert.match(r.backends[0].detail, /record could not be read/);
   pass('under ic-git alone with the registry unreachable: unreadable, not allowed');
+  // An answer that is not three ABI words, as hex, or whose words a
+  // bytes20 and a uint64 do not fill, is no answer of the registry's: the
+  // record is unread, which is neither approved nor "no record". The core
+  // once looked at its length alone.
+  const good = '0x' + word('ab'.repeat(20)) + umobs.moduleHash + (1_700_000_000).toString(16).padStart(64, '0');
+  const answering = ret => ({ request: async ({ method }) => method === 'eth_chainId' ? '0xaa36a7' : ret });
+  r = await judge([UMOBS], { canister: owner, provider: answering(good) });
+  assert.equal(r.backends[0].kind, 'approved');
+  r = await judge([UMOBS], { canister: owner, provider: answering(good.toUpperCase().replace('0X', '0x')) });
+  assert.equal(r.backends[0].kind, 'approved', 'hex in capitals is the same record');
+  for (const [what, ret] of [
+    ['no 0x', good.slice(2)], ['a word more', good + '0'.repeat(64)], ['a digit short', good.slice(0, -1)], ['a digit more', good + '0'],
+    ['not hex', good.slice(0, 100) + 'zz' + good.slice(102)], ['not text', 7], ['nothing', undefined], ['null', null],
+    ['a bytes20 that overflows its 20 bytes', good.slice(0, 42) + 'f' + good.slice(43)],
+    ['a uint64 that overflows its 8 bytes', good.slice(0, 130) + '1' + good.slice(131)],
+  ]) {
+    r = await judge([UMOBS], { canister: owner, provider: answering(ret) });
+    assert.equal(r.backends[0].kind, 'unreadable', what + ': ' + JSON.stringify(r.backends[0]));
+    assert.match(r.backends[0].detail, /record could not be read: the registry's answer/, what);
+    assert.ok(!r.ok, what);
+  }
+  r = await judge([UMOBS], { canister: owner, provider: answering('0x') });
+  assert.equal(r.backends[0].kind, 'blocked'); assert.match(r.backends[0].detail, /no "r#app" record/);
+  pass('a registry answer that is not three ABI words of hex, or overflows a word, is unread: unreadable, never a record');
+  // The chain a provider names, as hex or it is no chain's.
+  for (const chain of ['0xaa36a7 and more', 'aa36a7', 11155111, '11155111', '', null]) {
+    r = await judge([UMOBS], { canister: owner, provider: { request: async ({ method }) => method === 'eth_chainId' ? chain : good } });
+    assert.equal(r.backends[0].kind, 'unreadable', JSON.stringify(chain));
+  }
+  pass('a provider whose eth_chainId is not a chain id, as hex, is on no chain: nothing is read through it');
 
   r = await judge([UMOBS], { fetch: fetchFor({}, UMOBS) });
   assert.equal(r.backends[0].kind, 'unreadable'); assert.ok(!r.ok); assert.match(r.backends[0].detail, /could not be certified/);

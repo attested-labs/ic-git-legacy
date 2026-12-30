@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Checks the console's inline Candid/CBOR code (browser/index.html, the
-// "candid" block) against encodings produced by the Rust candid crate:
+// "candid" block, which carries the core's readers: tools/sync-core.mjs)
+// against encodings produced by the Rust candid crate:
 //   cargo test -q -p authority_canister --test candid_vectors -- --nocapture > vectors.txt
 //   node tools/console-codec-test.mjs vectors.txt
 import { readFileSync } from 'node:fs';
@@ -113,9 +114,14 @@ const lbl = s => bstr(te.encode(s));
 const tree = arr([2], lbl('request_status'), arr([2], bstr(id), arr([1], arr([2], lbl('reply'), arr([3], bstr(reply))), arr([2], lbl('status'), arr([3], bstr(te.encode('replied')))))));
 const cert = Uint8Array.from([0xa1, ...tstr('tree'), ...tree]);
 const parsed = IC.cbor(cert);
-assert.deepEqual(IC.decode(IC.lookup(parsed.tree, ['request_status', id, 'reply']))[0], { Ok: null });
-assert.equal(new TextDecoder().decode(IC.lookup(parsed.tree, ['request_status', id, 'status'])), 'replied');
-assert.equal(IC.lookup(parsed.tree, ['request_status', id, 'nope']), undefined);
+// The lookup is the core's: it says found, absent or unknown, where the
+// console's own answered undefined for the last two alike.
+const at = leaf => IC.lookup(parsed.tree, ['request_status', id, leaf]);
+assert.equal(at('reply').status, 'found');
+assert.deepEqual(IC.decode(at('reply').value)[0], { Ok: null });
+assert.equal(at('status').status, 'found');
+assert.equal(new TextDecoder().decode(at('status').value), 'replied');
+assert.deepEqual(at('nope'), { status: 'absent' });
 
 // Request id: the IC spec's worked example for a content map.
 const spec = { request_type: 'call', canister_id: Uint8Array.from([0, 0, 0, 0, 0, 0, 4, 210]), method_name: 'hello', arg: Uint8Array.from([68, 73, 68, 76, 0, 253, 42]) };

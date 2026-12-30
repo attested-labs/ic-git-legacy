@@ -157,27 +157,270 @@ button.danger:disabled { opacity:.45; cursor:not-allowed; }
 <main id="main"><p class="muted">loading&hellip;</p></main>
 <script>
 // === candid ===
-// Minimal Candid, CBOR, and IC certificate handling for the console. Enough of
-// each for the calls this page makes and the replies it reads; tested against
-// encodings produced by the Rust candid crate (tools/console-codec-test.mjs).
+// Candid, CBOR, and IC certificate handling for the console. The readers --
+// principals, LEB128, Candid replies, CBOR and hash-tree lookup -- are the
+// verification core's (core/verifier.js), carried here between the
+// "=== codec ===" lines and written by `node tools/sync-core.mjs`; the
+// Candid encoder, the names of the fields this page reads, and callResult
+// are the console's own. Tested against encodings produced by the Rust
+// candid crate (tools/console-codec-test.mjs) and against truncated and
+// over-long ones (tools/codec-test.mjs).
 const IC = (() => {
   'use strict';
   const te = new TextEncoder(), td = new TextDecoder();
   const big = v => typeof v === 'bigint' ? v : BigInt(v);
-  function uleb(n) { n = big(n); const out = []; do { let b = Number(n & 0x7fn); n >>= 7n; if (n) b |= 0x80; out.push(b); } while (n); return out; }
+  // === codec ===
+  // Principals, LEB128, Candid replies, CBOR and hash-tree lookup: what
+  // every reader of the IC's answers here needs. browser/index.html (the
+  // console) carries a byte-identical copy between the same two lines:
+  // `node tools/sync-core.mjs` writes it there, and --check fails when the
+  // two differ. Edits go here. The block reads `te` and `td` (a TextEncoder
+  // and a TextDecoder) from around it and nothing else. Until 2026-12 the
+  // console kept its own of each, and the two had drifted: its lookup
+  // answered a pruned path as it did an absent one, and neither side's
+  // decoders knew where their bytes ended.
+  const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+  const CRC = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = b => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  // A principal's bytes from its text: base32 of a CRC-32 and the bytes.
+  // Text too short to hold the checksum is refused, not read as a
+  // checksum of zeros (which is the empty principal's).
+  function principalBytes(text) {
+    let bits = 0, val = 0; const out = [];
+    for (const ch of String(text).toLowerCase().replace(/-/g, '')) {
+      const i = B32.indexOf(ch); if (i < 0) throw new Error('bad canister id: ' + text);
+      val = (val << 5) | i; bits += 5;
+      if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+    }
+    const b = Uint8Array.from(out.slice(4));
+    if (out.length < 4 || ((out[0] << 24) | (out[1] << 16) | (out[2] << 8) | out[3]) >>> 0 !== crc32(b)) throw new Error('bad canister id checksum: ' + text);
+    return b;
+  }
+  function principalText(bytes) {
+    const c = crc32(bytes), all = Uint8Array.of(c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255, c & 255, ...bytes);
+    let bits = 0, val = 0, s = '';
+    for (const b of all) { val = ((val << 8) | b) >>> 0; bits += 8; while (bits >= 5) { s += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+    if (bits) s += B32[(val << (5 - bits)) & 31];
+    return s.match(/.{1,5}/g).join('-');
+  }
+  // Unsigned LEB128 of a number or a bigint, not negative.
+  const uleb = n => { n = BigInt(n); if (n < 0n) throw new Error('leb128: negative'); const o = []; do { let b = Number(n & 0x7fn); n >>= 7n; if (n) b |= 0x80; o.push(b); } while (n); return o; };
+  // A Candid field's id: the hash of its name.
+  const idlHash = s => { let h = 0; for (const c of te.encode(s)) h = (Math.imul(h, 223) + c) >>> 0; return h; };
+
+  // A reader over the bytes `b` that takes nothing past their end: every
+  // read says so (`what`: truncated) where it would run out, and end()
+  // refuses bytes left over after a whole value. Until 2026-12 the
+  // decoders below indexed the buffer bare: a read past the end gave
+  // undefined, which arithmetic turned into NaN or zero and a length
+  // into an empty slice, so a truncated answer decoded to something, and
+  // whatever followed a complete value was never looked at.
+  const LEB_MAX = 40; // bytes of one LEB128 number: 280 bits, past any nat read here
+  function reader(b, what) {
+    if (Object.prototype.toString.call(b) !== '[object Uint8Array]') throw new Error(what + ': not bytes');
+    let p = 0;
+    const short = () => { throw new Error(what + ': truncated: its ' + b.length + ' bytes end inside a value'); };
+    const r = {
+      left: () => b.length - p,
+      byte: () => p < b.length ? b[p++] : short(),
+      peek: () => p < b.length ? b[p] : short(),
+      // The next `n` bytes, a copy; `n` a number or a bigint, as it was read.
+      take: n => { if (!(n >= 0 && n <= b.length - p)) short(); const a = b.slice(p, p + Number(n)); p += a.length; return a; },
+      // LEB128, unsigned or signed, as a bigint.
+      leb: signed => {
+        let v = 0n, s = 0n, x;
+        do {
+          if (s === 7n * BigInt(LEB_MAX)) throw new Error(what + ': a number of more than ' + LEB_MAX + ' bytes');
+          x = r.byte(); v |= BigInt(x & 0x7f) << s; s += 7n;
+        } while (x & 0x80);
+        return signed && x & 0x40 ? v - (1n << s) : v;
+      },
+      // One that must fit a number: a count, a length, a type.
+      int: signed => { const v = r.leb(signed); if (v > 9007199254740991n || v < -9007199254740991n) throw new Error(what + ': a count or a type out of range'); return Number(v); },
+      end: () => { if (p !== b.length) throw new Error(what + ': ' + (b.length - p) + ' bytes follow the value'); },
+    };
+    return r;
+  }
+
+  // Candid replies: opt, vec, record and variant over null, bool, nat,
+  // int, nat8, nat16, nat32, nat64, int64, text, reserved and principal --
+  // what get_object, get_site, get_site_host, http_request and the
+  // console's calls return -- with func types in the table so long as no
+  // value of one is read (an HttpResponse's streaming strategy, absent
+  // here). The whole of `b` is the reply: bytes after its last value are
+  // refused, as a reply that ends early is. `as` says what three things
+  // decode to, each with a default: a nat (a number; `as.nat` is given the
+  // bigint), a record (its field values in id order, with `ids` naming
+  // each, which field() reads by name; `as.record(ids, values)`), and a
+  // variant ({ index, value }; `as.variant(ids, index, value)`). An int,
+  // a nat64 and an int64 are bigints. A vec says how many values it holds
+  // before any is read, so one that claims more than there are bytes left
+  // is refused before it is walked: every value read here fills a byte at
+  // least (a vec of null or reserved, which fills none, is not read).
+  function candid(b, as = {}) {
+    const r = reader(b, 'candid');
+    if (b.length < 4 || td.decode(b.subarray(0, 4)) !== 'DIDL') throw new Error('reply is not candid');
+    r.take(4);
+    const nat = as.nat || Number;
+    const record = as.record || ((ids, values) => { values.ids = ids; return values; });
+    const variant = as.variant || ((ids, index, value) => ({ index, value }));
+    const table = [];
+    for (let n = r.int(); n--;) {
+      const op = r.int(true);
+      if (op === -18 || op === -19) table.push({ op, of: r.int(true) });
+      else if (op === -20 || op === -21) { const f = []; for (let m = r.int(); m--;) f.push([r.int(), r.int(true)]); table.push({ op, f }); }
+      else if (op === -22) {
+        // func: its argument and result types, then its annotations, a
+        // byte each.
+        for (let k = 0; k < 2; k++) for (let m = r.int(); m--;) r.int(true);
+        r.take(r.int());
+        table.push({ op });
+      } else throw new Error('candid: unsupported type ' + op);
+    }
+    const types = []; for (let n = r.int(); n--;) types.push(r.int(true));
+    const flag = what => { const v = r.byte(); if (v > 1) throw new Error('candid: bad ' + what); return v === 1; };
+    const val = t => {
+      if (t === -1 || t === -16) return null; // null, reserved
+      if (t === -2) return flag('bool');
+      if (t === -3) return nat(r.leb());
+      if (t === -4) return r.leb(true);
+      if (t === -5) return r.byte();
+      if (t === -6) return r.byte() | (r.byte() << 8);
+      if (t === -7) return (r.byte() | (r.byte() << 8) | (r.byte() << 16) | (r.byte() << 24)) >>> 0;
+      if (t === -8 || t === -12) { let v = 0n; for (let i = 0n; i < 64n; i += 8n) v |= BigInt(r.byte()) << i; return t === -8 ? v : BigInt.asIntN(64, v); }
+      if (t === -15) return td.decode(r.take(r.int()));
+      if (t === -24) { if (r.byte() !== 1) throw new Error('candid: bad principal'); return principalText(r.take(r.int())); }
+      const e = t >= 0 ? table[t] : undefined;
+      if (e && e.op === -18) return flag('opt') ? val(e.of) : null;
+      if (e && e.op === -19) {
+        const l = r.int();
+        if (e.of === -5) return r.take(l);
+        if (l > r.left()) throw new Error('candid: truncated: a vec of ' + l + ' values in ' + r.left() + ' bytes');
+        return Array.from({ length: l }, () => val(e.of));
+      }
+      if (e && e.op === -20) return record(e.f.map(([id]) => id), e.f.map(([, ft]) => val(ft)));
+      if (e && e.op === -21) { const i = r.int(); if (i >= e.f.length) throw new Error('candid: bad variant'); return variant(e.f.map(([id]) => id), i, val(e.f[i][1])); }
+      throw new Error('candid: cannot read type ' + t);
+    };
+    const out = types.map(val);
+    r.end();
+    return out;
+  }
+
+  // CBOR, for the IC's envelopes: non-negative integers, text, bytes,
+  // arrays and maps keyed by text, under the self-describing tag. A
+  // negative number, one past 64 bits or any other value is refused, not
+  // written as something else.
+  function cborEnc(v) {
+    const out = [0xd9, 0xd9, 0xf7];
+    const head = (mt, n) => {
+      n = BigInt(n);
+      if (n < 0n || n >= 1n << 64n) throw new Error('cbor: cannot encode ' + n);
+      if (n < 24n) return out.push((mt << 5) | Number(n));
+      const w = n < 256n ? 1 : n < 65536n ? 2 : n < 4294967296n ? 4 : 8;
+      out.push((mt << 5) | { 1: 24, 2: 25, 4: 26, 8: 27 }[w]);
+      for (let i = w - 1; i >= 0; i--) out.push(Number((n >> BigInt(8 * i)) & 255n));
+    };
+    const item = v => {
+      if (typeof v === 'bigint' || typeof v === 'number') head(0, v);
+      else if (typeof v === 'string') { const u = te.encode(v); head(3, u.length); out.push(...u); }
+      else if (v instanceof Uint8Array) { head(2, v.length); out.push(...v); }
+      else if (Array.isArray(v)) { head(4, v.length); for (const x of v) item(x); }
+      else if (v && typeof v === 'object') { const k = Object.keys(v); head(5, k.length); for (const x of k) { item(x); item(v[x]); } }
+      else throw new Error('cbor: cannot encode ' + typeof v);
+    };
+    item(v);
+    return Uint8Array.from(out);
+  }
+  // And read: integers (a bigint past 2^53), byte and text strings,
+  // arrays and maps of a stated length or running to a break, tags (read
+  // through), false, true, null and undefined (both null). Anything else
+  // -- a float, a string in chunks -- is refused. The whole of `b` is one
+  // value: bytes after it are refused, as a value that ends early is.
+  function cbor(b) {
+    const r = reader(b, 'cbor');
+    const item = () => {
+      const ib = r.byte(), mt = ib >> 5, ai = ib & 31;
+      let n = ai;
+      if (ai >= 24 && ai <= 27) { n = 0n; for (let i = 2 ** (ai - 24); i--;) n = (n << 8n) | BigInt(r.byte()); if (n <= 9007199254740991n) n = Number(n); }
+      else if (ai === 31 && (mt === 4 || mt === 5)) n = Infinity; // indefinite: runs to the 0xff break
+      else if (ai > 27) throw new Error('cbor: unsupported length');
+      const more = i => n === Infinity ? (r.peek() === 0xff ? (r.byte(), false) : true) : i < n;
+      if (mt === 0) return n;
+      if (mt === 1) return typeof n === 'bigint' ? -1n - n : -1 - n;
+      if (mt === 2) return r.take(n);
+      if (mt === 3) return td.decode(r.take(n));
+      if (mt === 4) { const a = []; for (let i = 0; more(i); i++) a.push(item()); return a; }
+      if (mt === 5) { const o = {}; for (let i = 0; more(i); i++) { const k = item(); o[k] = item(); } return o; }
+      if (mt === 6) return item();
+      if (ai === 20 || ai === 21) return ai === 21;
+      if (ai === 22 || ai === 23) return null;
+      throw new Error('cbor: unsupported value');
+    };
+    const v = item();
+    r.end();
+    return v;
+  }
+
+  const isBytes = x => x instanceof Uint8Array;
+  // Byte strings only: a label, a path segment, a range bound.
+  const cmpBytes = (a, b) => {
+    if (!isBytes(a) || !isBytes(b)) throw new Error('certificate: compared something that is not a byte string');
+    const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length;
+  };
+  // Lookup in a hash tree as CBOR gives it -- [0] empty, [1,l,r] fork,
+  // [2,label,sub] labeled, [3,leaf], [4,hash] pruned -- as the interface
+  // spec defines it: `found` with the leaf, `absent` when the labels at
+  // some level show the path is not in the state, or `unknown` when a
+  // pruned subtree hides whether it is. The three are not
+  // the same answer: a missing module hash means no module is installed
+  // only when the tree says so, not when it says nothing. Labels at a level
+  // are sorted, and a reply prunes the siblings it was not asked for, so
+  // absence is proved by the neighbours: the label falls before the first
+  // labeled node, after the last, or between two adjacent ones. Anywhere
+  // else a pruned node could be hiding it. Every node walked must be one of
+  // the five, its label or leaf a byte string, or the lookup throws: a
+  // reader that has hashed the tree has refused such a tree already, and
+  // one that has not (the console, which takes its wallet's certificate)
+  // is not answered from one.
+  function lookup(tree, path) {
+    const node = t => {
+      const ok = Array.isArray(t) && (t[0] === 0 ? t.length === 1 : t[0] === 1 ? t.length === 3
+        : t[0] === 2 ? t.length === 3 && isBytes(t[1]) : t[0] === 3 ? t.length === 2 && isBytes(t[1])
+        : t[0] === 4 && t.length === 2 && isBytes(t[1]) && t[1].length === 32);
+      if (!ok) throw new Error('certificate: malformed hash tree');
+      return t;
+    };
+    const flat = t => node(t)[0] === 0 ? [] : t[0] === 1 ? [...flat(t[1]), ...flat(t[2])] : [t];
+    const labeled = n => n !== undefined && n[0] === 2;
+    let at = tree;
+    for (const seg of path) {
+      const label = typeof seg === 'string' ? te.encode(seg) : seg;
+      const here = flat(at);
+      const hit = here.find(n => labeled(n) && cmpBytes(n[1], label) === 0);
+      if (hit) { at = hit[2]; continue; }
+      const last = here[here.length - 1];
+      let absent = here.length === 0
+        || (labeled(here[0]) && cmpBytes(label, here[0][1]) < 0)
+        || (labeled(last) && cmpBytes(last[1], label) < 0);
+      for (let i = 0; !absent && i + 1 < here.length; i++) {
+        absent = labeled(here[i]) && labeled(here[i + 1]) && cmpBytes(here[i][1], label) < 0 && cmpBytes(label, here[i + 1][1]) < 0;
+      }
+      return { status: absent ? 'absent' : 'unknown' };
+    }
+    // The path ends on a leaf, or it ends on something the tree does not
+    // vouch for as a value: a pruned node, or a subtree. Neither is an
+    // absence.
+    return node(at)[0] === 3 ? { status: 'found', value: at[1] } : { status: 'unknown' };
+  }
+  // === end codec ===
+  // The core's, in this page's words: what is typed here is as often a
+  // person's principal as a canister's id.
+  const principalToText = principalText;
+  const principalFromText = text => { try { return principalBytes(text); } catch (_) { throw new Error('bad principal: ' + text); } };
   function sleb(n) { n = big(n); const out = []; for (;;) { const b = Number(n & 0x7fn); n >>= 7n; const sign = b & 0x40; if ((n === 0n && !sign) || (n === -1n && sign)) { out.push(b); return out; } out.push(b | 0x80); } }
-  function idlHash(name) { let h = 0; for (const c of te.encode(name)) h = (Math.imul(h, 223) + c) >>> 0; return h; }
   const fieldId = n => /^[0-9]+$/.test(n) ? Number(n) : idlHash(n);
   const PRIM = { null: -1, bool: -2, nat: -3, int: -4, nat8: -5, nat16: -6, nat32: -7, nat64: -8, int8: -9, int16: -10, int32: -11, int64: -12, float32: -13, float64: -14, text: -15, reserved: -16, empty: -17, principal: -24 };
-
-  // --- principals ---
-  const CRC = (() => { const t = new Uint32Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; } return t; })();
-  function crc32(bytes) { let c = 0xffffffff; for (const b of bytes) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
-  const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
-  function b32enc(bytes) { let bits = 0, val = 0, out = ''; for (const b of bytes) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } } if (bits) out += B32[(val << (5 - bits)) & 31]; return out; }
-  function b32dec(str) { let bits = 0, val = 0; const out = []; for (const ch of str) { const i = B32.indexOf(ch); if (i < 0) throw new Error('bad base32'); val = (val << 5) | i; bits += 5; if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; } } return Uint8Array.from(out); }
-  function principalToText(bytes) { const c = crc32(bytes); const all = new Uint8Array(4 + bytes.length); all.set([c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255, c & 255]); all.set(bytes, 4); return b32enc(all).match(/.{1,5}/g).join('-'); }
-  function principalFromText(text) { const raw = b32dec(text.toLowerCase().replace(/-/g, '')); const bytes = raw.slice(4); const c = crc32(bytes); if (((raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3]) >>> 0 !== c) throw new Error('bad principal checksum'); return bytes; }
 
   // --- encoder ---
   // Types: a primitive name, 'blob', {opt: T}, {vec: T}, {record: {field: T}}, {variant: {tag: T}}.
@@ -229,90 +472,17 @@ const IC = (() => {
   }
 
   // --- decoder ---
+  // --- decoder ---
+  // The core's reader (candid), with a record as an object under its
+  // fields' names and a variant as { name: value }, a nat as a bigint. A
+  // field this page does not name is under its number, or `_<hash>`.
   const NAMES = {}; for (const n of ['Ok', 'Err', 'Writer', 'Voter', 'principal', 'role', 'balance', 'deposited', 'spent', 'created_ns', 'canister_id', 'owner', 'subaccount', 'message', 'error_code', 'InsufficientFunds', 'InsufficientAllowance', 'GenericError', 'BadFee', 'expected_fee', 'allowance', 'TooOld', 'TemporarilyUnavailable', 'Duplicate', 'duplicate_of', 'CreatedInFuture', 'ledger_time', 'Expired', 'AllowanceChanged', 'current_allowance', 'BadBurn', 'min_burn_amount', 'target', 'source_path', 'mode', 'upgrade', 'reinstall', 'root', 'commit', 'ok', 'wasm_len', 'wasm_sha256', 'gas_limit', 'id', 'repo', 'minted_by', 'expires_ns', 'key', 'require_signed_push', 'tx_hash', 'nonce', 'from', 'contract_address', 'data', 'xdr_permyriad_per_icp', 'timestamp_seconds', 'certificate', 'hash_tree', 'block_index', 'who', 'e8s', 'at_ns', 'last_error', 'ledger', 'cmc', 'approvals', 'objections', 'required', 'reached', 'governed', 'counts', 'change', 'ballots', 'RequiredVotes', 'AddVoter', 'RemoveVoter', 'Transfer', 'WasmDeploy', 'DeployMode', 'EvmDeploy', 'SiteRoot', 'k', 'new_owner', 'domains', 'available', 'withdrawn', 'reserved', 'markup', 'credited', 'gas_used', 'effective_gas_price', 'cost', 'direction', 'Deposit', 'Withdrawal', 'amount', 'fee', 'uncertain', 'in_flight', 'canister', 'module', 'manifest', 'error', 'sent_blobs', 'sent_bytes', 'instructions']) NAMES[idlHash(n)] = n;
-  function decode(bytes) {
-    let pos = 0;
-    const u8 = () => bytes[pos++];
-    const rUleb = () => { let r = 0n, sh = 0n, b; do { b = u8(); r |= BigInt(b & 0x7f) << sh; sh += 7n; } while (b & 0x80); return r; };
-    const rSleb = () => { let r = 0n, sh = 0n, b; do { b = u8(); r |= BigInt(b & 0x7f) << sh; sh += 7n; } while (b & 0x80); if (b & 0x40) r -= 1n << sh; return r; };
-    if (td.decode(bytes.slice(0, 4)) !== 'DIDL') throw new Error('not candid'); pos = 4;
-    const table = []; const n = Number(rUleb());
-    for (let i = 0; i < n; i++) {
-      const op = Number(rSleb());
-      if (op === -18 || op === -19) table.push({ op, of: Number(rSleb()) });
-      else if (op === -20 || op === -21) { const m = Number(rUleb()); const fields = []; for (let j = 0; j < m; j++) { const id = Number(rUleb()); fields.push({ id, t: Number(rSleb()) }); } table.push({ op, fields }); }
-      else if (op === -22) { rUleb(); const a = Number(rUleb()); for (let j = 0; j < a; j++) rSleb(); const r = Number(rUleb()); for (let j = 0; j < r; j++) rSleb(); const ann = Number(rUleb()); pos += ann; table.push({ op }); }
-      else throw new Error('unsupported type op ' + op);
-    }
-    const argc = Number(rUleb()); const types = []; for (let i = 0; i < argc; i++) types.push(Number(rSleb()));
-    const name = id => NAMES[id] !== undefined ? NAMES[id] : (id < 256 ? String(id) : '_' + id);
-    function value(t) {
-      if (t < 0) switch (t) {
-        case -1: return null;
-        case -2: return u8() !== 0;
-        case -3: return rUleb();
-        case -4: return rSleb();
-        case -5: return u8();
-        case -6: return u8() | (u8() << 8);
-        case -7: return (u8() | (u8() << 8) | (u8() << 16) | (u8() << 24)) >>> 0;
-        case -8: { let r = 0n; for (let i = 0; i < 8; i++) r |= BigInt(u8()) << BigInt(8 * i); return r; }
-        case -12: { let r = 0n; for (let i = 0; i < 8; i++) r |= BigInt(u8()) << BigInt(8 * i); return BigInt.asIntN(64, r); }
-        case -15: { const l = Number(rUleb()); const s = td.decode(bytes.slice(pos, pos + l)); pos += l; return s; }
-        case -16: return null;
-        case -24: { if (u8() !== 1) throw new Error('opaque principal'); const l = Number(rUleb()); const b = bytes.slice(pos, pos + l); pos += l; return principalToText(b); }
-        default: throw new Error('cannot decode type ' + t);
-      }
-      const e = table[t];
-      if (e.op === -18) return u8() ? value(e.of) : null;
-      if (e.op === -19) { const l = Number(rUleb()); if (e.of === -5) { const b = bytes.slice(pos, pos + l); pos += l; return b; } const a = []; for (let i = 0; i < l; i++) a.push(value(e.of)); return a; }
-      if (e.op === -20) { const o = {}; for (const f of e.fields) o[name(f.id)] = value(f.t); return o; }
-      if (e.op === -21) { const i = Number(rUleb()); const f = e.fields[i]; return { [name(f.id)]: value(f.t) }; }
-      throw new Error('cannot decode');
-    }
-    return types.map(value);
-  }
-
-  // --- CBOR: decoder for certificates and content maps, encoder for query envelopes ---
-  function cbor(bytes) {
-    let pos = 0;
-    function item() {
-      const ib = bytes[pos++], mt = ib >> 5, ai = ib & 31;
-      let n;
-      if (ai < 24) n = ai; else if (ai === 24) n = bytes[pos++]; else if (ai === 25) { n = (bytes[pos] << 8) | bytes[pos + 1]; pos += 2; }
-      else if (ai === 26) { n = ((bytes[pos] << 24) >>> 0) + ((bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]); pos += 4; }
-      else if (ai === 27) { n = 0n; for (let i = 0; i < 8; i++) n = (n << 8n) | BigInt(bytes[pos++]); if (n <= BigInt(Number.MAX_SAFE_INTEGER)) n = Number(n); }
-      else if (ai === 31) n = -1; else throw new Error('cbor: bad ai');
-      switch (mt) {
-        case 0: return n;
-        case 1: return typeof n === 'bigint' ? -1n - n : -1 - n;
-        case 2: { const b = bytes.slice(pos, pos + Number(n)); pos += Number(n); return b; }
-        case 3: { const s = td.decode(bytes.slice(pos, pos + Number(n))); pos += Number(n); return s; }
-        case 4: { const a = []; if (n === -1) { while (bytes[pos] !== 0xff) a.push(item()); pos++; } else for (let i = 0; i < Number(n); i++) a.push(item()); return a; }
-        case 5: { const o = {}; const cnt = n === -1 ? Infinity : Number(n); for (let i = 0; i < cnt; i++) { if (n === -1 && bytes[pos] === 0xff) { pos++; break; } const k = item(); o[typeof k === 'string' ? k : String(k)] = item(); } return o; }
-        case 6: return item();
-        case 7: if (ai === 20) return false; if (ai === 21) return true; if (ai === 22 || ai === 23) return null; throw new Error('cbor: unsupported simple');
-        default: throw new Error('cbor: bad major type');
-      }
-    }
-    return item();
-  }
-  // CBOR encoder, for query envelopes: non-negative ints, text, bytes,
-  // arrays and string-keyed maps, wrapped in the self-describing tag.
-  function cborEnc(v) {
-    const out = [];
-    const head = (mt, n) => { n = big(n); if (n < 24n) out.push((mt << 5) | Number(n)); else if (n < 256n) out.push((mt << 5) | 24, Number(n)); else if (n < 65536n) out.push((mt << 5) | 25, Number(n >> 8n), Number(n & 255n)); else if (n < 4294967296n) out.push((mt << 5) | 26, Number(n >> 24n) & 255, Number(n >> 16n) & 255, Number(n >> 8n) & 255, Number(n & 255n)); else if (n < 18446744073709551616n) { out.push((mt << 5) | 27); for (let i = 7n; i >= 0n; i--) out.push(Number((n >> (8n * i)) & 255n)); } else throw new Error('cbor: over 64 bits'); };
-    function item(v) {
-      if (typeof v === 'number' || typeof v === 'bigint') { if (v < 0) throw new Error('cbor: negative'); head(0, v); }
-      else if (typeof v === 'string') { const b = te.encode(v); head(3, b.length); out.push(...b); }
-      else if (v instanceof Uint8Array) { head(2, v.length); out.push(...v); }
-      else if (Array.isArray(v)) { head(4, v.length); v.forEach(item); }
-      else if (v && typeof v === 'object') { const ks = Object.keys(v); head(5, ks.length); for (const k of ks) { item(k); item(v[k]); } }
-      else throw new Error('cbor: cannot encode ' + typeof v);
-    }
-    out.push(0xd9, 0xd9, 0xf7);
-    item(v);
-    return Uint8Array.from(out);
-  }
+  const name = id => NAMES[id] !== undefined ? NAMES[id] : (id < 256 ? String(id) : '_' + id);
+  const decode = bytes => candid(bytes, {
+    nat: v => v,
+    record: (ids, values) => Object.fromEntries(ids.map((id, i) => [name(id), values[i]])),
+    variant: (ids, index, value) => ({ [name(ids[index])]: value }),
+  });
 
   // --- queries ---
   // An anonymous query straight to the IC HTTP API, for reads that need no
@@ -344,7 +514,6 @@ const IC = (() => {
   // --- certificates ---
   const sha256 = async b => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
   const cmp = (a, b) => { for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; };
-  const same = (a, b) => cmp(a, b) === 0;
   // Representation-independent hash of a call's content map: the request id.
   async function requestId(content) {
     const entries = [];
@@ -360,31 +529,23 @@ const IC = (() => {
     const all = []; for (const [kh, vh] of entries) all.push(...kh, ...vh);
     return sha256(Uint8Array.from(all));
   }
-  // Hash-tree lookup: [0] empty, [1,l,r] fork, [2,label,sub] labeled, [3,leaf], [4,pruned].
-  function flatten(t, out) { if (t[0] === 1) { flatten(t[1], out); flatten(t[2], out); } else if (t[0] !== 0) out.push(t); return out; }
-  function lookup(tree, path) {
-    let node = tree;
-    for (const label of path) {
-      const lb = typeof label === 'string' ? te.encode(label) : label;
-      const asBytes = l => typeof l === 'string' ? te.encode(l) : l;
-      const hit = flatten(node, []).find(n => n[0] === 2 && same(asBytes(n[1]), lb));
-      if (!hit) return undefined;
-      node = hit[2];
-    }
-    return node[0] === 3 ? node[1] : undefined;
-  }
   // What a signed call returned, from the signer's {contentMap, certificate}.
   // Trusts the wallet's certificate rather than verifying the BLS signature
   // (docs/TENANCY.md, "Console"); the wallet is the party that just signed.
+  // The tree is read with the core's lookup, which refuses a node that is
+  // not the spec's and tells a path the tree shows absent from one a
+  // pruned node hides; here either is no reply. Until 2026-12 the console
+  // had a lookup of its own, which read a malformed tree as it came.
   async function callResult(res) {
     const content = cbor(b64dec(res.contentMap));
     const cert = cbor(b64dec(res.certificate));
     const id = await requestId(content);
-    const reply = lookup(cert.tree, ['request_status', id, 'reply']);
+    const at = leaf => { const r = lookup(cert.tree, ['request_status', id, leaf]); return r.status === 'found' ? r.value : undefined; };
+    const reply = at('reply');
     if (reply) return decode(reply);
-    const status = lookup(cert.tree, ['request_status', id, 'status']);
+    const status = at('status');
     const st = status ? td.decode(status) : 'unknown';
-    if (st === 'rejected') { const msg = lookup(cert.tree, ['request_status', id, 'reject_message']); throw new Error('call rejected: ' + (msg ? td.decode(msg) : '')); }
+    if (st === 'rejected') { const msg = at('reject_message'); throw new Error('call rejected: ' + (msg ? td.decode(msg) : '')); }
     throw new Error('no reply in certificate (status ' + st + ')');
   }
   const b64enc = bytes => btoa(String.fromCharCode(...bytes));

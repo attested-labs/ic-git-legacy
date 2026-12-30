@@ -8,7 +8,7 @@ committed. Build it from git, not from the working tree, so nothing local
 V=$(git show main:extension/manifest.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
 git archive --format=zip -o ic-git-verifier-chrome-$V.zip main:extension
 git archive --format=zip -o ic-git-verifier-firefox-$V.zip main:extension-firefox
-git archive --format=zip -o ic-git-verifier-firefox-$V-source.zip main extension-firefox core tools/vendor-bls.mjs store/README-SOURCE.txt
+git archive --format=zip -o ic-git-verifier-firefox-$V-source.zip main extension-firefox extension core tools/vendor-bls.mjs tools/extension-rules.mjs store/README-SOURCE.txt
 ```
 
 The third zip is the Firefox source upload ("Firefox source code",
@@ -201,7 +201,11 @@ question whether the extension uses code generators, minifiers or tools
 that combine files is answered **yes**. `bls12-381.js` is `@noble/curves`
 and `@noble/hashes` bundled into one unminified script by esbuild
 (`tools/vendor-bls.mjs`, at pinned versions); `verifier.js` is
-`core/verifier.js` copied whole; every other file is hand-written.
+`core/verifier.js` copied whole; `content.js`, `site-hosts.js` and
+`shared.js` are the Chrome package's, copied whole; `rules.json` and
+the manifest's host lists are written, as plain JSON, by
+`tools/extension-rules.mjs` from the ids and domains the core pins;
+every other file is hand-written.
 Upload `ic-git-verifier-firefox-$V-source.zip` (above).
 `store/README-SOURCE.txt`, in it, tells the reviewer which file is
 generated and how to rebuild and compare it (`node tools/vendor-bls.mjs
@@ -209,8 +213,11 @@ generated and how to rebuild and compare it (`node tools/vendor-bls.mjs
 build instructions apart from the upload: "bls12-381.js is
 @noble/curves + @noble/hashes bundled unminified by esbuild
 (tools/vendor-bls.mjs); run node tools/vendor-bls.mjs --check (Node 20+
-and npm), then cmp core/bls12-381.js extension-firefox/bls12-381.js. All
-other files are hand-written; see store/README-SOURCE.txt."
+and npm), then cmp core/bls12-381.js extension-firefox/bls12-381.js.
+rules.json and the manifest's host lists are plain JSON written by
+tools/extension-rules.mjs (node tools/extension-rules.mjs --check). All
+other files are hand-written or copied whole; see
+store/README-SOURCE.txt."
 
 **Firefox: listed or unlisted.** Listed puts it on addons.mozilla.org
 after review. Unlisted gets a signed `.xpi` back, usually within minutes,
