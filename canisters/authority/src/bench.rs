@@ -9,7 +9,7 @@
 //! compile_module is called by its coordinator, which the worker's
 //! operators authorize.
 //!
-//! In a build with the `bench` feature only (tools/e2e-local.sh makes
+//! In a build with the `bench` feature only (ci.yml tests and checks
 //! one). Until 2026-12 every build had them, a release included, and with
 //! them the interpreter (wasmi, and the wasmparser it pins) in the module
 //! that holds the keys. A release has none of it: not the methods, their

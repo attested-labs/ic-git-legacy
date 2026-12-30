@@ -40,8 +40,7 @@ jobs:
       # no release is built with it, and the steps above are without it,
       # so nothing else here would see it stop compiling. Its tests hold
       # authority.did with bench.did (tools/bench-did.sh) to what that
-      # build exports, and the ingress rules to it; tools/e2e-local.sh
-      # builds with it.
+      # build exports, and the ingress rules to it.
       - name: The bench feature
         run: cargo test --locked -q -p authority_canister --features bench && cargo check --locked -q --target wasm32-unknown-unknown -p authority_canister --features bench
 

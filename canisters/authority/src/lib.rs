@@ -1393,8 +1393,8 @@ mod tests {
     /// the rules: a bench method left in it, or a bench rule left on,
     /// fails them. A build with the `bench` feature has the bench's
     /// methods too (bench.did), and its candid is the two files together
-    /// as tools/bench-did.sh writes them, which is what tools/e2e-local.sh
-    /// calls by; ci.yml runs these tests both ways.
+    /// as tools/bench-did.sh writes them; ci.yml runs these tests both
+    /// ways.
     #[cfg(not(feature = "bench"))]
     fn did() -> String {
         include_str!("../authority.did").to_string()

@@ -162,8 +162,8 @@ Until that cut the compiler is linked into the authority. From 2026-12 a
 release carries only what the deploy path calls (`compile.rs`, `lang.rs`):
 `fleet.rs`, `interp.rs` (wasmi) and the build spike's own methods are in a
 build with the authority's `bench` cargo feature alone
-(canisters/authority/src/bench.rs), which tools/e2e-local.sh makes and no
-release is.
+(canisters/authority/src/bench.rs), which no release is, nor the module
+tools/e2e-local.sh installs.
 
 ## 4. The interface, and why it is the real prize
 

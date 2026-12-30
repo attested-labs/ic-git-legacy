@@ -3,8 +3,7 @@
 # canisters/authority/authority.did with the build spike's bench
 # (canisters/authority/bench.did) added, its types ahead of the file and
 # its methods at the end of the service. A release is built without the
-# feature and its candid is authority.did alone; tools/e2e-local.sh builds
-# with it and calls by this. The canister's tests, run with
+# feature and its candid is authority.did alone. The canister's tests, run with
 # `--features bench`, hold what this prints to what that build exports.
 #
 #   tools/bench-did.sh >authority-bench.did

@@ -12,8 +12,8 @@ crate-type = ["cdylib", "lib"]
 [features]
 # The build spike's bench (src/bench.rs): the compile, link, measure and
 # job calls, the compile fleet, and the wasm interpreter (wasmi). Off by
-# default, so a release (Dockerfile.build, dfx build) has none of it;
-# tools/e2e-local.sh builds with it. The candid of its methods is
+# default, so a release (Dockerfile.build, dfx build) has none of it, nor
+# the module tools/e2e-local.sh installs. The candid of its methods is
 # bench.did, apart from authority.did.
 bench = ["dep:ic-git-compiler", "ic-git-compiler/bench", "ic-git-authority/bench", "dep:serde_json"]
 

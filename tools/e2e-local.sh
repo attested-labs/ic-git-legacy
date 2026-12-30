@@ -173,10 +173,7 @@ section "build"
 # The site host module first: the git canister carries it (crates/git/
 # build.rs, docs/LARGE_SITES.md, section 1).
 (cd "$ROOT" && ./tools/build-site-host.sh)
-# The authority with its `bench` feature: the build spike's bench
-# (canisters/authority/src/bench.rs), which a release is built without and
-# "operator guard" and "ingress filter" below call.
-(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister --features authority_canister/bench)
+(cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p authority_canister -p git_canister -p governor_canister)
 REL=$ROOT/target/wasm32-unknown-unknown/release
 # A second build of the git canister: the same code, carrying another site
 # host module (the same wasm gzipped at another level, so another hash),
@@ -188,9 +185,7 @@ gzip -1 -n -c "$REL/site_canister.wasm" >"$WORK/site_host_variant.wasm.gz"
 cp "$REL/git_canister.wasm" "$WORK/git_canister_variant.wasm"
 GITC_VARIANT=$WORK/git_canister_variant.wasm
 AUTH_WASM=$REL/authority_canister.wasm
-# Its candid is authority.did with the bench's methods (bench.did) added.
-AUTH_DID=$WORK/authority-bench.did
-"$ROOT/tools/bench-did.sh" >"$AUTH_DID"
+AUTH_DID=$ROOT/canisters/authority/authority.did
 GITC_WASM=$WORK/git_canister.wasm
 GITC_DID=$ROOT/canisters/git/git.did
 # What only the git canister answers: the rest a call for either reaches
@@ -619,15 +614,12 @@ expect "tenant: restream_objects refused" "$(ic "$TEN" restream_objects '(null)'
 expect "no call moves a ref by hand, an operator's included" "$(ic "$OP" set_ref "(\"e2e-app\", \"refs/heads/x\", \"$(printf '0%.0s' $(seq 40))\")")" 'takes no such call|has no update method'
 expect "  ...nor writes an object" "$(ic "$OP" put_object '("blob", blob "x")')" 'takes no such call|has no update method'
 # The build spike's bench compiles, links and runs what the caller sends,
-# on the canister's cycles with no one charged: updates and queries alike.
-# Only a build with the `bench` feature has it, as this run's is.
-expect "tenant: run_wat refused" "$(ic "$TEN" run_wat '("(module (func (export \"_start\") (loop br 0)))")')" 'is not an operator'
-expect "tenant: measure_compile refused" "$(ic "$TEN" measure_compile '(4294967295 : nat32)')" 'is not an operator'
-expect "tenant: compile_job_start refused" "$(ic "$TEN" compile_job_start '("fn f() = 1;")')" 'is not an operator'
-expect "tenant: compile_distributed refused" "$(ic "$TEN" compile_distributed '(vec { "fn f() = 1;" })')" 'is not an operator'
-expect "tenant: compile_wat (a query) refused" "$(ic "$TEN" compile_wat '("(module)")' --query)" 'is not an operator'
-expect "  ...and as an update" "$(ic "$TEN" compile_wat '("(module)")')" 'is not an operator'
-expect "operator: compile_wat passes the guard" "$(ic "$OP" compile_wat '("(module)")' --query)" 'Ok = blob'
+# on the canister's cycles with no one charged. A release is built without
+# it (the authority's `bench` feature), and so is this run's module: an
+# operator has no such call either.
+for m in run_wat compile_wat compile_job_start compile_distributed; do
+  expect "no call of the bench, an operator's included: $m" "$(ic "$OP" "$m" '("(module)")')" 'takes no such call|has no update method'
+done
 refuse "operator: evm_reset_nonce passes the guard" "$(ic "$OP" evm_reset_nonce)" 'rror|not an operator'
 # The change itself: a controller that is not on the allowlist is an operator
 # here too (these calls used to check the allowlist alone). $OP is both, so
@@ -646,7 +638,7 @@ section "ingress filter"
 # (ic_git_common::ingress): the refusals below are the filter's own.
 expect "the anonymous principal: a tenant's call is refused" "$(ic anonymous create_repo '("e2e-anon")')" 'sign in first: the anonymous principal cannot call create_repo'
 expect "a tenant: an argument larger than any real one is refused" "$(ic "$TEN" create_repo "(\"$(head -c 20000 /dev/zero | tr '\0' a)\")")" 'create_repo: the argument is [0-9]+ bytes, and a call of it carries at most 16384'
-refuse "  ...an operator's is not" "$(ic "$OP" compile_wat "(\"(module) ;; $(head -c 20000 /dev/zero | tr '\0' a)\")")" 'carries at most'
+refuse "  ...an operator's is not" "$(ic "$OP" sol_send "(\"$(head -c 20000 /dev/zero | tr '\0' a)\", 1 : nat64)")" 'carries at most'
 # A tenant's call is taken from a caller it could be for: a voter of
 # another repo has no part in this one, and no account to create with.
 expect "a stranger to a repo: a call on it is refused" "$(ic "$V2" set_site '("e2e-super", "")')" 'set_site: .* has no part in a repo named e2e-super'
