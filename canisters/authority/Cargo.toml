@@ -31,3 +31,7 @@ ic-git-types = { path = "../../crates/types" }
 [dev-dependencies]
 # tests/candid_vectors.rs prints its encodings in hex.
 hex = "0.4"
+# The service the Rust exports is checked against the committed .did
+# (the_did_is_the_service). Tests only: nothing of it is in the module.
+# It asks for the candid the lock already names (0.10.42).
+candid_parser = "0.4.4"

@@ -366,6 +366,9 @@ type ResultDeployStatus = variant { Ok : DeployStatus; Err : text };
 
 type DeployRecord = record {
   commit : text;
+  // the canister the wasm was installed into; "" in a record written
+  // before the field was kept
+  target : text;
   source_path : text;
   wasm_sha256 : text;
   wasm_len : nat64;
