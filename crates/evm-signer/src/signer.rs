@@ -470,6 +470,12 @@ pub struct EvmConfig {
     /// kept across `set_config`.
     #[serde(default)]
     pub fee_fallback: Option<FeeFallback>,
+    /// The least tip a send offers and the most it may be made to pay
+    /// (`fee_pair`): none is a floor of 1 gwei and no ceiling. Set by the
+    /// operator (`evm_set_fee_bounds`) for a chain whose fees they know;
+    /// kept across `set_config`.
+    #[serde(default)]
+    pub fee_bounds: Option<FeeBounds>,
 }
 
 /// Cycles attached to each EVM RPC call; surplus refunded.
@@ -485,6 +491,34 @@ pub struct FeeFallback {
     pub max_fee_gwei: u64,
     pub tip_gwei: u64,
 }
+
+/// What the chain's own fees are held to before a send is signed at them
+/// (`fee_pair`).
+///
+/// The tip is paid in full on every transaction, whatever the cap: a send
+/// costs the base fee at inclusion plus the tip. Until 2026-12 the tip had
+/// a fixed floor of 1 gwei, which on a chain whose base fee is a
+/// hundredth of that (most rollups, and mainnet when it is quiet) made
+/// each transaction cost many times the going price, to tenants and to
+/// the float alike. `tip_floor_wei` is that floor, for the operator to
+/// set to what the chain's blocks take.
+///
+/// The fees read are the providers' word, and nothing bounded them: two
+/// providers of three reporting a huge tip made an own record or an
+/// exempt repo's deploy pay it from the float in one transaction (a
+/// tenant's send is bounded by its hold). `max_fee_gwei` and
+/// `max_tip_gwei` are the most a send may be signed at; one the chain's
+/// fees would take past either is refused, and sent when they are back
+/// under.
+#[derive(CandidType, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FeeBounds {
+    pub tip_floor_wei: u64,
+    pub max_fee_gwei: u64,
+    pub max_tip_gwei: u64,
+}
+
+/// The tip floor where the operator has set none.
+const DEFAULT_TIP_FLOOR_WEI: u128 = GWEI;
 
 const GWEI: u128 = 1_000_000_000;
 
@@ -506,11 +540,51 @@ impl Signer {
             if f.tip_gwei > f.max_fee_gwei {
                 return Err("the fallback's tip may not exceed its max fee".into());
             }
+            if let Some(b) = &cfg.fee_bounds {
+                fits(f, b)?;
+            }
         }
         cfg.fee_fallback = fallback;
         set_json(self.host, CONFIG_KEY, &cfg);
         Ok(())
     }
+
+    /// Set, or clear, the bounds a send's fees are held to. The floor is
+    /// above zero (a zero tip is never mined) and within the most a tip
+    /// may be, which is within the most a fee may be; a fallback already
+    /// set must fit them, as one set later must.
+    pub fn set_fee_bounds(&self, bounds: Option<FeeBounds>) -> Result<(), String> {
+        let mut cfg = self.require_config()?;
+        if let Some(b) = &bounds {
+            if b.tip_floor_wei == 0 {
+                return Err("the tip floor must be above zero".into());
+            }
+            if u128::from(b.tip_floor_wei) > u128::from(b.max_tip_gwei) * GWEI {
+                return Err("the tip floor may not exceed the most a tip may be".into());
+            }
+            if b.max_tip_gwei > b.max_fee_gwei {
+                return Err("the most a tip may be may not exceed the most a fee may be".into());
+            }
+            if let Some(f) = &cfg.fee_fallback {
+                fits(f, b)?;
+            }
+        }
+        cfg.fee_bounds = bounds;
+        set_json(self.host, CONFIG_KEY, &cfg);
+        Ok(())
+    }
+}
+
+/// Is the fallback within the bounds? A send at the fallback is one the
+/// chain was not asked about, and is held to the same ceiling.
+fn fits(f: &FeeFallback, b: &FeeBounds) -> Result<(), String> {
+    if f.max_fee_gwei > b.max_fee_gwei || f.tip_gwei > b.max_tip_gwei {
+        return Err(format!(
+            "the fee fallback ({} gwei, tip {}) is past the fee bounds ({} gwei, tip {}); change one of them first",
+            f.max_fee_gwei, f.tip_gwei, b.max_fee_gwei, b.max_tip_gwei
+        ));
+    }
+    Ok(())
 }
 
 const CONFIG_KEY: &str = "evm:config";
@@ -537,6 +611,7 @@ impl Signer {
             rpc_urls,
             // Set on its own, kept across a change of RPC or chain.
             fee_fallback: self.get_config().and_then(|c| c.fee_fallback),
+            fee_bounds: self.get_config().and_then(|c| c.fee_bounds),
         };
         set_json(self.host, CONFIG_KEY, &cfg);
         Ok(())
@@ -751,7 +826,7 @@ async fn fees(cfg: &EvmConfig, meter: &Meter) -> Result<(u128, u128, Option<Stri
     )
     .await;
     match (read, &cfg.fee_fallback) {
-        (Ok(hist), _) => fee_pair(&hist).map(|(max_fee, tip)| (max_fee, tip, None)),
+        (Ok(hist), _) => fee_pair(&hist, cfg.fee_bounds.as_ref()).map(|(max_fee, tip)| (max_fee, tip, None)),
         (Err(e), Some(f)) => {
             let (max_fee, tip) = fallback_fees(f);
             Ok((max_fee, tip, Some(e)))
@@ -789,18 +864,20 @@ fn gwei_text(wei: u128) -> String {
 /// to the head, with the cap tripling the base fee it survives nine
 /// consecutive full blocks, which the former 2 * base survived six of):
 /// max fee = 3 * the base fee after the window's newest block + tip, tip =
-/// median of the window's 50th-percentile rewards, floor 1 gwei. The cap is
-/// a bound, not a price: the transaction pays the base fee at inclusion plus
-/// the tip, and the cap only sets what the EOA must hold at the send
-/// (REGISTRY_SET_GAS).
-fn fee_pair(hist: &FeeHistory) -> Result<(u128, u128), String> {
+/// median of the window's 50th-percentile rewards, no lower than the tip
+/// floor (`FeeBounds`, 1 gwei where none is set). The cap is a bound, not a
+/// price: the transaction pays the base fee at inclusion plus the tip, and
+/// the cap only sets what the EOA must hold at the send (REGISTRY_SET_GAS).
+/// Fees past the bounds' ceiling are refused, not signed at.
+fn fee_pair(hist: &FeeHistory, bounds: Option<&FeeBounds>) -> Result<(u128, u128), String> {
     let base = *hist
         .base_fee_per_gas
         .last()
         .ok_or("eth_feeHistory: empty baseFeePerGas")?;
     let mut tips: Vec<u128> = hist.reward.iter().filter_map(|r| r.first().copied()).collect();
     tips.sort_unstable();
-    let tip = tips.get(tips.len() / 2).copied().unwrap_or(0).max(1_000_000_000);
+    let floor = bounds.map_or(DEFAULT_TIP_FLOOR_WEI, |b| u128::from(b.tip_floor_wei));
+    let tip = tips.get(tips.len() / 2).copied().unwrap_or(0).max(floor);
     // The fees are the providers' word: a base fee or tip no chain could
     // charge would wrap (and in release builds, which do not trap on
     // overflow, become a small cap) rather than be refused.
@@ -808,6 +885,18 @@ fn fee_pair(hist: &FeeHistory) -> Result<(u128, u128), String> {
         .checked_mul(3)
         .and_then(|b| b.checked_add(tip))
         .ok_or_else(|| format!("eth_feeHistory: a base fee of {base} wei and a tip of {tip} wei are past any fee cap"))?;
+    if let Some(b) = bounds {
+        let (most_fee, most_tip) = (u128::from(b.max_fee_gwei) * GWEI, u128::from(b.max_tip_gwei) * GWEI);
+        if max_fee > most_fee || tip > most_tip {
+            return Err(format!(
+                "the chain's fees are past the fee bounds: a fee cap of {} gwei and a tip of {} gwei, where the operators allow {} and {} (evm_set_fee_bounds); nothing was sent, try again when they are lower",
+                gwei_text(max_fee),
+                gwei_text(tip),
+                b.max_fee_gwei,
+                b.max_tip_gwei
+            ));
+        }
+    }
     Ok((max_fee, tip))
 }
 
@@ -2293,6 +2382,7 @@ mod tests {
             chain_id: 11155111,
             rpc_urls: vec![],
             fee_fallback: None,
+            fee_bounds: None,
         };
         set_json(&TestHost, PUBKEY_CACHE_KEY, &("cached-eoa-test".to_string(), pk.clone()));
         let eoa = checksum_address(&eoa_of_pubkey(&pk).unwrap());
@@ -2384,7 +2474,7 @@ mod tests {
             base_fee_per_gas: vec![10 * gwei; 5].into_iter().chain([12 * gwei]).collect(),
         };
         // Median of 0.05, 0.05, 1, 2, 3 gwei is 1; base after the window is 12.
-        assert_eq!(fee_pair(&hist).unwrap(), (36 * gwei + gwei, gwei));
+        assert_eq!(fee_pair(&hist, None).unwrap(), (36 * gwei + gwei, gwei));
         // A quiet chain (Sepolia's base fee rounds to zero): the floor tip.
         let quiet = FeeHistory {
             reward: vec![vec![0]; 5],
@@ -2392,14 +2482,27 @@ mod tests {
             oldest_block: 100,
             base_fee_per_gas: vec![0; 6],
         };
-        assert_eq!(fee_pair(&quiet).unwrap(), (gwei, gwei));
+        assert_eq!(fee_pair(&quiet, None).unwrap(), (gwei, gwei));
+        // The floor is the operator's to set: on a chain whose blocks take
+        // a hundredth of a gwei, a send offers that and not a hundred
+        // times it, and a median above the floor is offered as it is.
+        let low = FeeBounds { tip_floor_wei: 10_000_000, max_fee_gwei: 40, max_tip_gwei: 2 };
+        assert_eq!(fee_pair(&quiet, Some(&low)).unwrap(), (gwei / 100, gwei / 100));
+        assert_eq!(fee_pair(&hist, Some(&low)).unwrap(), (37 * gwei, gwei));
+        // And so is the most a send may be signed at: fees past it are
+        // refused, whichever of the two passes.
+        let cap = |max_fee_gwei, max_tip_gwei| FeeBounds { tip_floor_wei: 1, max_fee_gwei, max_tip_gwei };
+        let e = fee_pair(&hist, Some(&cap(36, 2))).unwrap_err();
+        assert!(e.contains("past the fee bounds") && e.contains("a fee cap of 37 gwei"), "{e}");
+        assert!(fee_pair(&hist, Some(&cap(40, 0))).unwrap_err().contains("a tip of 1 gwei"));
+        assert!(fee_pair(&hist, Some(&cap(37, 1))).is_ok(), "at the bounds is within them");
         let empty = FeeHistory {
             reward: vec![],
             gas_used_ratio: vec![],
             oldest_block: 0,
             base_fee_per_gas: vec![],
         };
-        assert!(fee_pair(&empty).is_err());
+        assert!(fee_pair(&empty, None).is_err());
         // A base fee past what a cap can hold is refused, not wrapped.
         let absurd = FeeHistory {
             reward: vec![vec![u128::MAX]; 5],
@@ -2407,7 +2510,7 @@ mod tests {
             oldest_block: 100,
             base_fee_per_gas: vec![u128::MAX / 2; 6],
         };
-        assert!(fee_pair(&absurd).unwrap_err().contains("past any fee cap"));
+        assert!(fee_pair(&absurd, None).unwrap_err().contains("past any fee cap"));
     }
 
     /// A deploy's gas limit has a floor and a ceiling: the EOA is shared,
@@ -2460,6 +2563,28 @@ mod tests {
         assert_eq!(S.get_config().unwrap().fee_fallback, Some(f));
         S.set_fee_fallback(None).unwrap();
         assert_eq!(S.get_config().unwrap().fee_fallback, None);
+
+        // The bounds: absent in a config from before them, checked when
+        // set, kept across set_config, and the fallback held within them
+        // whichever of the two is set second.
+        assert_eq!(old.fee_bounds, None);
+        let b = FeeBounds { tip_floor_wei: 10_000_000, max_fee_gwei: 60, max_tip_gwei: 3 };
+        for bad in [
+            FeeBounds { tip_floor_wei: 0, ..b.clone() },
+            FeeBounds { tip_floor_wei: 4_000_000_000, ..b.clone() },
+            FeeBounds { max_tip_gwei: 61, ..b.clone() },
+        ] {
+            assert!(S.set_fee_bounds(Some(bad)).is_err());
+        }
+        S.set_fee_bounds(Some(b.clone())).unwrap();
+        assert!(S.set_fee_fallback(Some(FeeFallback { max_fee_gwei: 61, tip_gwei: 2 })).unwrap_err().contains("past the fee bounds"));
+        S.set_fee_fallback(Some(FeeFallback { max_fee_gwei: 50, tip_gwei: 2 })).unwrap();
+        assert!(S.set_fee_bounds(Some(FeeBounds { max_fee_gwei: 40, ..b.clone() })).unwrap_err().contains("past the fee bounds"));
+        S.set_config(old.evm_rpc.clone(), old.key_name.clone(), old.chain_id, old.rpc_urls.clone()).unwrap();
+        assert_eq!(S.get_config().unwrap().fee_bounds, Some(b));
+        S.set_fee_fallback(None).unwrap();
+        S.set_fee_bounds(None).unwrap();
+        assert_eq!(S.get_config().unwrap().fee_bounds, None);
     }
 
     #[test]

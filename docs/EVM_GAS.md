@@ -90,6 +90,18 @@ signature and the outcalls. `evm_gas` is retired.
    the fallback in gwei it was sized from; a send a few minutes later is
    sized from the chain's fee again. What a transaction is charged is
    what its receipt shows, whichever fee it was signed at.
+
+   The tip is paid in full by every transaction, so its floor is a
+   price and not a bound. It is 1 gwei unless the operator sets one for
+   the chain (`evm_set_fee_bounds`, `tip_floor_wei`): on a chain whose
+   blocks take a hundredth of that, the fixed floor made each
+   transaction cost many times the going price until 2026-12. The same
+   setting holds the most a send may be signed at (`max_fee_gwei`,
+   `max_tip_gwei`). The fees are the providers' word, and a tenant's
+   send is bounded by its reservation, but one from the float (an own
+   record, an exempt repo's deploy) had no bound: fees past the ceiling
+   are refused, and the send is made when they are back under it. The
+   fallback must fit the bounds.
 2. **Settle on the receipt.** The receipt poll that already runs
    (`schedule_receipt_poll`) debits `gas_used * effective_gas_price` and
    releases the rest of the reservation. A reverted transaction still

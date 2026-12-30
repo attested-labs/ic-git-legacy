@@ -11,7 +11,7 @@ use ic_evm_signer::{FloatTxs, Signer};
 
 pub use ic_evm_signer::{
     checksum_address, create_address, eoa_of_pubkey, keccak256, send_in_flight, BalanceRead, EvmConfig, EvmDeployRecord,
-    FeeFallback, GasFloat, ReceiptSummary, SendError, SendLock, Turn, Tx, TxOutcome, MAX_DEPLOY_GAS, MAX_INITCODE,
+    FeeBounds, FeeFallback, GasFloat, ReceiptSummary, SendError, SendLock, Turn, Tx, TxOutcome, MAX_DEPLOY_GAS, MAX_INITCODE,
     RECEIPT_REVERTED, RECEIPT_SUCCESS, RECEIPT_UNKNOWN, REGISTRY_SET_GAS,
 };
 
@@ -40,6 +40,10 @@ pub const SIGNER: Signer = Signer::new(&crate::Meta, &crate::gas::Payer, &Owner)
 
 pub fn set_fee_fallback(fallback: Option<FeeFallback>) -> Result<(), String> {
     SIGNER.set_fee_fallback(fallback)
+}
+
+pub fn set_fee_bounds(bounds: Option<FeeBounds>) -> Result<(), String> {
+    SIGNER.set_fee_bounds(bounds)
 }
 
 pub fn set_config(evm_rpc: String, key_name: String, chain_id: u64, rpc_urls: Vec<String>) -> Result<(), String> {

@@ -421,6 +421,10 @@ type NamesConfig = record {
 };
 
 type FeeFallback = record { max_fee_gwei : nat64; tip_gwei : nat64 };
+// The least tip a send offers (wei) and the most its fee cap and tip may
+// be (gwei): fees the chain reports past the ceiling are refused, not
+// signed at.
+type FeeBounds = record { tip_floor_wei : nat64; max_fee_gwei : nat64; max_tip_gwei : nat64 };
 type EvmConfig = record {
   evm_rpc : text;
   key_name : text;
@@ -429,6 +433,9 @@ type EvmConfig = record {
   // what a send caps its fees at when the fee-history read fails outcall
   // consensus; none lets such a send fail (evm_set_fee_fallback)
   fee_fallback : opt FeeFallback;
+  // what the chain's fees are held to; none is a tip floor of 1 gwei and
+  // no ceiling (evm_set_fee_bounds)
+  fee_bounds : opt FeeBounds;
 };
 type TxOutcome = record {
   tx_hash : text;
@@ -679,6 +686,7 @@ service : {
   evm_set_config : (text, text, nat64, vec text) -> (Result);
   evm_get_config : () -> (opt EvmConfig) query;
   evm_set_fee_fallback : (opt FeeFallback) -> (Result);
+  evm_set_fee_bounds : (opt FeeBounds) -> (Result);
   names_set_config : (text, text) -> (Result);
   names_clear_config : () -> ();
   names_get_config : () -> (opt NamesConfig) query;

@@ -60,6 +60,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("compile_distributed", Operator),
     ("compile_distributed_info", Operator),
     ("evm_set_config", Operator),
+    ("evm_set_fee_bounds", Operator),
     ("evm_set_fee_fallback", Operator),
     ("evm_address", Operator),
     ("evm_send", Operator),
