@@ -439,6 +439,29 @@ pub struct RepoMeta {
     pub pending_owner: Option<Principal>,
 }
 
+impl RepoMeta {
+    /// A repo as it is created: `owner`'s (or no one's, as a repo from
+    /// before tenancy), holding `label`, with nothing stored and rent
+    /// settled up to `now`, and every rule at its default.
+    pub fn new(owner: Option<Principal>, label: Option<String>, now: u64) -> RepoMeta {
+        RepoMeta {
+            owner,
+            members: Vec::new(),
+            storage_bytes: 0,
+            rent_paid_to_ns: now,
+            delinquent: false,
+            required_votes: 0,
+            app_canister: None,
+            created_ns: now,
+            require_signed_push: false,
+            governed: false,
+            proposals: Vec::new(),
+            label,
+            pending_owner: None,
+        }
+    }
+}
+
 pub fn meta(repo: &str) -> Option<RepoMeta> {
     crate::records::repo_meta_get(repo)
 }
@@ -870,21 +893,7 @@ fn existing(repo: &str) -> Result<RepoMeta, String> {
 pub fn test_repo(name: &str) {
     let label = ic_git_git::store::check_new_repo(name).ok();
     ic_git_git::store::create_repo(name).unwrap();
-    save_meta(name, &RepoMeta {
-        owner: None,
-        members: Vec::new(),
-        storage_bytes: 0,
-        rent_paid_to_ns: now_ns(),
-        delinquent: false,
-        required_votes: 0,
-        app_canister: None,
-        created_ns: 0,
-        require_signed_push: false,
-        governed: false,
-        proposals: Vec::new(),
-        label,
-        pending_owner: None,
-    });
+    save_meta(name, &RepoMeta { created_ns: 0, ..RepoMeta::new(None, label, now_ns()) });
     // Its mirrors, as create_repo's flush leaves them.
     futures::executor::block_on(crate::mirrors::flush(name));
 }
@@ -1250,24 +1259,7 @@ async fn settle(name: &str) -> Result<(), String> {
         match reply {
             Ok(Ok(())) => {
                 crate::kv::remove(&reservation_key(name));
-                save_meta(
-                    name,
-                    &RepoMeta {
-                        owner: Some(r.owner),
-                        members: Vec::new(),
-                        storage_bytes: 0,
-                        rent_paid_to_ns: now_ns(),
-                        delinquent: false,
-                        required_votes: 0,
-                        app_canister: None,
-                        created_ns: now_ns(),
-                        require_signed_push: false,
-                        governed: false,
-                        proposals: Vec::new(),
-                        label: Some(r.label),
-                        pending_owner: None,
-                    },
-                );
+                save_meta(name, &RepoMeta::new(Some(r.owner), Some(r.label), now_ns()));
                 crate::mirrors::flush(name).await;
                 return Ok(());
             }
@@ -5437,164 +5429,38 @@ mod tests {
         assert!(super::domains_turn("t-turn").is_ok());
     }
 
-    /// A git side on which another call of this canister settles the
-    /// reservation while a create_repo waits for its answer: the real one,
-    /// whose create_repo records the repo as the other call would, then
-    /// answers as told.
-    struct Meanwhile {
-        real: Flaky,
-        refuse: std::cell::Cell<bool>,
-    }
-
-    impl ic_git_types::git_side::GitSide for Meanwhile {
-        fn set_deploy_configs<'a>(&'a self, repo: &'a str, seq: u64, configs: ic_git_types::git_side::DeployConfigs) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_deploy_configs(repo, seq, configs)
-        }
-        fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_push_policy(repo, seq, policy)
-        }
-        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_cover(payer, seq, cover)
-        }
-        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_approved(repo, seq, approved, retry)
-        }
-        fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site(repo, root)
-        }
-
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains, proven, seen)
-        }
-        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
-            self.real.site_domains(repo)
-        }
-        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
-            self.real.domain_site(domain)
-        }
-        fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
-            self.real.check_new_repo(name)
-        }
-        fn create_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            Box::pin(async move {
-                let reply = self.real.create_repo(name).await;
-                // The other call's answer came first and settled the name.
-                let r = reservation(name).expect("reserved while asked");
-                crate::kv::remove(&reservation_key(name));
-                save_meta(
-                    name,
-                    &RepoMeta {
-                        owner: Some(r.owner),
-                        members: Vec::new(),
-                        storage_bytes: 0,
-                        rent_paid_to_ns: now_ns(),
-                        delinquent: false,
-                        required_votes: 0,
-                        app_canister: None,
-                        created_ns: now_ns(),
-                        require_signed_push: false,
-                        governed: false,
-                        proposals: Vec::new(),
-                        label: Some(r.label),
-                        pending_owner: None,
-                    },
-                );
-                if self.refuse.get() {
-                    Ok(Err("refused by the git side".into()))
-                } else {
-                    reply
-                }
-            })
-        }
-        fn has_commit<'a>(&'a self, repo: &'a str, oid: &'a ic_git_types::oid::Oid) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<bool>> {
-            self.real.has_commit(repo, oid)
-        }
-        fn standings<'a>(&'a self, repo: &'a str, keys: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Vec<ic_git_types::git_side::Standing>>> {
-            self.real.standings(repo, keys)
-        }
-        fn record_artifact<'a>(&'a self, repo: &'a str, kind: ic_git_types::git_side::RecordKind) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Attested, String>>> {
-            self.real.record_artifact(repo, kind)
-        }
-        fn release_job<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Release, String>>> {
-            self.real.release_job(repo)
-        }
-    }
-
     /// A create_repo whose reservation another call settled while it
     /// waited takes that settlement: the repo is the owner's once, and
     /// the fee is neither charged nor refunded again, whatever this
     /// call's answer says.
     #[test]
     fn a_creation_settled_meanwhile_is_not_settled_again() {
-        let git = Rc::new(Meanwhile { real: Flaky::new(), refuse: std::cell::Cell::new(false) });
+        let git = Rc::new(Flaky::new());
         crate::to_git::set_test_side(Some(git.clone()));
         let alice = p(43);
         let fee = pricing().create_repo;
         credit(&alice, 10 * fee);
+        // The other call's answer comes first and settles the name, while
+        // this one's create_repo is on its way.
+        let settled_meanwhile = |name: &'static str| {
+            git.meanwhile("create_repo", move || {
+                let r = reservation(name).expect("reserved while asked");
+                crate::kv::remove(&reservation_key(name));
+                save_meta(name, &RepoMeta::new(Some(r.owner), Some(r.label), now_ns()));
+            })
+        };
 
+        settled_meanwhile("t-meanwhile");
         create_repo("t-meanwhile", &alice, false).unwrap();
         assert_eq!(balance(&alice), 9 * fee, "one fee");
         assert_eq!(meta("t-meanwhile").unwrap().owner, Some(alice));
 
-        git.refuse.set(true);
+        settled_meanwhile("t-meanwhile-2");
+        git.inject("create_repo", Inject::Refuse);
         create_repo("t-meanwhile-2", &alice, false).unwrap();
         assert_eq!(balance(&alice), 8 * fee, "the other call's settlement stands: no refund");
         assert_eq!(meta("t-meanwhile-2").unwrap().owner, Some(alice));
         crate::to_git::set_test_side(None);
-    }
-
-    /// A git side that takes every name, under the label it is told to
-    /// give or the one the name maps to: one that would hand a new repo
-    /// another repo's name in the name service.
-    struct Lying {
-        real: Flaky,
-        label: std::cell::RefCell<Option<String>>,
-    }
-
-    impl ic_git_types::git_side::GitSide for Lying {
-        fn set_deploy_configs<'a>(&'a self, repo: &'a str, seq: u64, configs: ic_git_types::git_side::DeployConfigs) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_deploy_configs(repo, seq, configs)
-        }
-        fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_push_policy(repo, seq, policy)
-        }
-        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_cover(payer, seq, cover)
-        }
-        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
-            self.real.set_approved(repo, seq, approved, retry)
-        }
-        fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site(repo, root)
-        }
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>, seen: Option<Vec<ic_git_types::git_side::DomainSeen>>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains, proven, seen)
-        }
-        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
-            self.real.site_domains(repo)
-        }
-        fn domain_site<'a>(&'a self, domain: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<ic_git_types::git_side::DomainSite>> {
-            self.real.domain_site(domain)
-        }
-        fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
-            let label = self.label.borrow().clone().unwrap_or_else(|| ic_git_types::labels::repo_label(name).unwrap());
-            ic_git_types::side::ready(Ok(Ok(label)))
-        }
-        fn create_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.create_repo(name)
-        }
-        fn has_commit<'a>(&'a self, repo: &'a str, oid: &'a ic_git_types::oid::Oid) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<bool>> {
-            self.real.has_commit(repo, oid)
-        }
-        fn standings<'a>(&'a self, repo: &'a str, keys: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Vec<ic_git_types::git_side::Standing>>> {
-            self.real.standings(repo, keys)
-        }
-        fn record_artifact<'a>(&'a self, repo: &'a str, kind: ic_git_types::git_side::RecordKind) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Attested, String>>> {
-            self.real.record_artifact(repo, kind)
-        }
-        fn release_job<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Release, String>>> {
-            self.real.release_job(repo)
-        }
     }
 
     /// The label a repo takes is the one its name maps to, made here, and
@@ -5607,13 +5473,17 @@ mod tests {
         credit(&owner, 10 * fee);
         create_repo("t-victim", &owner, false).unwrap();
         crate::kv::set_json(&reservation_key("t-waiting"), &Reservation { owner, fee: 0, label: "t-waiting".into() });
-        let git = Rc::new(Lying { real: Flaky::new(), label: std::cell::RefCell::new(Some("t-victim".into())) });
+        // A git side that takes every name, under the label it is told
+        // to give, then under the one the name maps to: one that would
+        // hand a new repo another repo's name in the name service.
+        let git = Rc::new(Flaky::new());
+        *git.labels.borrow_mut() = Some(Box::new(|_| "t-victim".into()));
         crate::to_git::set_test_side(Some(git.clone()));
         let before = balance(&owner);
 
         let e = create_repo("t-thief", &owner, false).unwrap_err();
         assert!(e.contains("gave 't-thief' the label 't-victim', not 't-thief'"), "{e}");
-        *git.label.borrow_mut() = None;
+        *git.labels.borrow_mut() = Some(Box::new(|name| ic_git_types::labels::repo_label(name).unwrap()));
         for (name, holder) in [("T_Victim", "t-victim"), ("T.Waiting", "t-waiting")] {
             let e = create_repo(name, &owner, false).unwrap_err();
             assert!(e.contains(&format!("which repo '{holder}' already holds")), "{e}");
