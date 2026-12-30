@@ -465,7 +465,7 @@ async fn drain_one() {
 /// out or after: the caller gives up either way, and what it then writes
 /// is in a message of its own or in the one it began in.
 #[cfg(not(any(test, feature = "testing")))]
-async fn commit_point() -> Result<(), String> {
+pub(crate) async fn commit_point() -> Result<(), String> {
     intercanister::call::<(), Vec<u8>>(Principal::management_canister(), "raw_rand", ())
         .await
         .map(|_| ())
@@ -473,7 +473,7 @@ async fn commit_point() -> Result<(), String> {
 
 /// Tests run in one piece; there is no message to end.
 #[cfg(any(test, feature = "testing"))]
-async fn commit_point() -> Result<(), String> {
+pub(crate) async fn commit_point() -> Result<(), String> {
     Ok(())
 }
 

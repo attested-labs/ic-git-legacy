@@ -70,6 +70,28 @@ pub fn repo_meta_all<T: serde::de::DeserializeOwned>() -> Vec<(String, T)> {
     })
 }
 
+/// The repos after `after` by name, at most `limit` of them, each with its
+/// metadata decoded: a page of a walk that takes the whole table in
+/// messages of a bounded size. The second answer is where the next page
+/// starts after, none once the table is read through; it is the last
+/// record read, decoded or not, so a record that does not decode is
+/// passed over and does not end the walk.
+pub fn repo_meta_page<T: serde::de::DeserializeOwned>(after: Option<&str>, limit: usize) -> (Vec<(String, T)>, Option<String>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let from = after.map_or(Unbounded, |a| Excluded(a.to_string()));
+    REPO_META.with(|m| {
+        let (mut page, mut last, mut read) = (Vec::new(), None, 0);
+        for e in m.borrow().range((from, Unbounded)).take(limit) {
+            read += 1;
+            last = Some(e.key().clone());
+            if let Ok(v) = serde_json::from_slice(&e.value()) {
+                page.push((e.key().clone(), v));
+            }
+        }
+        (page, last.filter(|_| read == limit))
+    })
+}
+
 fn vote_key(repo: &str, subject_key: &str) -> String {
     format!("{repo}\0{subject_key}")
 }
