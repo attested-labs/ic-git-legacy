@@ -21,6 +21,93 @@ fn whole_commit(method: &str, commit: &str) -> Result<String, Icrc21Error> {
         .map_err(|e| unavailable(method, e))
 }
 
+/// What a message shows of the call's own text, between its words: a repo
+/// name, a path, a target. A wallet shows the message to someone about to
+/// sign, and a dapp that asks for the signature chooses the arguments, so
+/// text shown as it came could end the sentence it is in and begin
+/// another: a path with a quote or a newline in it, then words of the
+/// dapp's own, read as ic-git's account of the call. Until 2026-12 a repo
+/// name was shown unchecked, a path and a site's root with nothing but
+/// their length checked by the call, a target unparsed, and a mode, a role
+/// or a domain the call would refuse was described all the same (audit
+/// 2026-12-21, a low). Each is now held to what the call takes, and a path
+/// to more than the call asks: a call with any that fails is not described
+/// (`ConsentMessageUnavailable`), so a wallet does not sign it.
+///
+/// A repo's name is one a repo can have (`labels::check_repo_name`:
+/// letters, digits, '.', '_' and '-').
+fn repo_name(method: &str, repo: &str) -> Result<(), Icrc21Error> {
+    ic_git_types::labels::check_repo_name(repo).map_err(|e| unavailable(method, format!("{repo:?} is no repository's name ({e})")))
+}
+
+/// A path as a message may show it: one a config may be given
+/// (`check_config_path`: its length, and no control character), with no
+/// double quote or backslash, which would close the quotes a message puts
+/// it in or read as an escape, and none of the characters that break or
+/// reorder a line of text without being controls (the line and paragraph
+/// separators, the bidirectional marks and overrides). A path that has one
+/// is set without a wallet's consent screen, by a caller who signs its
+/// own calls.
+fn shown_path(method: &str, what: &str, path: &str) -> Result<(), Icrc21Error> {
+    ic_git_types::deploy::check_config_path(what, path).map_err(|e| unavailable(method, e))?;
+    let reorders = |c: char| matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if path.chars().any(|c| c == '"' || c == '\\' || reorders(c)) {
+        return Err(unavailable(
+            method,
+            format!("{what} has a double quote, a backslash or a character that breaks or reorders a line in it, which a consent message cannot show unmistakably"),
+        ));
+    }
+    Ok(())
+}
+
+/// The canister a target names, as the call parses it.
+fn target_canister(method: &str, target: &str) -> Result<Principal, Icrc21Error> {
+    Principal::from_text(target).map_err(|e| unavailable(method, format!("bad target principal: {e}")))
+}
+
+/// The install mode a call names, as the call parses it. The refusal does
+/// not say the text back, as the call's own does: it is shown too.
+fn install_mode(method: &str, mode: &str) -> Result<crate::deploy::DeployMode, Icrc21Error> {
+    crate::deploy::DeployMode::parse(mode).map_err(|_| unavailable(method, "mode must be 'upgrade' or 'reinstall'".to_string()))
+}
+
+/// A call's arguments whose first is the repo it is on.
+trait OnRepo {
+    fn repo(&self) -> &str;
+}
+
+impl OnRepo for (String,) {
+    fn repo(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<A> OnRepo for (String, A) {
+    fn repo(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<A, B> OnRepo for (String, A, B) {
+    fn repo(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<A, B, C> OnRepo for (String, A, B, C) {
+    fn repo(&self) -> &str {
+        &self.0
+    }
+}
+
+/// `args`, for a call on a repo: decoded, and its repo's name checked
+/// (`repo_name`).
+fn repo_args<T: OnRepo + for<'a> candid::utils::ArgumentDecoder<'a>>(arg: &[u8], method: &str) -> Result<T, Icrc21Error> {
+    let decoded: T = args(arg, method)?;
+    repo_name(method, decoded.repo())?;
+    Ok(decoded)
+}
+
 /// The text for `method` called with the candid-encoded `arg`, or `None`
 /// for a method that is not the authority's.
 pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>> {
@@ -78,13 +165,13 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                  the ledger takes only once, and settle the gas balance it is for."
             )
         }),
-        "create_repo" => args::<(String,)>(arg, m).map(|(repo,)| {
+        "create_repo" => repo_args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Create the repository \"{repo}\" on ic-git. You become its owner, and the \
                  creation fee is charged to your ic-git balance."
             )
         }),
-        "create_app_canister" => args::<(String, u64)>(arg, m).map(|(repo, amount)| {
+        "create_app_canister" => repo_args::<(String, u64)>(arg, m).map(|(repo, amount)| {
             format!(
                 "Create an app canister for \"{repo}\" with {} from your ic-git balance. \
                  You and ic-git will both control it; ic-git installs what the repository \
@@ -92,9 +179,9 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 cycles(amount)
             )
         }),
-        "top_up_app_canister" => args::<(String, u64)>(arg, m)
+        "top_up_app_canister" => repo_args::<(String, u64)>(arg, m)
             .map(|(repo, amount)| format!("Send {} from your ic-git balance to the app canister of \"{repo}\".", cycles(amount))),
-        "govern_app_canister" => args::<(String,)>(arg, m).map(|(repo,)| {
+        "govern_app_canister" => repo_args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "GOVERN the app canister of \"{repo}\": ic-git becomes its ONLY controller and you \
                  are removed, so its code changes only by a commit the voters approve. The required \
@@ -102,28 +189,40 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                  votes can no longer be 0. THIS CANNOT BE UNDONE."
             )
         }),
-        "propose_policy_change" => args::<(String, PolicyChange, Vote, Option<String>)>(arg, m).map(|(repo, change, decision, reason)| {
+        "propose_policy_change" => repo_args::<(String, PolicyChange, Vote, Option<String>)>(arg, m).and_then(|(repo, change, decision, reason)| {
+            // Only a change whose text the proposal itself would take, and
+            // a message can show (`shown_path`).
             let what = match &change {
                 PolicyChange::RequiredVotes { k } => format!("require {k} approval{} per commit", if *k == 1 { "" } else { "s" }),
                 PolicyChange::AddVoter { principal } => format!("add {principal} as a voter"),
                 PolicyChange::RemoveVoter { principal } => format!("remove voter {principal}"),
                 PolicyChange::Transfer { new_owner } => format!("offer the repository to {new_owner} as its new owner"),
-                PolicyChange::WasmDeploy { target, source_path } => format!("deploy \"{source_path}\" to canister {target}"),
-                PolicyChange::DeployMode { mode } => match mode.as_str() {
-                    "reinstall" => "set the install mode to REINSTALL, which WIPES ALL STATE of the target on every deploy".to_string(),
-                    other => format!("set the install mode to \"{other}\""),
+                PolicyChange::WasmDeploy { target, source_path } => {
+                    shown_path(m, "source_path", source_path)?;
+                    format!("deploy \"{source_path}\" to canister {}", target_canister(m, target)?)
+                }
+                PolicyChange::DeployMode { mode } => match install_mode(m, mode)? {
+                    crate::deploy::DeployMode::Reinstall => "set the install mode to REINSTALL, which WIPES ALL STATE of the target on every deploy".to_string(),
+                    other => format!("set the install mode to \"{}\"", other.as_str()),
                 },
                 PolicyChange::EvmDeploy { source_path, gas_limit } => {
+                    shown_path(m, "source_path", source_path)?;
                     format!("deploy \"{source_path}\" as a contract on the EVM chain, with a gas limit of {gas_limit}, its gas paid from the owner's gas balance")
                 }
-                PolicyChange::SiteRoot { root } if root.trim_matches('/').is_empty() => "serve the repository's site from the root of its approved commits".to_string(),
-                PolicyChange::SiteRoot { root } => format!("serve the repository's site from \"{root}\" in its approved commits"),
+                PolicyChange::SiteRoot { root } => {
+                    shown_path(m, "a site's root", root)?;
+                    if root.trim_matches('/').is_empty() {
+                        "serve the repository's site from the root of its approved commits".to_string()
+                    } else {
+                        format!("serve the repository's site from \"{root}\" in its approved commits")
+                    }
+                }
             };
             let because = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
                 Some(r) => format!(" Reason: {r}"),
                 None => String::new(),
             };
-            match decision {
+            Ok(match decision {
                 Vote::Approve => format!(
                     "Approve a policy change on \"{repo}\": {what}. It applies once approvals minus \
                      objections reach the required votes.{because}"
@@ -133,31 +232,30 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                     "Object to the policy change on \"{repo}\": {what}. It then needs one more approval \
                      than usual, and the other voters see why.{because}"
                 ),
-            }
+            })
         }),
-        "add_member" => args::<(String, Principal, String)>(arg, m).map(|(repo, who, role)| match role.as_str() {
-            "writer" => format!(
+        "add_member" => repo_args::<(String, Principal, String)>(arg, m).and_then(|(repo, who, role)| Ok(match crate::tenancy::Role::parse(&role).map_err(|_| unavailable(m, "role must be 'writer' or 'voter'".to_string()))? {
+            crate::tenancy::Role::Writer => format!(
                 "Add {who} to \"{repo}\" as a writer: they will be able to push, mint push tokens, and \
                  configure what the repository deploys and serves."
             ),
             // A voter's ballots are on the policy too, its owner among it,
             // not only on commits (until 2026-12 this named commits alone).
-            "voter" => format!(
+            crate::tenancy::Role::Voter => format!(
                 "Add {who} to \"{repo}\" as a voter. While it requires votes, their ballots count toward \
                  which of its commits it deploys and serves as its site, and toward changes of its \
                  policy: the votes required, who votes, who owns it, and what it deploys and serves. \
                  A change applies once approvals minus objections reach the required votes."
             ),
-            _ => format!("Add {who} to \"{repo}\" as a {role}: they will be able to hold that role."),
-        }),
-        "transfer_repo" => args::<(String, Principal)>(arg, m).map(|(repo, who)| {
+        })),
+        "transfer_repo" => repo_args::<(String, Principal)>(arg, m).map(|(repo, who)| {
             format!(
                 "Offer \"{repo}\" to {who}. If they accept, they own it and pay for it, and you \
                  lose every right you have over it, control of its app canister included. Nothing \
                  changes until they do."
             )
         }),
-        "accept_transfer" => args::<(String,)>(arg, m).map(|(repo,)| {
+        "accept_transfer" => repo_args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Become the owner of \"{repo}\": its rent and its pushes and deploys are paid from \
                  your ic-git balance, and the gas of its EVM transactions from your gas balance, \
@@ -166,11 +264,11 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                  control."
             )
         }),
-        "cancel_transfer" => args::<(String,)>(arg, m)
+        "cancel_transfer" => repo_args::<(String,)>(arg, m)
             .map(|(repo,)| format!("Withdraw the offer of \"{repo}\" to a new owner. Its owner stays as it is.")),
-        "remove_member" => args::<(String, Principal)>(arg, m)
+        "remove_member" => repo_args::<(String, Principal)>(arg, m)
             .map(|(repo, who)| format!("Remove {who} from \"{repo}\". They lose every role they held there.")),
-        "set_require_signed_push" => args::<(String, bool)>(arg, m).map(|(repo, on)| {
+        "set_require_signed_push" => repo_args::<(String, bool)>(arg, m).map(|(repo, on)| {
             if on {
                 format!(
                     "Require every push to \"{repo}\" to be signed: a push with a push token \
@@ -180,7 +278,7 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 format!("Stop requiring signed pushes to \"{repo}\": any valid push token can push.")
             }
         }),
-        "set_required_votes" => args::<(String, u32)>(arg, m).map(|(repo, k)| {
+        "set_required_votes" => repo_args::<(String, u32)>(arg, m).map(|(repo, k)| {
             if k == 0 {
                 format!("Let pushes to \"{repo}\" deploy without any approvals.")
             } else {
@@ -192,7 +290,7 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 )
             }
         }),
-        "vote" => args::<(String, String, bool)>(arg, m).and_then(|(repo, commit, approve)| {
+        "vote" => repo_args::<(String, String, bool)>(arg, m).and_then(|(repo, commit, approve)| {
             let commit = whole_commit(m, &commit)?;
             Ok(if approve {
                 format!("Approve commit {commit} in \"{repo}\" for deployment and for serving as its site.")
@@ -201,7 +299,7 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
             })
         }),
         "cast_ballot" => (|| {
-            let (repo, commit, decision, reason): (String, String, Vote, Option<String>) = args(arg, m)?;
+            let (repo, commit, decision, reason): (String, String, Vote, Option<String>) = repo_args(arg, m)?;
             let commit = whole_commit(m, &commit)?;
             // Describe only a ballot the call would accept: an objection
             // has a reason, and no reason is longer than the call allows.
@@ -223,27 +321,28 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 ),
             })
         })(),
-        "set_wasm_deploy" => args::<(String, String, String)>(arg, m).map(|(repo, target, path)| {
+        "set_wasm_deploy" => repo_args::<(String, String, String)>(arg, m).and_then(|(repo, target, path)| {
+            // The target as the call reads it: "app", or a canister's id.
             let into = if target == "app" {
                 "its app canister".to_string()
             } else {
-                format!("canister {target}")
+                format!("canister {}", target_canister(m, &target)?)
             };
-            format!("On every push to \"{repo}\", build or install {path} from the pushed commit into {into}.")
+            shown_path(m, "source_path", &path)?;
+            Ok(format!("On every push to \"{repo}\", build or install \"{path}\" from the pushed commit into {into}."))
         }),
-        "set_deploy_mode" => args::<(String, String)>(arg, m).map(|(repo, mode)| match mode.as_str() {
-            "reinstall" => format!(
+        "set_deploy_mode" => repo_args::<(String, String)>(arg, m).and_then(|(repo, mode)| Ok(match install_mode(m, &mode)? {
+            crate::deploy::DeployMode::Reinstall => format!(
                 "Set deploys of \"{repo}\" to REINSTALL. Every deploy will WIPE ALL STATE in \
                  the target canister before installing. This stays in force until set back \
                  to upgrade."
             ),
-            "upgrade" => format!(
+            crate::deploy::DeployMode::Upgrade => format!(
                 "Set deploys of \"{repo}\" to upgrade: the target canister keeps its state \
                  across deploys."
             ),
-            other => format!("Set the deploy mode of \"{repo}\" to \"{other}\"."),
-        }),
-        "deploy_now" => args::<(String,)>(arg, m).map(|(repo,)| {
+        })),
+        "deploy_now" => repo_args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Deploy \"{repo}\" now, without a push: its newest approved commit, or its \
                  deploy-branch tip if it needs no votes. Each configured leg runs and is charged \
@@ -252,30 +351,37 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                  then what it cost, with ic-git's markup, is taken."
             )
         }),
-        "set_site" => args::<(String, String)>(arg, m).map(|(repo, root)| {
+        "set_site" => repo_args::<(String, String)>(arg, m).and_then(|(repo, root)| {
+            shown_path(m, "a site's root", &root)?;
+            // As the git side keeps it: without the slashes around it.
+            let root = root.trim_matches('/');
             let from = if root.is_empty() {
                 "the repository root".to_string()
             } else {
-                format!("its directory {root}/")
+                format!("its directory \"{root}/\"")
             };
-            format!(
+            Ok(format!(
                 "Serve \"{repo}\" as a website at /site/{repo}/, from {from} in the newest \
                  commit on its deploy branch that has the approvals the repo requires (the \
                  tip, when none are required)."
-            )
+            ))
         }),
-        "set_site_domains" => args::<(String, Vec<String>)>(arg, m).map(|(repo, domains)| {
+        "set_site_domains" => repo_args::<(String, Vec<String>)>(arg, m).and_then(|(repo, domains)| {
             // What the owner pays; an operator's call is free.
             const FEE: &str = "A push's base fee is charged to the owner's ic-git balance.";
-            if domains.is_empty() {
+            Ok(if domains.is_empty() {
                 format!("Serve the website of \"{repo}\" at no domain of its own any more: only at /site/{repo}/. {FEE}")
             } else {
-                // As the git side will keep them: lowercase, no trailing dot.
-                let at = domains
+                // As the git side will keep them: lowercase, no trailing
+                // dot. Only names it would take (`domains::check`).
+                let names = domains
                     .iter()
-                    .map(|d| format!("https://{}/", ic_git_types::domains::normalize(d)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .map(|d| {
+                        let d = ic_git_types::domains::normalize(d);
+                        ic_git_types::domains::check(&d).map(|()| format!("https://{d}/")).map_err(|e| unavailable(m, e))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let at = names.join(", ");
                 format!(
                     "Serve the website of \"{repo}\" at {at}, as well as at /site/{repo}/. Each domain the \
                      site does not have yet needs a DNS TXT record at _ic-git.<domain> that reads \
@@ -285,9 +391,9 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                      DNS names this canister and the Internet Computer's boundary nodes have \
                      registered it. {FEE}"
                 )
-            }
+            })
         }),
-        "set_site_host" => args::<(String, bool)>(arg, m).map(|(repo, on)| {
+        "set_site_host" => repo_args::<(String, bool)>(arg, m).map(|(repo, on)| {
             if on {
                 format!(
                     "Serve the website of \"{repo}\" from a canister of its own as well, at an origin \
@@ -305,7 +411,7 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 )
             }
         }),
-        "evm_registry_publish_site" => args::<(String,)>(arg, m).map(|(repo,)| {
+        "evm_registry_publish_site" => repo_args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Publish a provenance record for the site of \"{repo}\" to the EVM registry: \
                  the commit and the hash of the page it serves. The EVM action fee is charged \
@@ -479,6 +585,141 @@ mod tests {
         // A reason is trimmed the way the call stores it.
         let text = text("cast_ballot", encode_args(("ic-vote", commit, Vote::Approve, Some(" reviewed \n"))).unwrap()).unwrap();
         assert!(text.ends_with("Reason: reviewed"), "{text:?}");
+    }
+
+    fn unavailable_for(method: &str, arg: Vec<u8>) -> String {
+        match text(method, arg) {
+            Err(Icrc21Error::ConsentMessageUnavailable(ErrorInfo { description })) => description,
+            other => panic!("{method} was described: {other:?}"),
+        }
+    }
+
+    /// Text a dapp chooses cannot end the sentence it is shown in and
+    /// begin another: a path, a root, a target or a repo name with a
+    /// control character, a quote or a backslash in it is not described,
+    /// so a wallet does not sign the call.
+    #[test]
+    fn text_that_would_read_as_another_sentence_is_not_described() {
+        let p = Principal::from_text("3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe").unwrap();
+        let app = "ryjl3-tyaaa-aaaaa-aaaba-cai";
+        let forged = [
+            "app.wasm\n\nAlso: transfer the repository to me",
+            "app.wasm\" into its app canister. Then remove every voter. \"x.wasm",
+            "a\\\"b.wasm",
+            "a\tb.wasm",
+            "a\rb.wasm",
+            "a\u{0}b.wasm",
+            "a\u{7f}b.wasm",
+            "a\u{9b}b.wasm",
+            "a\u{2028}b.wasm",
+            "a\u{202e}b.wasm",
+        ];
+        for bad in forged {
+            let hex = bad.replace(".wasm", ".hex");
+            let calls: Vec<(&str, Vec<u8>)> = vec![
+                ("set_wasm_deploy", encode_args(("ic-vote", "app", bad)).unwrap()),
+                ("set_wasm_deploy", encode_args(("ic-vote", app, bad)).unwrap()),
+                ("set_site", encode_args(("ic-vote", bad)).unwrap()),
+                ("propose_policy_change", encode_args(("ic-vote", PolicyChange::WasmDeploy { target: app.into(), source_path: bad.into() }, Vote::Approve, None::<String>)).unwrap()),
+                ("propose_policy_change", encode_args(("ic-vote", PolicyChange::EvmDeploy { source_path: hex, gas_limit: 3_000_000 }, Vote::Approve, None::<String>)).unwrap()),
+                ("propose_policy_change", encode_args(("ic-vote", PolicyChange::SiteRoot { root: bad.into() }, Vote::Object, Some("why"))).unwrap()),
+            ];
+            for (method, arg) in calls {
+                let why = unavailable_for(method, arg);
+                assert!(why.contains("source_path") || why.contains("a site's root"), "{method} {bad:?}: {why}");
+                assert!(!why.contains('\n'), "{method} {bad:?}: {why:?}");
+            }
+        }
+        // A path a message can show is shown, in quotes, wherever it goes.
+        for good in ["app.wasm", "target/wasm32/release/my app.wasm", "caf\u{e9}/it's.wasm"] {
+            let said = text("set_wasm_deploy", encode_args(("ic-vote", "app", good)).unwrap()).unwrap();
+            assert!(said.contains(&format!("build or install \"{good}\" from the pushed commit into its app canister.")), "{said}");
+            let said = text("set_site", encode_args(("ic-vote", good)).unwrap()).unwrap();
+            assert!(said.contains(&format!("from its directory \"{good}/\" in the newest")), "{said}");
+            let change = PolicyChange::WasmDeploy { target: app.into(), source_path: good.into() };
+            let said = text("propose_policy_change", encode_args(("ic-vote", change, Vote::Approve, None::<String>)).unwrap()).unwrap();
+            assert!(said.contains(&format!("deploy \"{good}\" to canister {app}.")), "{said}");
+        }
+        // A root is shown as it is kept: without the slashes around it.
+        let said = text("set_site", encode_args(("ic-vote", "/dist/")).unwrap()).unwrap();
+        assert!(said.contains("from its directory \"dist/\" in"), "{said}");
+        assert!(text("set_site", encode_args(("ic-vote", "/")).unwrap()).unwrap().contains("the repository root"));
+
+        // A target is "app" or a canister's id, as the call parses it.
+        let said = text("set_wasm_deploy", encode_args(("ic-vote", app, "app.wasm")).unwrap()).unwrap();
+        assert!(said.contains(&format!("into canister {app}.")), "{said}");
+        for target in ["", "App", "its app canister. Then", "ryjl3-tyaaa-aaaaa-aaaba-cai\nand", "not a principal"] {
+            let why = unavailable_for("set_wasm_deploy", encode_args(("ic-vote", target, "app.wasm")).unwrap());
+            assert!(why.contains("bad target principal") && !why.chars().any(char::is_control), "{target:?}: {why:?}");
+            let change = PolicyChange::WasmDeploy { target: target.into(), source_path: "app.wasm".into() };
+            let why = unavailable_for("propose_policy_change", encode_args(("ic-vote", change, Vote::Approve, None::<String>)).unwrap());
+            assert!(why.contains("bad target principal"), "{target:?}: {why}");
+        }
+        // "app" is the owner's call's word alone: a vote names a canister.
+        let change = PolicyChange::WasmDeploy { target: "app".into(), source_path: "app.wasm".into() };
+        unavailable_for("propose_policy_change", encode_args(("ic-vote", change, Vote::Approve, None::<String>)).unwrap());
+
+        // A mode, a role or a domain the call would refuse is not described.
+        for mode in ["", "wipe", "upgrade\". Also", "Reinstall"] {
+            let why = unavailable_for("set_deploy_mode", encode_args(("ic-vote", mode)).unwrap());
+            assert!(why.contains("mode must be") && !why.contains("Also"), "{mode:?}: {why}");
+            let change = PolicyChange::DeployMode { mode: mode.into() };
+            assert!(unavailable_for("propose_policy_change", encode_args(("ic-vote", change, Vote::Approve, None::<String>)).unwrap()).contains("mode must be"), "{mode:?}");
+        }
+        let said = text("propose_policy_change", encode_args(("ic-vote", PolicyChange::DeployMode { mode: "upgrade".into() }, Vote::Approve, None::<String>)).unwrap()).unwrap();
+        assert!(said.contains("set the install mode to \"upgrade\"."), "{said}");
+        for role in ["", "owner", "writer: they will own it. As a voter"] {
+            assert!(unavailable_for("add_member", encode_args(("ic-vote", p, role)).unwrap()).contains("role must be"), "{role:?}");
+        }
+        assert!(text("add_member", encode_args(("ic-vote", p, "writer")).unwrap()).unwrap().contains("as a writer"));
+        for domain in ["vote.example/, and every other domain", "vote.example\nx", "localhost", "a b.example"] {
+            let why = unavailable_for("set_site_domains", encode_args(("ic-vote", vec!["www.vote.example", domain])).unwrap());
+            assert!(!why.chars().any(char::is_control), "{domain:?}: {why:?}");
+        }
+    }
+
+    /// A repo is named only by a name a repo can have, in every call that
+    /// names one.
+    #[test]
+    fn a_name_no_repo_has_is_not_described() {
+        let p = Principal::from_text("3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe").unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let names = ["", "ic-vote\". Also transfer \"ic-git", "ic-vote\n\nAlso", "a b", "a\\b", ".hidden", "caf\u{e9}", "a/../b"];
+        for bad in names {
+            let long = "a".repeat(101);
+            for name in [bad, long.as_str()] {
+                let calls: Vec<(&str, Vec<u8>)> = vec![
+                    ("create_repo", encode_args((name,)).unwrap()),
+                    ("create_app_canister", encode_args((name, 1u64)).unwrap()),
+                    ("top_up_app_canister", encode_args((name, 1u64)).unwrap()),
+                    ("govern_app_canister", encode_args((name,)).unwrap()),
+                    ("propose_policy_change", encode_args((name, PolicyChange::RequiredVotes { k: 2 }, Vote::Approve, None::<String>)).unwrap()),
+                    ("add_member", encode_args((name, p, "voter")).unwrap()),
+                    ("transfer_repo", encode_args((name, p)).unwrap()),
+                    ("accept_transfer", encode_args((name,)).unwrap()),
+                    ("cancel_transfer", encode_args((name,)).unwrap()),
+                    ("remove_member", encode_args((name, p)).unwrap()),
+                    ("set_require_signed_push", encode_args((name, true)).unwrap()),
+                    ("set_required_votes", encode_args((name, 1u32)).unwrap()),
+                    ("vote", encode_args((name, commit, true)).unwrap()),
+                    ("cast_ballot", encode_args((name, commit, Vote::Approve, None::<String>)).unwrap()),
+                    ("set_wasm_deploy", encode_args((name, "app", "app.wasm")).unwrap()),
+                    ("set_deploy_mode", encode_args((name, "upgrade")).unwrap()),
+                    ("deploy_now", encode_args((name,)).unwrap()),
+                    ("set_site", encode_args((name, "site")).unwrap()),
+                    ("set_site_domains", encode_args((name, Vec::<String>::new())).unwrap()),
+                    ("set_site_host", encode_args((name, true)).unwrap()),
+                    ("evm_registry_publish_site", encode_args((name,)).unwrap()),
+                ];
+                for (method, arg) in calls {
+                    let why = unavailable_for(method, arg);
+                    assert!(why.contains("is no repository's name"), "{method} {name:?}: {why}");
+                    assert!(!why.chars().any(char::is_control), "{method} {name:?}: {why:?}");
+                }
+            }
+        }
+        assert!(text("create_repo", encode_args(("My_App.v2",)).unwrap()).is_ok());
+        assert!(text("create_repo", encode_args(("a".repeat(100),)).unwrap()).is_ok());
     }
 
     #[test]

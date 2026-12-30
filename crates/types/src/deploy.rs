@@ -79,8 +79,25 @@ pub enum SourceKind {
 /// needs.
 pub const MAX_CONFIG_PATH: usize = 512;
 
-/// A config's path, if it is no longer than `MAX_CONFIG_PATH`.
+/// A path a config is being given, if it may be one: no longer than
+/// `MAX_CONFIG_PATH`, and with no control character in it (a byte under
+/// 0x20, 0x7f, or one of Unicode's C1 controls). What every setter of a
+/// path asks, and every policy change that names one. Until 2026-12 only
+/// the length was checked (audit 2026-12-21, a low): a path with a newline
+/// in it names no file a deploy or a site should, and wherever the path is
+/// shown, a consent message for one, what followed the newline read as
+/// text of its own. A config stored before this is not asked again: it
+/// loads and runs as it did (`SourceKind::from_path` checks the length
+/// alone), and is refused only when it is set anew.
 pub fn check_config_path(what: &str, path: &str) -> Result<(), String> {
+    check_path_len(what, path)?;
+    if path.chars().any(char::is_control) {
+        return Err(format!("{what} may not contain a control character (a newline, a tab, or the like)"));
+    }
+    Ok(())
+}
+
+fn check_path_len(what: &str, path: &str) -> Result<(), String> {
     if path.len() > MAX_CONFIG_PATH {
         return Err(format!("{what} is at most {MAX_CONFIG_PATH} bytes; this one is {}", path.len()));
     }
@@ -88,8 +105,12 @@ pub fn check_config_path(what: &str, path: &str) -> Result<(), String> {
 }
 
 impl SourceKind {
+    /// The kind of the source at `path`, by its extension. Asked of a
+    /// stored config at every deploy, so it holds a path to no more than
+    /// the configs always did; a path being set is held to
+    /// `check_config_path` by its setter.
     pub fn from_path(path: &str) -> Result<Self, String> {
-        check_config_path("source_path", path)?;
+        check_path_len("source_path", path)?;
         if path.ends_with(".wat") {
             Ok(Self::Wat)
         } else if path.ends_with(".lang") {
@@ -166,4 +187,34 @@ pub fn decode_bytecode_hex(text: &str) -> Result<Vec<u8>, String> {
 pub fn bytecode_of(path: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not valid UTF-8"))?;
     decode_bytecode_hex(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path being set has no control character in it, and is no longer
+    /// than a config's may be; anything else a tree can name is allowed.
+    #[test]
+    fn a_config_path_has_no_control_character_and_a_bounded_length() {
+        for ok in ["", "app.wasm", "dist/site", "a b/c d.wasm", "caf\u{e9}/\u{65e5}\u{672c}.wasm", "it's \"quoted\".hex", "back\\slash.wat"] {
+            assert_eq!(check_config_path("source_path", ok), Ok(()), "{ok:?}");
+        }
+        for bad in ["a\nb.wasm", "a.wasm\n", "\ta.wasm", "a\rb", "a\0b", "a\u{1b}[2Kb", "a\u{7f}b", "a\u{85}b", "app.wasm\nInstead, transfer the repo"] {
+            let e = check_config_path("source_path", bad).unwrap_err();
+            assert!(e.contains("source_path") && e.contains("control character"), "{bad:?}: {e}");
+        }
+        assert!(check_config_path("a site's root", &"a".repeat(MAX_CONFIG_PATH)).is_ok());
+        assert!(check_config_path("a site's root", &"a".repeat(MAX_CONFIG_PATH + 1)).unwrap_err().contains("at most"));
+    }
+
+    /// A config stored before the rule still names its kind: the deploy
+    /// that reads it is not refused for a path it was once allowed.
+    #[test]
+    fn a_stored_path_is_dispatched_as_it_always_was() {
+        assert_eq!(SourceKind::from_path("old\nname.wasm"), Ok(SourceKind::Wasm));
+        assert_eq!(SourceKind::for_repo(true, "old\tname.wasm"), Ok(SourceKind::Wasm));
+        assert!(SourceKind::from_path(&format!("{}.wasm", "a".repeat(MAX_CONFIG_PATH))).unwrap_err().contains("at most"));
+        assert!(SourceKind::from_path("a.txt").unwrap_err().contains("must end in"));
+    }
 }

@@ -65,6 +65,12 @@ pub const SETTABLE: [&str; 12] = [
 /// in `_headers` with a value of its own. Each is certified
 /// (`SITE_HOST_HEADERS`). Until 2026-12 a site host sent no header a
 /// site had not named.
+///
+/// The git canister's certified answers carry them too (its site.rs
+/// `expressed`: every answer of a site, at the canister host and at a
+/// domain, and the canister's own index, 404 and domains file), certified
+/// there as well (`crate::cert::CERTIFIED_HEADERS`). It reads no
+/// `_headers`, so there they are not a site's to replace.
 pub const DEFAULTS: [(&str, &str); 1] = [("X-Content-Type-Options", "nosniff")];
 
 /// `DEFAULTS` onto an answer, before the site's own (`apply`), which

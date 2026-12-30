@@ -24,9 +24,31 @@ pub trait Host {
     fn now_ns(&self) -> u64;
 }
 
-/// A JSON value under `key`; `None` if absent or undecodable.
-pub(crate) fn get_json<T: DeserializeOwned>(host: &dyn Host, key: &str) -> Option<T> {
-    host.get(key).and_then(|b| serde_json::from_slice(&b).ok())
+/// A JSON value under `key`: `None` if nothing is stored there, and a
+/// refusal that names the key if what is stored does not decode. Until
+/// 2026-12 a value that did not decode read as absent (audit 2026-12-21, a
+/// low), so a list of holds or of transfers in flight that could not be
+/// read was taken for an empty one, and the next write put that empty list
+/// over it: money held or on its way was forgotten without a word. Whoever
+/// reads refuses now, and writes nothing over what it could not read.
+pub(crate) fn get_json<T: DeserializeOwned>(host: &dyn Host, key: &str) -> Result<Option<T>, String> {
+    match host.get(key) {
+        None => Ok(None),
+        Some(b) => serde_json::from_slice(&b).map(Some).map_err(|e| undecodable(key, &e.to_string())),
+    }
+}
+
+/// The refusal for a stored value that does not decode.
+fn undecodable(key: &str, why: &str) -> String {
+    format!(
+        "the value stored under \"{key}\" does not decode ({why}); it is left as it is, and what reads it is \
+         refused until an operator has put it right"
+    )
+}
+
+/// The value under `key`, or `T`'s empty one if nothing is stored there.
+pub(crate) fn get_json_or_default<T: DeserializeOwned + Default>(host: &dyn Host, key: &str) -> Result<T, String> {
+    Ok(get_json(host, key)?.unwrap_or_default())
 }
 
 /// Store `value` as JSON under `key`. A value that does not encode is not

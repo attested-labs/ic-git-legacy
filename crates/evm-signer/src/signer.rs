@@ -1118,10 +1118,14 @@ impl Signer {
         let meter = Meter::default();
         // The hold sign_tx takes, once it has: a definite failure gives it back.
         let hold: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
-        // A definite failure: no provider holds the transaction.
-        let fail = |message: String| {
+        // A definite failure: no provider holds the transaction. A hold the
+        // payer cannot give back (its stored state does not read) stays
+        // open, and the refusal says so.
+        let fail = |mut message: String| {
             if let Some(id) = hold.take() {
-                self.gas.release(id);
+                if let Err(e) = self.gas.release(id) {
+                    message = format!("{message}; and gas hold {id}, taken for it, was not given back: {e}");
+                }
             }
             SendError {
                 message,
@@ -1311,7 +1315,10 @@ impl Signer {
         meter: &Meter,
     ) {
         let before = self.host.now_ns().saturating_sub(STALE_HOLD_NS);
-        let stale: Vec<(String, SignedTx, u64)> = self.gas.stale_holds(ledger, who, before)
+        // Holds that cannot be read are not looked at: the reserve that
+        // follows refuses on the same read, and says why.
+        let Ok(holds) = self.gas.stale_holds(ledger, who, before) else { return };
+        let stale: Vec<(String, SignedTx, u64)> = holds
             .into_iter()
             .filter(|h| others || h.who == *who)
             .filter_map(|h| {
@@ -1332,7 +1339,10 @@ impl Signer {
         let mut unread = Vec::new();
         for ((tx, signed, id), found) in stale.into_iter().zip(receipts) {
             match found {
-                Ok(None) if used > signed.nonce => self.gas.release(id),
+                // One not given back stays open, for the next recheck.
+                Ok(None) if used > signed.nonce => {
+                    let _ = self.gas.release(id);
+                }
                 Err(_) if used > signed.nonce => unread.push((tx, signed)),
                 _ => {}
             }
@@ -1396,8 +1406,8 @@ impl Signer {
             let margin = self.unit_cost(cfg.chain_id, max_fee)
                 .saturating_mul(self.owner.float_txs().margin.unwrap_or(0) as u128);
             let need = self.gas.hold_amount(gas_limit, max_fee);
-            let payer_short = self.gas.available(&ledger, &who) < need;
-            let float_short = float_covers(balance, self.gas.held(&ledger).saturating_add(need), margin).is_err();
+            let payer_short = self.gas.available(&ledger, &who)? < need;
+            let float_short = float_covers(balance, self.gas.held(&ledger)?.saturating_add(need), margin).is_err();
             if payer_short || float_short {
                 self.recheck_stale_holds(cfg, &from_hex, &who, &ledger, float_short, meter).await;
             }
@@ -1405,7 +1415,7 @@ impl Signer {
             // reads an amount the chain's own fee would not have asked.
             let sized = |e: String| sized_from_fallback(e, unread.as_deref(), max_fee);
             hold.set(Some(self.gas.reserve(&who, ledger, gas_limit, max_fee).map_err(sized)?.id));
-            float_covers(balance, self.gas.held(&ledger), margin).map_err(sized)?;
+            float_covers(balance, self.gas.held(&ledger)?, margin).map_err(sized)?;
         }
         let tx = Tx {
             chain_id: cfg.chain_id,
@@ -1426,8 +1436,10 @@ impl Signer {
         // reply to the broadcast is never handled. One the float pays for
         // itself is noted as such: only its receipt measures what a
         // transaction costs.
+        // A hold that cannot be named is a refusal before the broadcast: a
+        // transaction sent without it would land with nothing to charge.
         if let Some(id) = hold.get() {
-            self.gas.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce });
+            self.gas.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce })?;
         }
         if payer.is_none() {
             self.note_own_send(cfg.chain_id, &tx_hash);
@@ -1983,14 +1995,24 @@ impl Signer {
     /// After an upgrade, which drops timers and any reply still awaited: a
     /// hold that never named its transaction was cut off before the signature
     /// came back, so nothing was broadcast and it goes back whole; every other
-    /// hold has its receipt polled for again.
-    pub fn resume_gas_holds(&'static self) {
-        for h in self.gas.holds() {
+    /// hold has its receipt polled for again. Holds the payer cannot read
+    /// are an error, returned and never a trap (this runs in post_upgrade):
+    /// none is given back or polled for until they read again. One that
+    /// cannot be given back stays open, and the rest are still gone
+    /// through; the first such error is the one returned.
+    pub fn resume_gas_holds(&'static self) -> Result<(), String> {
+        let mut out = Ok(());
+        for h in self.gas.holds()? {
             match h.tx_hash {
-                None => self.gas.release(h.id),
+                None => {
+                    if let Err(e) = self.gas.release(h.id) {
+                        out = out.and(Err(e));
+                    }
+                }
                 Some(tx) => self.schedule_receipt_poll(tx, 0),
             }
         }
+        out
     }
 
     /// The canister-level preconditions for any registry write: a chain config and
@@ -2252,7 +2274,7 @@ impl Signer {
         .await;
         let gas_used = gas_used_from(before, after, mined.gas_limit);
         let price = effective_price(mined.max_fee, mined.tip, block.base_fee_per_gas);
-        self.gas.settle(tx_hash, gas_used, price).map(|_| ()).ok_or_else(|| format!("no open gas hold names {tx_hash}"))
+        self.gas.settle(tx_hash, gas_used, price)?.map(|_| ()).ok_or_else(|| format!("no open gas hold names {tx_hash}"))
     }
 }
 
@@ -2291,9 +2313,15 @@ impl Signer {
         )
         .await?;
         // A found receipt settles what the transaction held of its payer's
-        // gas balance, if it held any; once, as the hold is taken.
+        // gas balance, if it held any; once, as the hold is taken. A hold
+        // the payer could not settle (its stored state does not read) stays
+        // open: the receipt is still noted below, and then this read is an
+        // error, so that whoever polls for it asks again.
+        let mut unsettled = None;
         if let Some(r) = &receipt {
-            self.gas.settle(&tx_hash, r.gas_used, r.effective_gas_price);
+            if let Err(e) = self.gas.settle(&tx_hash, r.gas_used, r.effective_gas_price) {
+                unsettled = Some(e);
+            }
             // Only the EOA's transactions the float paid for itself measure the
             // cost per transaction (gas::observe_cost): evm_receipt takes any
             // hash, and a tenant chooses what its own cost.
@@ -2315,6 +2343,9 @@ impl Signer {
         });
         if let Some(s) = &summary {
             self.mark_receipt(&tx_hash, &s.status);
+        }
+        if let Some(e) = unsettled {
+            return Err(format!("the receipt of {tx_hash} was read, but what it held of a gas balance was not settled: {e}"));
         }
         Ok(summary)
     }
@@ -2453,13 +2484,25 @@ mod tests {
     fn an_upgrade_gives_back_a_hold_that_was_never_signed() {
         let ck = ledger();
         let who = Principal::from_slice(&[7; 29]);
-        BOOK.credit(&ck, &who, 1_000_000);
+        BOOK.credit(&ck, &who, 1_000_000).unwrap();
         let h = BOOK.reserve(&who, ck, 21_000, 10, 0).unwrap();
-        assert_eq!(BOOK.account(&ck, &who).reserved, h.amount);
-        S.resume_gas_holds();
-        let a = BOOK.account(&ck, &who);
+        assert_eq!(BOOK.account(&ck, &who).unwrap().reserved, h.amount);
+        S.resume_gas_holds().unwrap();
+        let a = BOOK.account(&ck, &who).unwrap();
         assert_eq!((a.available, a.reserved), (1_000_000, 0));
-        assert!(BOOK.holds().iter().all(|x| x.id != h.id));
+        assert!(BOOK.holds().unwrap().iter().all(|x| x.id != h.id));
+    }
+
+    /// Holds that cannot be read are an error after an upgrade, not a trap
+    /// and not "no holds": nothing is given back, and nothing is written
+    /// over them.
+    #[test]
+    fn an_upgrade_that_cannot_read_the_holds_says_so_and_leaves_them() {
+        TestHost.set("gas:holds", b"not a list".to_vec());
+        let e = S.resume_gas_holds().unwrap_err();
+        assert!(e.contains("gas:holds") && e.contains("does not decode"), "{e}");
+        assert_eq!(TestHost.get("gas:holds"), Some(b"not a list".to_vec()));
+        assert!(S.gas.settle("0xfeed", 1, 1).is_err(), "a receipt settles nothing against them");
     }
 
     /// The cap is three base fees above the window plus the median tip, the
@@ -2907,16 +2950,16 @@ mod tests {
     #[test]
     fn a_hold_settled_without_its_receipt_is_charged_what_it_used() {
         let who = Principal::from_slice(&[9; 29]);
-        BOOK.credit(&ledger(), &who, 100_000_000_000_000_000);
+        BOOK.credit(&ledger(), &who, 100_000_000_000_000_000).unwrap();
         let h = BOOK.reserve(&who, ledger(), 3_000_000, 30_000_000_000, 0).unwrap();
         let signed = SignedTx { chain_id: 11155111, from: "0x3f17".into(), nonce: 9 };
-        BOOK.attach(h.id, "0xfeed", signed);
+        BOOK.attach(h.id, "0xfeed", signed).unwrap();
         let (gas, price) = (gas_used_from(Some(100_000), Some(1_600_000), 3_000_000), effective_price(30_000_000_000, 2_000_000_000, Some(8_000_000_000)));
-        let c = S.gas.settle("0xfeed", gas, price).unwrap();
+        let c = S.gas.settle("0xfeed", gas, price).unwrap().unwrap();
         assert_eq!((c.gas_used, c.effective_gas_price, c.cost), (1_500_000, 10_000_000_000, 15_000_000_000_000_000));
-        let a = BOOK.account(&ledger(), &who);
+        let a = BOOK.account(&ledger(), &who).unwrap();
         assert_eq!((a.reserved, a.available), (0, 100_000_000_000_000_000 - c.cost));
-        assert!(S.gas.settle("0xfeed", gas, price).is_none(), "once");
+        assert!(S.gas.settle("0xfeed", gas, price).unwrap().is_none(), "once");
     }
 
     /// Which broadcast failures leave the transaction possibly held by a

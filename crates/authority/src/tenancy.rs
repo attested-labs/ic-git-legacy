@@ -1496,6 +1496,7 @@ impl PolicyChange {
             PolicyChange::Transfer { new_owner } => offer_in(m, *new_owner),
             PolicyChange::WasmDeploy { target, source_path } => {
                 Principal::from_text(target).map_err(|e| format!("bad target principal: {e}"))?;
+                ic_git_types::deploy::check_config_path("source_path", source_path)?;
                 crate::deploy::SourceKind::for_repo(m.governed, source_path).map(|_| ())
             }
             PolicyChange::DeployMode { mode } => {
@@ -2177,9 +2178,12 @@ pub async fn vote(
 }
 
 /// May the deploy queue run this commit? Yes when the repo requires no votes
-/// (the default) or enough voters have approved.
+/// (the default) or enough voters have approved. No for a repo with no
+/// record: nothing says it requires no votes. Until 2026-12 that was a yes
+/// (audit 2026-12-21, a low), which only each caller's own check that the
+/// repo exists kept from being an approval of anything.
 pub fn approved(repo: &str, commit_hex: &str) -> bool {
-    let Some(m) = meta(repo) else { return true };
+    let Some(m) = meta(repo) else { return false };
     if m.required_votes == 0 {
         return true;
     }
@@ -3681,7 +3685,10 @@ mod tests {
         store::create_repo("t-unknown").unwrap();
         assert!(!repo_exists("t-unknown"));
         assert!(charge_push("t-unknown", 1).unwrap_err().contains("no such repo"));
+        // Nor is any commit of it approved: no record says it needs no votes.
+        assert!(!approved("t-unknown", &"ab".repeat(20)));
         test_repo("t-legacy");
+        assert!(approved("t-legacy", &"ab".repeat(20)), "a repo on record that requires no votes");
         let m = meta("t-legacy").unwrap();
         assert_eq!((m.owner, m.label.as_deref()), (None, Some("t-legacy")));
 
@@ -4408,6 +4415,10 @@ mod tests {
         let long = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a".repeat(600) + ".wasm" };
         let e = propose_policy_change("t-gov", &v2, long, Vote::Approve, None).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        // Nor has it a control character in it.
+        let split = PolicyChange::WasmDeploy { target: app.to_text(), source_path: "a.wasm\nb.wasm".into() };
+        let e = propose_policy_change("t-gov", &v2, split, Vote::Approve, None).unwrap_err();
+        assert!(e.contains("control character"), "{e}");
         assert_eq!(proposals("t-gov").len(), 1);
         let (t, _) = propose_policy_change("t-gov", &v2, PolicyChange::RequiredVotes { k: 1 }, Vote::Reject, None).unwrap();
         assert_eq!(t.approvals, 0);
@@ -4467,6 +4478,8 @@ mod tests {
         // A root the git side would refuse is refused before any ballot.
         let e = propose_site("t-site-gov", &v1, &"a".repeat(600)).unwrap_err();
         assert!(e.contains("at most 512 bytes"), "{e}");
+        let e = propose_site("t-site-gov", &v1, "web\nsite").unwrap_err();
+        assert!(e.contains("control character"), "{e}");
 
         // K = 1: the proposer's approval reaches it, and it applies.
         assert!(propose_site("t-site-gov", &v1, "web").unwrap().reached);

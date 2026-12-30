@@ -103,8 +103,10 @@ owner, each role its own places (a member moves to a role that has a
 place; until 2026-12 one limit of 32 held both, and an owner, who adds
 writers alone even on a governed repo, could fill it with writers and
 keep a vote from adding a voter); a deploy's `source_path`
-and a site's root of at most 512 bytes, in the configs and in a pending
-policy change that names one; at most 8 pending policy changes for each
+and a site's root of at most 512 bytes, with no control character in
+them (since 2026-12, for a path set from then on: a newline in one names
+no file, and read as text of its own wherever the path was shown), in
+the configs and in a pending policy change that names one; at most 8 pending policy changes for each
 approver, so 264 at the very most; at most eight domains. Until 2026-11
 the members and the paths had no limit, and with them neither had the
 pending changes.
@@ -644,6 +646,16 @@ it.
   with its markup. The console's gas section does the approve and the
   deposit in one wallet session, the withdrawal, and a finish button for
   each transfer not yet settled, and lists the recent charges.
+
+The balances, the holds on them and the transfers in flight (gas,
+cycles and ICP deposits alike) are stored values, and one that does not
+decode is never read as an empty one: every call that reads it is
+refused with an error naming the key it is under, and writes nothing
+over it, until an operator has put it right. The queries that list them
+(`gas_holds`, `pending_gas_transfers`, `failed_gas_transfers`, and
+those of the cycles and ICP deposits) reject with the same error. Until
+2026-12 such a value read as no holds or no transfers, and the next
+write forgot what was there.
 
 A cycles balance is not refundable yet; that needs the reverse of the
 ledger flow. A gas balance is, being the same asset going back.
@@ -1242,6 +1254,17 @@ What a site serves is the files of its served commit, each with the
 headers that bind it to the commit (`X-Ic-Git-Repo`, `X-Ic-Git-Commit`,
 `X-Ic-Git-Path`). Two things a whole web app needs come with it
 (docs/LARGE_SITES.md, sections 2 and 4).
+
+Every answer of a site also says `X-Content-Type-Options: nosniff`
+(since 2026-12), at the canister's host and at a site's domain: a page,
+a chunk, the redirect to a site's root, a miss, a refusal. It is among
+the headers each certificate covers (crates/serve `CERTIFIED_HEADERS`),
+so a replica cannot leave it off. A browser then takes a file for what
+its content type says, and the types are by file name (crates/serve
+`content_type`): a script is `.js` or `.mjs`, a stylesheet `.css`, and
+one served under another name is not run or applied. The git canister
+reads no `_headers`, so a site that needs another value for a path has
+it at a site host (section "Site hosts").
 
 A file past one answer, 1,900,000 bytes (crates/git/src/site.rs
 `MAX_BODY`), is served in chunks of that size, each certified on its
@@ -1970,6 +1993,19 @@ repository a token is minted for, the words WIPE ALL STATE on a reinstall
 wallet never signs this canister blind. Until this existed, no console
 write to the canister could be signed at all: the wallet asked, got "no
 such method", and stopped.
+
+The arguments are the asking dapp's to choose, so the text shown of them
+is held to what cannot read as words of the canister's own. The
+authority describes a call only if its repository name is one a repo can
+have, its target is `app` or a canister's id, its install mode, role and
+domains are ones the call takes, and its path or site root has no
+control character, double quote, backslash, or character that breaks or
+reorders a line; each path is shown in quotes. A call that fails any of
+these gets no description, so the wallet does not sign it, and is still
+open to a caller who signs its own calls (dfx, a script). Until 2026-12
+a name or a path was shown as it came, and a path with a quote or a
+newline in it could close the sentence it was shown in and begin
+another.
 
 Reinstall is the one destructive control, and it is built to be hard to
 do by accident: a red button opens a box naming the configured deploy
