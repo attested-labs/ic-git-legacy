@@ -161,9 +161,46 @@ pub const WORK_CHUNK: usize = 64 << 10;
 /// bounded by what it reads as well as by what it makes.
 const INFLATE_STEP_IN: usize = 4 << 10;
 
-/// The parent lines `StoredObject::parents_metered` reads between two
-/// reports of its work.
+/// The parent lines `StoredObject::parents_metered` asks for at a time.
 const PARENTS_STEP: usize = 64;
+
+/// The start of a stored value's content, inflated as far as it is asked
+/// for and metered as `inflate_metered` is: a step takes at most
+/// `INFLATE_STEP_IN` of the stream and reports the more of what it read
+/// and what it made. A stream can be work with no output to show for it
+/// (deflate blocks that hold nothing, which a value stored before a
+/// push's streams were made here may have ahead of its first line), so a
+/// reader that reported only the bytes it got would do that work
+/// unseen.
+struct Prefix<'a> {
+    inflater: flate2::Decompress,
+    rest: &'a [u8],
+    ended: bool,
+}
+
+impl<'a> Prefix<'a> {
+    fn of(zlib: &'a [u8]) -> Self {
+        Prefix { inflater: flate2::Decompress::new(true), rest: zlib, ended: false }
+    }
+
+    /// Fill `buf` from the content, as far as the stream goes: how much
+    /// of it was filled. A stream that does not inflate ends there. `Err`
+    /// is `work` stopping the read.
+    fn read(&mut self, buf: &mut [u8], work: &mut Work) -> Result<usize, String> {
+        let mut filled = 0;
+        while filled < buf.len() && !self.ended {
+            let input = &self.rest[..self.rest.len().min(INFLATE_STEP_IN)];
+            let (taken, made) = (self.inflater.total_in(), self.inflater.total_out());
+            let status = self.inflater.decompress(input, &mut buf[filled..], flate2::FlushDecompress::None);
+            let (read, n) = ((self.inflater.total_in() - taken) as usize, (self.inflater.total_out() - made) as usize);
+            work(n.max(read))?;
+            self.rest = &self.rest[read..];
+            filled += n;
+            self.ended = !matches!(status, Ok(flate2::Status::Ok | flate2::Status::BufError)) || (n == 0 && read == 0);
+        }
+        Ok(filled)
+    }
+}
 
 /// What a metered form reports its work to.
 pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
@@ -368,27 +405,31 @@ impl StoredObject {
     /// alone reads one line. `Err` when `work` stops the read.
     pub fn parents_metered(&self, most: usize, work: &mut Work) -> Result<Option<Vec<Oid>>, String> {
         use ic_git_types::commit::{parent_line, tree_line, PARENT};
-        let mut content = ZlibDecoder::new(self.zlib());
+        let mut content = Prefix::of(self.zlib());
         let mut tree = [0u8; 46];
-        if content.read_exact(&mut tree).is_err() || tree[45] != b'\n' || tree_line(&tree[..45]).is_none() {
+        if content.read(&mut tree, work)? < tree.len() || tree[45] != b'\n' || tree_line(&tree[..45]).is_none() {
             return Ok(None);
         }
-        work(tree.len())?;
         let mut parents = Vec::new();
-        let mut line = [0u8; 48];
-        while parents.len() < most && content.read_exact(&mut line).is_ok() && line.starts_with(PARENT) {
-            if line[47] != b'\n' {
-                return Ok(None);
+        const LINE: usize = 48;
+        let mut lines = [0u8; PARENTS_STEP * LINE];
+        while parents.len() < most {
+            let want = PARENTS_STEP.min(most - parents.len()) * LINE;
+            let got = content.read(&mut lines[..want], work)?;
+            for line in lines[..got].chunks_exact(LINE) {
+                if !line.starts_with(PARENT) {
+                    return Ok(Some(parents));
+                }
+                if line[47] != b'\n' {
+                    return Ok(None);
+                }
+                let Some(parent) = parent_line(&line[..47]).and_then(|p| Oid::try_from(p.as_slice()).ok()) else { return Ok(None) };
+                parents.push(parent);
             }
-            let Some(parent) = parent_line(&line[..47]).and_then(|p| Oid::try_from(p.as_slice()).ok()) else { return Ok(None) };
-            parents.push(parent);
-            // Reported a step at a time, a step being a few kilobytes of
-            // lines: what is read past a meter's stop is under one.
-            if parents.len() % PARENTS_STEP == 0 {
-                work(PARENTS_STEP * line.len())?;
+            if got < want {
+                break;
             }
         }
-        work(parents.len() % PARENTS_STEP * line.len())?;
         Ok(Some(parents))
     }
 
@@ -398,12 +439,17 @@ impl StoredObject {
     /// carries, and a walk that follows tags (graph.rs) is not charged for
     /// it. `None` for a tag whose first line names no object.
     pub fn tag_target(&self) -> Option<Oid> {
+        self.tag_target_metered(&mut |_| Ok(())).unwrap_or(None)
+    }
+
+    /// `tag_target`, metered as `parents_metered` is. `Err` when `work`
+    /// stops the read.
+    pub fn tag_target_metered(&self, work: &mut Work) -> Result<Option<Oid>, String> {
         let mut line = [0u8; 48];
-        ZlibDecoder::new(self.zlib()).read_exact(&mut line).ok()?;
-        if !line.starts_with(b"object ") || line[47] != b'\n' {
-            return None;
+        if Prefix::of(self.zlib()).read(&mut line, work)? < line.len() || !line.starts_with(b"object ") || line[47] != b'\n' {
+            return Ok(None);
         }
-        parse_oid(std::str::from_utf8(&line[7..47]).ok()?).ok()
+        Ok(std::str::from_utf8(&line[7..47]).ok().and_then(|hex| parse_oid(hex).ok()))
     }
 
     /// The raw zlib(content) stream, pack-entry compatible.
@@ -1055,6 +1101,37 @@ mod tests {
         }
         assert_eq!(get_object_stored(&merge).unwrap().parents(), Some(vec![root, one]));
         assert_eq!(get_object_stored(&tree).unwrap().parents(), None, "no tree line");
+
+        // A stream may hold blocks that inflate to nothing ahead of the
+        // first line, which a value stored before a push's streams were
+        // made here can have: reading through them is work, and reported,
+        // a step of the stream at a time.
+        let commit = format!("tree {}\nparent {}\n\npadded\n", oid_hex(&tree), oid_hex(&root));
+        let mut padded = vec![0x78, 0x01];
+        for _ in 0..20_000 {
+            padded.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        let mut body = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut body, commit.as_bytes()).unwrap();
+        padded.extend_from_slice(&body.finish().unwrap());
+        let (mut reports, mut most, mut all) = (0usize, 0usize, 0usize);
+        let read = Prefix::of(&padded).read(&mut [0u8; 46], &mut |n| {
+            reports += 1;
+            most = most.max(n);
+            all += n;
+            Ok(())
+        });
+        assert_eq!(read, Ok(46));
+        assert!(all >= 100_000 && most <= INFLATE_STEP_IN && reports > 20, "{all} over {reports} reports, the largest {most}");
+        let mut seen = 0;
+        let stopped = Prefix::of(&padded).read(&mut [0u8; 46], &mut |n| {
+            seen += n;
+            match seen > 10_000 {
+                true => Err("enough".to_string()),
+                false => Ok(()),
+            }
+        });
+        assert_eq!(stopped, Err("enough".to_string()), "stopped among the empty blocks");
 
         // A commit names as many parents as it likes, and their lines
         // deflate to little: the read is metered by the lines read, a

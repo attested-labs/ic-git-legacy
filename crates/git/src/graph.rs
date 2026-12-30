@@ -288,19 +288,20 @@ impl<G: Fn(&Oid) -> Option<store::StoredObject>> Ancestors<G> {
         let Some(stored) = (self.get)(at) else { return Ok(None) };
         let bytes = stored.zlib().len();
         self.bytes += bytes as u64;
-        match stored.object_type {
-            ObjectType::Commit => {
-                let mut lines = 0u64;
-                let parents = stored.parents_metered(usize::MAX, &mut |n| {
-                    lines += n as u64;
-                    work(n)
-                });
-                self.bytes += lines;
-                self.queue.extend(parents?.unwrap_or_default());
-            }
-            ObjectType::Tag if self.tags => self.queue.extend(stored.tag_target()),
-            _ => {}
-        }
+        // What is read of the content is work the meter hears of as it
+        // is done, and bytes of the walk's own count.
+        let mut lines = 0u64;
+        let mut metered = |n: usize| {
+            lines += n as u64;
+            work(n)
+        };
+        let leads = match stored.object_type {
+            ObjectType::Commit => stored.parents_metered(usize::MAX, &mut metered).map(Option::unwrap_or_default),
+            ObjectType::Tag if self.tags => stored.tag_target_metered(&mut metered).map(|t| t.into_iter().collect()),
+            _ => Ok(Vec::new()),
+        };
+        self.bytes += lines;
+        self.queue.extend(leads?);
         Ok(Some((stored.object_type, bytes)))
     }
 
