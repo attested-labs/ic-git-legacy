@@ -7,7 +7,11 @@
 //
 //   <remote>      the repo's push URL, as git uses it:
 //                 https://ic:<token>@<canister>.raw.icp0.io/<repo>.git
-//                 (or without the token, given in IC_GIT_TOKEN)
+//                 (or without the token, given in IC_GIT_TOKEN, which
+//                 keeps it out of this command's line in `ps`). http: is
+//                 taken only for this machine (localhost, *.localhost,
+//                 127.0.0.1, [::1]): anywhere else the token would go in
+//                 clear.
 //   <ref>         the local ref or commit to push (default HEAD)
 //   <remote-ref>  where it goes (default: <ref> if it names a branch,
 //                 else refs/heads/main)
@@ -24,6 +28,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
+import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 
 const TYPES = { commit: 1, tree: 2, blob: 3, tag: 4 };
@@ -35,6 +40,18 @@ const HAVE_MAX = 50_000;
 // objects is cut here, well inside both, and any one object (at most
 // MAX_OBJECT, 64 MiB) still fits a batch of its own.
 const BATCH_INFLATED = 64 << 20;
+
+// What the tool prints comes in part from the network: what the canister,
+// or a gateway in its place, answered, and what git says a server said.
+// Printed as it is, a control character there (an escape sequence) could
+// rewrite what the terminal shows, and a direction override could reorder
+// it. Each is shown as an escape instead. The same as tools/verify.mjs's,
+// which is one file by design (tools/ic-upload-test.mjs holds them equal).
+export const shown = (s) => String(s).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+// Text of several lines (git's own errors, an error's message): each line
+// as above, the lines kept.
+const shownLines = (s) => String(s).split("\n").map(shown).join("\n");
 
 function usage(msg) {
   if (msg) console.error(`ic-upload: ${msg}`);
@@ -110,6 +127,27 @@ function pkt(line) {
 }
 const FLUSH = Buffer.from("0000");
 
+// Whether a host is this machine, where http: carries the token nowhere.
+const LOCAL = (hostname) => hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname.endsWith(".localhost");
+
+// The most the hourly allowance is waited for at a time. The authority
+// says in how many minutes a fee fits again (tenancy.rs take_push_fee),
+// and the allowance comes back over an hour, so no answer of the
+// canister's names more than 60: a larger number is a gateway's, and is
+// not slept on.
+export const HOLD_MAX_MINUTES = 60;
+// The wait for "fits again within <n> minutes", n as the answer wrote it:
+// { minutes, capped, ms }.
+export function hold(n) {
+  const asked = /^\d{1,6}$/.test(n) ? parseInt(n, 10) : Infinity;
+  const minutes = Math.min(asked, HOLD_MAX_MINUTES);
+  return { minutes, capped: asked > HOLD_MAX_MINUTES, ms: minutes * 60_000 + 5_000 };
+}
+
+// Waits are taken through here, so a test can take them in no time.
+export const timing = { sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+const sleep = (ms) => timing.sleep(ms);
+
 function pktLines(buf) {
   const lines = [];
   let pos = 0;
@@ -147,23 +185,39 @@ function packOf(entries) {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-class Remote {
+export class Remote {
   constructor(url) {
-    const u = new URL(url);
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      // Not the URL itself: it may hold the token.
+      throw new Error("the remote is not a URL: give the repo's push URL, https://<canister>.raw.icp0.io/<repo>.git");
+    }
+    // The token goes out in every request's Authorization header, which
+    // http: sends in clear: refused but for this machine, before anything
+    // is sent.
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && LOCAL(u.hostname))) {
+      throw new Error(
+        u.protocol === "http:"
+          ? `${shown(u.host)}: refused: over http: the push token would go in clear. Give the https: URL (http: is taken only for localhost, *.localhost, 127.0.0.1 and [::1])`
+          : `${shown(u.protocol)} is not a push URL's scheme: give the https: URL`,
+      );
+    }
     const token = decodeURIComponent(u.password || "") || process.env.IC_GIT_TOKEN;
     if (!token) usage("no push token: put it in the URL (https://ic:<token>@...) or in IC_GIT_TOKEN");
-    u.username = "ic";
-    u.password = token;
-    this.gitUrl = u.toString();
     this.auth = "Basic " + Buffer.from(`ic:${token}`).toString("base64");
     this.base = new URL(url);
     this.base.username = "";
     this.base.password = "";
+    // What git is given: the URL without the token (pushEnv).
+    this.pushUrl = this.base.toString();
     this.repo = decodeURIComponent(this.base.pathname.replace(/^\//, "").replace(/\.git\/?$/, ""));
   }
 
   request(method, path, body) {
     const url = new URL(this.base.toString().replace(/\/?$/, "/") + path);
+    // A name under .localhost is this machine, whatever a resolver says.
     const local = url.hostname.endsWith(".localhost");
     const lib = url.protocol === "https:" ? https : http;
     const headers = { Authorization: this.auth, Host: url.host };
@@ -173,7 +227,7 @@ class Remote {
     }
     return new Promise((resolve, reject) => {
       const req = lib.request(
-        { method, hostname: local ? "127.0.0.1" : url.hostname, port: url.port || undefined, path: url.pathname + url.search, headers, servername: url.hostname },
+        { method, hostname: local ? "127.0.0.1" : url.hostname.replace(/^\[(.*)\]$/, "$1"), port: url.port || undefined, path: url.pathname + url.search, headers, servername: url.hostname },
         (res) => {
           const chunks = [];
           res.on("data", (c) => chunks.push(c));
@@ -190,7 +244,7 @@ class Remote {
   // The tips and haves the receive-pack advertisement offers.
   async advertised() {
     const r = await this.request("GET", "info/refs?service=git-receive-pack");
-    if (r.status !== 200) throw new Error(`the advertisement: HTTP ${r.status}: ${r.body.toString().trim()}`);
+    if (r.status !== 200) throw new Error(`the advertisement: HTTP ${r.status}: ${shown(r.body.toString().slice(0, 300).trim())}`);
     return pktLines(r.body)
       .filter((l) => /^[0-9a-f]{40} /.test(l))
       .map((l) => l.split("\0")[0].split(" "))
@@ -202,7 +256,9 @@ class Remote {
   // What the canister may take later is waited for: a charge the hourly
   // allowance holds back (it says for how long), a cover the allowance or
   // the balance does not stretch to (an hour at most: the allowance comes
-  // back over one), and a fault on the way (a few tries).
+  // back over one), and a fault on the way (a few tries). The answer is
+  // the network's: every line of it is escaped here (shown), before it is
+  // read, printed, thrown or returned.
   async send(line, payload) {
     const body = Buffer.concat([line ? pkt(`${line}\n`) : Buffer.alloc(0), FLUSH, payload]);
     let faults = 0;
@@ -215,22 +271,25 @@ class Remote {
         const r = await this.request("POST", "git-receive-pack", body);
         const text = r.body.toString();
         if (r.status === 200) {
-          const lines = pktLines(r.body);
+          const lines = pktLines(r.body).map(shown);
           if (lines[0] === "unpack ok") return lines[1] || "";
-          why = (lines[0] || text).replace(/^unpack /, "");
+          why = (lines[0] || shown(text.slice(0, 300).trim())).replace(/^unpack /, "");
           answer = true;
         } else {
-          why = `HTTP ${r.status}: ${text.slice(0, 300).trim()}`;
+          why = `HTTP ${r.status}: ${shown(text.slice(0, 300).trim())}`;
           if (r.status === 401 || r.status === 404) throw new Error(why);
         }
       } catch (e) {
         if (e.message === why) throw e;
-        why = e.message;
+        why = shown(e.message);
       }
-      const hold = /fits again within (\d+) minutes/.exec(why);
-      if (hold) {
-        console.log(`ic-upload: ${why}; waiting`);
-        await sleep(parseInt(hold[1], 10) * 60_000 + 5_000);
+      // The answer says how long, and is believed up to the hour the
+      // allowance comes back over (HOLD_MAX_MINUTES).
+      const held = /fits again within (\d+) minutes/.exec(why);
+      if (held) {
+        const wait = hold(held[1]);
+        console.log(`ic-upload: ${why}; waiting ${wait.minutes} minutes${wait.capped ? ` (the most this tool waits at a time), then asking again` : ""}`);
+        await sleep(wait.ms);
         continue;
       }
       if (/insufficient balance for push/.test(why)) {
@@ -259,7 +318,6 @@ class Remote {
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // How long a place held by other uploads is waited for: past the five
 // minutes after which one that has stopped gives its place up.
 const BUSY_WAIT_MS = 30_000;
@@ -402,13 +460,51 @@ async function stage(remote, dir, tip, opts) {
   }
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+// git's environment for the push: the token as an Authorization header
+// git sends to this remote's URL and no other (http.<url>.extraHeader),
+// given as configuration in the environment. On git's command line, in
+// the URL or in a -c, any user of the machine could read it in `ps`.
+// Configuration already given this way is kept, this added after it.
+export function pushEnv(remote, env) {
+  const n = /^\d+$/.test(env.GIT_CONFIG_COUNT || "") ? parseInt(env.GIT_CONFIG_COUNT, 10) : 0;
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: String(n + 1),
+    [`GIT_CONFIG_KEY_${n}`]: `http.${remote.pushUrl}.extraHeader`,
+    [`GIT_CONFIG_VALUE_${n}`]: `Authorization: ${remote.auth}`,
+  };
+}
+
+// The push: git's exit status. What git prints is in part what the server
+// said (its "remote:" lines, an error's body), so it is read here and
+// printed a line at a time, escaped, never passed to the terminal as it is.
+function push(dir, remote, spec) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", dir, "push", remote.pushUrl, spec], { env: pushEnv(remote, process.env), stdio: ["inherit", "pipe", "pipe"] });
+    const relay = (from, to) => {
+      let rest = "";
+      from.setEncoding("utf8");
+      from.on("data", (d) => {
+        const lines = (rest + d).split(/\r\n|\n|\r/);
+        rest = lines.pop();
+        for (const l of lines) to.write(shown(l) + "\n");
+      });
+      from.on("end", () => rest && to.write(shown(rest) + "\n"));
+    };
+    relay(child.stdout, process.stdout);
+    relay(child.stderr, process.stderr);
+    child.on("error", reject);
+    child.on("close", (status) => resolve(status ?? 1));
+  });
+}
+
+async function main(argv) {
+  const opts = parseArgs(argv);
   const remote = new Remote(opts.positional[0]);
   const [local, named] = (opts.positional[1] || "HEAD").split(":");
   const tip = git(opts.dir, ["rev-parse", "--verify", `${local}^{commit}`]).toString().trim();
   const branch = named || (local.startsWith("refs/heads/") ? local : /^[\w./-]+$/.test(local) && local !== "HEAD" && !/^[0-9a-f]{40}$/.test(local) ? `refs/heads/${local}` : "refs/heads/main");
-  console.log(`ic-upload: ${remote.repo}: ${tip} to ${branch}`);
+  console.log(`ic-upload: ${shown(remote.repo)}: ${tip} to ${shown(branch)}`);
 
   const advertised = await remote.advertised();
   if (!advertised.some((a) => a.oid === tip)) {
@@ -429,13 +525,21 @@ async function main() {
   } else {
     console.log("ic-upload: the canister has the tip already");
   }
-  if (!opts.push) return;
-  console.log(`ic-upload: git push ${tip}:${branch}`);
-  const r = spawnSync("git", ["-C", opts.dir, "push", remote.gitUrl, `${tip}:${branch}`], { stdio: "inherit" });
-  process.exit(r.status ?? 1);
+  if (!opts.push) return 0;
+  console.log(`ic-upload: git push ${tip}:${shown(branch)}`);
+  return push(opts.dir, remote, `${tip}:${branch}`);
 }
 
-main().catch((e) => {
-  console.error(`ic-upload: ${e.message}`);
-  process.exit(1);
-});
+// The tool, given its arguments: its exit status.
+export async function run(argv) {
+  try {
+    return await main(argv);
+  } catch (e) {
+    console.error(`ic-upload: ${shownLines(e.message)}`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exit(await run(process.argv.slice(2)));
+}
