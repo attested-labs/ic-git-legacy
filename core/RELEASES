@@ -172,7 +172,7 @@
   into tools/verify.mjs); no function a caller has changed. Check E
   accepts and refuses the same pages as 1.7.0.
 
-1.9.0 03f63df8041ae0639d60f8c3e143ba3aaf335eea8a593d2f781aaf7ac63cb7d7 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+1.9.0 808571f7cea0339dbe921a6166f5782126f323b59501191926f6a7261a6061a3 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
   One check reads a thing once. A new option, `reads` (a Map): verify,
   readSiteHost and checkBackends each start one for their own call, and a
   caller that makes several calls as one check of one page passes the

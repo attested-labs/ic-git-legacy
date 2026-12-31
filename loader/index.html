@@ -5206,7 +5206,7 @@ function unverifiableSubresource(servedPath, body) {
 
   // Within one check (`reads`, see once) a canister's state is read once:
   // every caller there is given the same answer, which none changes.
-  function readCanisterState(canisterId, options) {
+  async function readCanisterState(canisterId, options) {
     const o = { ...DEFAULTS, ...options };
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
     return once(o, 'state ' + canisterId, () => stateOf(canisterId, o));
