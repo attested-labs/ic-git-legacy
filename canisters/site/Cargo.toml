@@ -12,7 +12,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 # What a site answers and how it is certified, shared with the git canister.
 ic-git-serve = { path = "../../crates/serve" }
-ic-dev-kit-rs = "0.4.3"
+ic-dev-kit-rs = "0.5.0"
 
 # Keep these at the versions the git canister uses.
 ic-cdk = "0.20"

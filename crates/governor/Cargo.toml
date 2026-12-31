@@ -10,7 +10,7 @@ description = "The rules of a governor canister: K-of-N votes on a target canist
 # The same K-of-N rule ic-git's voters use (docs/GOVERNANCE.md, section 1).
 ic-multisig = { version = "0.2", features = ["candid"] }
 # The ingress filter (docs/GOVERNOR.md, "What it costs").
-ic-dev-kit-rs = { version = "0.4.3", features = ["ingress"] }
+ic-dev-kit-rs = { version = "0.5.0", features = ["ingress"] }
 
 # Keep these at the versions the git canister uses.
 candid = "0.10"

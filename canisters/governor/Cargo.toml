@@ -11,7 +11,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 # The rules: proposals, ballots, the filter and the allowance.
 ic-governor = { path = "../../crates/governor" }
-ic-dev-kit-rs = { version = "0.4.3", features = ["ingress"] }
+ic-dev-kit-rs = { version = "0.5.0", features = ["ingress"] }
 
 # Keep these at the versions the git canister uses.
 ic-cdk = "0.20"

@@ -941,9 +941,9 @@ dependencies = [
 
 [[package]]
 name = "ic-dev-kit-rs"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21061800c33a91e7ef572ceda18f16cf2947434eeccb58a073648d21da7ef5f8"
+checksum = "532b93864debebda23d16b8d04a542c18e4d20609aefe5381e820a3254f4935d"
 dependencies = [
  "candid",
  "ic-cdk",
