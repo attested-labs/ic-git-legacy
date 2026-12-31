@@ -8,7 +8,7 @@ description = "How an ic-git site is answered and certified, wherever it is serv
 
 [dependencies]
 # Keep these at the versions the git canister uses.
-ic-dev-kit-rs = "0.4.3"
+ic-dev-kit-rs = "0.5.0"
 ic-http-certification = "4.0.1"
 ic-certification = "4.0.1"
 sha2 = "0.10"

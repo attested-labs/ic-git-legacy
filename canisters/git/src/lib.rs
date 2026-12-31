@@ -1045,9 +1045,8 @@ fn push_at_ingress(arg: &[u8]) -> Result<(), String> {
 
 #[ic_cdk::update(guard = "is_admin")]
 fn authorize(principal: candid::Principal) -> Result<(), String> {
-    if principal == candid::Principal::anonymous() {
-        return Err("refusing to authorize the anonymous principal".to_string());
-    }
+    // The anonymous principal is refused by the list itself (ic-dev-kit-rs
+    // 0.5.0), which also answers no for it whatever it holds.
     auth::add_principal(principal)
 }
 
