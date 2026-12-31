@@ -248,6 +248,9 @@ mod tests {
     }
 
     fn tree(entries: &[(&str, &str, &Oid)]) -> Oid {
+        // In git's order, as a tree is read (`object::tree_entries`).
+        let mut entries = entries.to_vec();
+        entries.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
         let mut t = Vec::new();
         for (mode, name, oid) in entries {
             t.extend_from_slice(format!("{mode} {name}\0").as_bytes());

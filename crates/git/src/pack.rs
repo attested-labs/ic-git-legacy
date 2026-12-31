@@ -90,9 +90,34 @@ pub fn parse_request(body: &[u8]) -> Result<UploadPackRequest, String> {
 /// history with it.
 ///
 /// This is what "whole" is of (`store::shown_whole`): the one reading of
-/// what an object reaches, for a push's check, a clone, an upload's walk
-/// and the marks.
+/// what an object reaches, for a push's check, an upload's walk and the
+/// marks.
+///
+/// A tree is read in git's form or not at all (`object::tree_entries`),
+/// as a commit is: so a tip that comes to rest on a tree with a second
+/// reading is refused where one with an object missing is, whenever the
+/// tree's bytes came. Until 2026-12 the form was asked only of the bytes
+/// a push carried, and a tree stored before that was followed as it was:
+/// a commit pushed after could name it, bring no tree, and be taken. A
+/// clone reads a stored tree as it is (`Trees::AsStored`).
 pub(crate) fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oid>, String> {
+    children_read(object_type, content, Trees::Held)
+}
+
+/// How a walk reads a tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trees {
+    /// In git's form, or the walk is refused: every walk that says an
+    /// object is whole (`children`).
+    Held,
+    /// As it is stored (`object::tree_ids_as_stored`): a clone's. A
+    /// fetch sends what the refs reach, and a ref set before 2026-12 may
+    /// reach a tree that is not in git's form: the repo is cloned all
+    /// the same, the tree with it.
+    AsStored,
+}
+
+fn children_read(object_type: ObjectType, content: &[u8], trees: Trees) -> Result<Vec<Oid>, String> {
     Ok(match object_type {
         ObjectType::Blob => Vec::new(),
         ObjectType::Commit => {
@@ -105,6 +130,7 @@ pub(crate) fn children(object_type: ObjectType, content: &[u8]) -> Result<Vec<Oi
         // has no child: it leads nowhere, to this walk as to the walk of
         // the refs (`object::tag_target`).
         ObjectType::Tag => object::tag_target(content).into_iter().collect(),
+        ObjectType::Tree if trees == Trees::AsStored => object::tree_ids_as_stored(content)?,
         ObjectType::Tree => object::tree_entries(content)?
             .into_iter()
             .filter(|e| !object::is_gitlink_mode(&e.mode))
@@ -123,7 +149,7 @@ fn reachable(
     stop: &BTreeSet<Oid>,
     strict: bool,
 ) -> Result<Vec<(Oid, ObjectType)>, String> {
-    reachable_in(Objects::STORE, roots, &|oid| stop.contains(oid), strict, &mut |_| Ok(())).and_then(|walked| walked)
+    reachable_in(Objects::STORE, roots, &|oid| stop.contains(oid), strict, Trees::AsStored, &mut |_| Ok(())).and_then(|walked| walked)
 }
 
 /// What a push's checks read objects from (receive::prepare): the pack it
@@ -149,12 +175,14 @@ impl Objects<'_> {
 /// `reachable` in `objects`, metered: each object's value and what is
 /// inflated of it are work. `Err` when `work` stops the walk (or a stored
 /// value does not inflate); `Ok(Err)` for what the walk found missing or
-/// unreadable.
+/// unreadable, which with `Trees::Held` is a tree not in git's form too,
+/// named by its id.
 fn reachable_in(
     objects: Objects,
     roots: &[Oid],
     stop: &dyn Fn(&Oid) -> bool,
     strict: bool,
+    trees: Trees,
     work: &mut store::Work,
 ) -> Result<Result<Vec<(Oid, ObjectType)>, String>, String> {
     let mut visited: BTreeSet<Oid> = BTreeSet::new();
@@ -178,8 +206,9 @@ fn reachable_in(
         visited.insert(oid);
         out.push((oid, stored.object_type));
         if stored.object_type != ObjectType::Blob {
-            let kids = match children(stored.object_type, &stored.content_metered(work)?) {
+            let kids = match children_read(stored.object_type, &stored.content_metered(work)?, trees) {
                 Ok(kids) => kids,
+                Err(e) if stored.object_type == ObjectType::Tree => return Ok(Err(unformed(&oid, &e))),
                 Err(e) => return Ok(Err(e)),
             };
             for child in kids {
@@ -190,6 +219,14 @@ fn reachable_in(
         }
     }
     Ok(Ok(out))
+}
+
+/// Why a walk is refused at a stored tree that is not in git's form
+/// (`children`): the tree by its id and what is wrong with it, and what
+/// the pusher can do, since the tree is in the store for good. git
+/// writes a directory afresh when anything in it changes.
+pub(crate) fn unformed(oid: &Oid, why: &str) -> String {
+    format!("tree {}: {why}; it was stored before trees were held to git's form, and no new commit may rest on it: commit its directory written afresh", store::oid_hex(oid))
 }
 
 /// Objects to pack: everything reachable from `wants` minus everything
@@ -210,12 +247,25 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
 /// because the walk has it in hand: a push that sets a branch to one of
 /// these learns that it is a commit from here, and reads no value again
 /// to learn it (receive.rs `check_one`).
-/// No tree and no blob is read (a tree or a blob a ref or a tag names
-/// is itself, and no further). Whatever a ref reaches was whole when the
-/// ref was set, and nothing is ever taken out of the store, so reaching
-/// one of these is reaching objects that are all there. A tip the store
-/// does not hold is skipped. Read from the store alone, never a push's
-/// pack: what is marked is in the store.
+/// No tree and no blob is read (a blob a ref or a tag names is itself,
+/// and no further). Whatever a ref reaches was whole when the ref was
+/// set, and nothing is ever taken out of the store, so reaching one of
+/// these is reaching objects that are all there. A tip the store does
+/// not hold is skipped. Read from the store alone, never a push's pack:
+/// what is marked is in the store.
+///
+/// This is where old history ends and new dependence begins. A commit
+/// or a tag the refs already reach is known, with whatever trees it
+/// names: they are not read here, so a repo whose history holds a tree
+/// from before 2026-12 that is not in git's form keeps its refs, is
+/// cloned, and takes pushes on top. A commit the refs do not reach is
+/// new, and each tree it rests on is read in git's form by the walk that
+/// takes it (`connected_in`, `children`), a tree its parent names and
+/// left unchanged included, until a walk has marked that tree. A tree a
+/// ref or a tag names itself is not answered here unless it is marked: a
+/// mark on a tree says it was read in git's form (`store::show_whole`),
+/// and this walk reads no tree, so a push that comes to rest on it walks
+/// it.
 ///
 /// Each object read is marked shown whole, and the walk stops at a mark:
 /// it reads what the refs have gained since the last walk, which is what
@@ -239,6 +289,9 @@ pub fn history_in(tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, 
         // inflated to learn it is neither.
         if let Some((object_type, bytes)) = walk.read_metered(&oid, work)? {
             work(bytes)?;
+            if object_type == ObjectType::Tree {
+                continue;
+            }
             store::show_whole(&oid, object_type);
             seen.insert(oid, object_type);
         }
@@ -260,7 +313,10 @@ pub fn history_in(tips: &[Oid], work: &mut store::Work) -> Result<BTreeMap<Oid, 
 /// object that one names (`children`) was visited too, or known, or
 /// marked, so once the pack is stored the store holds everything each of
 /// them reaches. A walk that finds an object missing answers with none
-/// of what it visited.
+/// of what it visited, and so does one that meets a tree not in git's
+/// form: each tree visited was read in it (`children`), whether the push
+/// brought it or the store held it, so a tree among what is answered,
+/// and marked, is one that passed.
 ///
 /// `known` is shared: a push's commands share one `known`, so each walks
 /// only what the ones before it did not, and a tip one of them walked is
@@ -273,7 +329,7 @@ pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeMap<Oid, Objec
         known.insert(*new, object_type);
         return Ok(Ok(Vec::new()));
     }
-    let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid) || store::shown_whole(oid).is_some(), true, work)? {
+    let visited = match reachable_in(objects, &[*new], &|oid| known.contains_key(oid) || store::shown_whole(oid).is_some(), true, Trees::Held, work)? {
         Ok(visited) => visited,
         Err(e) => return Ok(Err(e)),
     };
@@ -347,7 +403,8 @@ fn connected(new: &Oid, known: &mut BTreeMap<Oid, ObjectType>) -> Result<(), Str
 }
 
 /// Is every mark right (tests)? Each is of an object the store holds, of
-/// the type the mark says, with everything it reaches. Read from the
+/// the type the mark says, with everything it reaches; and a tree's is
+/// of a tree in git's form with every tree under it in it. Read from the
 /// store alone, with no mark believed.
 #[cfg(test)]
 pub(crate) fn marks_are_sound_for_tests() -> Result<usize, String> {
@@ -355,10 +412,26 @@ pub(crate) fn marks_are_sound_for_tests() -> Result<usize, String> {
     for (oid, code) in &marks {
         let hex = store::oid_hex(oid);
         let stored = store::get_object_stored(oid).ok_or(format!("{hex} is marked and not held"))?;
-        if stored.object_type as u8 != *code {
-            return Err(format!("{hex} is marked as type {code} and is a {}", stored.object_type.as_str()));
+        let mark = match stored.object_type {
+            ObjectType::Tree => store::TREE_IN_FORM,
+            other => other as u8,
+        };
+        if mark != *code {
+            return Err(format!("{hex} is marked {code} and is a {}", stored.object_type.as_str()));
         }
         reachable(&[*oid], &BTreeSet::new(), true).map_err(|e| format!("{hex} is marked: {e}"))?;
+        if stored.object_type == ObjectType::Tree {
+            let mut under = vec![*oid];
+            let mut seen = BTreeSet::new();
+            while let Some(tree) = under.pop() {
+                if !seen.insert(tree) {
+                    continue;
+                }
+                let content = store::get_object_stored(&tree).expect("reached above").content();
+                let entries = object::tree_entries(&content).map_err(|e| format!("{hex} is marked, and {} under it: {e}", store::oid_hex(&tree)))?;
+                under.extend(entries.iter().filter(|e| object::is_tree_mode(&e.mode)).map(|e| e.oid).filter(|o| store::get_object_stored(o).is_some_and(|s| s.object_type == ObjectType::Tree)));
+            }
+        }
     }
     Ok(marks.len())
 }

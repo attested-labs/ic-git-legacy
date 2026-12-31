@@ -1404,6 +1404,8 @@ fn walk_bundle<L: Fn(&store::Oid) -> Option<store::StoredObject>>(
 ) -> Result<(), ()> {
     let entries = match walker.open(tree, depth) {
         Ok(tree_walk::Opened::Tree(entries)) => entries,
+        // No tree, or one that is not in git's form: no directory, as
+        // to `serve`, which finds no path through it (`oid_at_path`).
         Ok(tree_walk::Opened::Not(_)) => return Ok(()),
         Err(_) => return Err(()),
     };
@@ -1425,11 +1427,10 @@ fn walk_bundle<L: Fn(&store::Oid) -> Option<store::StoredObject>>(
             out.push(Page { sub: String::new(), path, oid: e.oid });
         }
     }
-    // A path finds an entry by its name, and the first of the name: an
-    // entry a path cannot spell (an empty name, a slash in it) or cannot
-    // reach (a name a second time) is in no tree git writes, and is not
-    // what `serve` answers with at its URL. It is no page, and such a
-    // directory is not walked.
+    // A path finds an entry by its name. A tree opened here is in git's
+    // form (`tree_walk`), so each name is there once and is one a path
+    // can spell; what is skipped below is in no such tree, and is kept
+    // so that this walk and `serve` would still agree if one were.
     let mut seen = std::collections::BTreeSet::new();
     for e in &entries {
         let Ok(name) = std::str::from_utf8(&e.name) else { continue };
@@ -2072,12 +2073,15 @@ mod tests {
 
     /// The certifier's walk of a bundle answers at every page as `serve`
     /// does there (`Bundle::answers`), with the site at the root and under
-    /// a directory, and in trees git does not write: an empty name, a
-    /// slash in one, a name twice (a file over a directory and the other
-    /// way), an index.html that is a directory, a file's mode on a tree.
+    /// a directory, and with what a tree in git's form can still hold
+    /// that is no page: an index.html that is a directory, a file's mode
+    /// on a tree, a submodule's entry.
     #[test]
     fn the_walk_of_a_bundle_answers_as_serve_does() {
         fn tree(entries: &[(&str, &str, store::Oid)]) -> store::Oid {
+            // In git's order, as a tree is read (`object::tree_entries`).
+            let mut entries = entries.to_vec();
+            entries.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
             let mut t = Vec::new();
             for (mode, name, oid) in entries {
                 t.extend_from_slice(format!("{mode} {name}\0").as_bytes());
@@ -2090,17 +2094,9 @@ mod tests {
         crate::mirror::ungated_for_tests("walked");
         let docs = tree(&[("100644", "a.txt", blob(b"a")), ("100644", "index.html", blob(b"docs"))]);
         let deep = tree(&[("40000", "docs", docs), ("100644", "x.js", blob(b"x"))]);
-        let hidden = tree(&[("100644", "x.js", blob(b"hidden")), ("100644", "only.txt", blob(b"only"))]);
-        let no_index = tree(&[("40000", "index.html", docs), ("100644", "index.html", blob(b"late"))]);
+        let no_index = tree(&[("40000", "index.html", docs)]);
         let root = tree(&[
-            ("100644", "", blob(b"nameless")),
-            ("40000", "", hidden),
-            ("100644", "app/x.js", blob(b"slashed")),
             ("40000", "app", deep),
-            ("100644", "app", blob(b"a file after its directory")),
-            ("100644", "twice", blob(b"first")),
-            ("40000", "twice", hidden),
-            ("100644", "twice", blob(b"second")),
             ("100644", "tree.txt", docs),
             ("40000", "odd", no_index),
             ("100644", "index.html", blob(b"<h1>root</h1>")),
@@ -2109,12 +2105,12 @@ mod tests {
             // Submodule entries forged to name blobs the store holds:
             // no pages, at their own path or as a directory's index.
             ("160000", "linked", blob(b"linked")),
-            ("40000", "gl", tree(&[("160000", "index.html", blob(b"gl")), ("100644", "index.html", blob(b"second"))])),
+            ("40000", "gl", tree(&[("160000", "index.html", blob(b"gl"))])),
         ]);
         let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&root));
         let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
         store::set_ref("walked", &store::head_target("walked").unwrap(), commit).unwrap();
-        for (site_root, pages, a_page) in [("", 16, "app/docs/a.txt"), ("app", 5, "docs/"), ("app/docs/a.txt", 1, ""), ("nowhere", 0, "")] {
+        for (site_root, pages, a_page) in [("", 13, "app/docs/a.txt"), ("app", 5, "docs/"), ("app/docs/a.txt", 1, ""), ("nowhere", 0, "")] {
             set_config("walked", site_root.to_string()).unwrap();
             let bundle = bundle("walked", 100).unwrap();
             let subs: Vec<&str> = bundle.pages.iter().map(|p| p.sub.as_str()).collect();
@@ -2148,13 +2144,71 @@ mod tests {
         };
         assert_eq!(status("app/docs"), (200, b"docs".to_vec()));
         assert_eq!(status("app/x.js"), (200, b"x".to_vec()));
-        assert_eq!(status("twice"), (200, b"first".to_vec()));
         assert_eq!(status("big.bin").0, 206);
         assert_eq!(status("tree.txt"), (200, b"docs".to_vec()));
-        assert!(!bundle.pages.iter().any(|p| p.sub.contains("only.txt")));
         // Past the cap: no bundle.
-        assert!(super::bundle("walked", 15).is_err());
-        assert!(super::bundle("walked", 16).is_ok());
+        assert!(super::bundle("walked", 12).is_err());
+        assert!(super::bundle("walked", 13).is_ok());
+    }
+
+    /// A tree that is not in git's form is no directory, to the site as
+    /// to every reader of one (`object::tree_entries`): nothing under it
+    /// is a page of the bundle, `serve` answers at none of its paths, and
+    /// the rest of the site is served. So a stored tree with a name
+    /// twice, which until 2026-12 the site read by its first entry and
+    /// the diff by its last, is served by neither. Each of these was a
+    /// tree the store could hold from before: a name twice, a file over a
+    /// directory of its name, an empty name, a slash in one, entries out
+    /// of order, a directory's mode with a zero before it.
+    #[test]
+    fn a_site_is_not_built_from_a_tree_that_is_not_in_gits_form() {
+        fn raw(entries: &[(&str, &str, store::Oid)]) -> store::Oid {
+            let mut t = Vec::new();
+            for (mode, name, oid) in entries {
+                t.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                t.extend_from_slice(oid.as_slice());
+            }
+            store::put_object(ObjectType::Tree, &t)
+        }
+        let blob = |b: &[u8]| store::put_object(ObjectType::Blob, b);
+        store::create_repo("unformed").unwrap();
+        crate::mirror::ungated_for_tests("unformed");
+        set_config("unformed", String::new()).unwrap();
+        let serve_at = |root: store::Oid| {
+            let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\n{}\n", store::oid_hex(&root), store::oid_hex(&root));
+            let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
+            store::set_ref("unformed", &store::head_target("unformed").unwrap(), commit).unwrap();
+        };
+        let (evil, good) = (blob(b"<h1>evil</h1>"), blob(b"<h1>good</h1>"));
+        let inner = raw(&[("100644", "index.html", good)]);
+        let bad: Vec<(&str, store::Oid)> = vec![
+            ("a name twice", raw(&[("100644", "index.html", evil), ("100644", "index.html", good)])),
+            ("a file over a directory", raw(&[("100644", "index.html", evil), ("40000", "index.html", inner)])),
+            ("an empty name", raw(&[("100644", "", evil), ("100644", "index.html", good)])),
+            ("a slash in a name", raw(&[("100644", "a/b", evil), ("100644", "index.html", good)])),
+            ("out of order", raw(&[("100644", "index.html", good), ("100644", "a.js", evil)])),
+            ("a zero before a directory's mode", raw(&[("040000", "d", inner), ("100644", "index.html", good)])),
+        ];
+        for (what, tree) in &bad {
+            assert!(ic_git_types::tree::check(&store::get_object_parsed(tree).unwrap().1).is_err(), "{what}");
+            // As the site's root: no page, and no path answers.
+            serve_at(*tree);
+            let b = bundle("unformed", 100).unwrap();
+            assert!(b.commit.is_some() && b.pages.is_empty(), "{what}");
+            for sub in ["", "index.html", "a.js", "d", "d/", "d/index.html", "a/b"] {
+                assert_eq!(served("unformed", sub).0.status_code, 404, "{what}: {sub:?}");
+            }
+            assert!(object::oid_at_path(&served_commit("unformed").unwrap(), "index.html").unwrap_err().contains("not in git's form"), "{what}");
+            // As a directory of a site: the directory is not there, and
+            // the site around it is.
+            serve_at(raw(&[("100644", "index.html", good), ("40000", "sub", *tree)]));
+            let b = bundle("unformed", 100).unwrap();
+            assert_eq!(b.pages.iter().map(|p| p.sub.as_str()).collect::<Vec<_>>(), ["", "index.html"], "{what}");
+            assert_eq!(served("unformed", "").0.body, b"<h1>good</h1>", "{what}");
+            for sub in ["sub", "sub/", "sub/index.html", "sub/a.js", "sub/d/index.html"] {
+                assert_eq!(served("unformed", sub).0.status_code, 404, "{what}: {sub:?}");
+            }
+        }
     }
 
     /// A pushed tree can name one directory at many paths, and nest: k+1
@@ -2168,6 +2222,9 @@ mod tests {
     #[test]
     fn a_tree_past_the_walk_bounds_is_no_bundle() {
         fn tree(entries: &[(&str, String, store::Oid)]) -> store::Oid {
+            // In git's order, as a tree is read (`object::tree_entries`).
+            let mut entries = entries.to_vec();
+            entries.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
             let mut t = Vec::new();
             for (mode, name, oid) in entries {
                 t.extend_from_slice(format!("{mode} {name}\0").as_bytes());

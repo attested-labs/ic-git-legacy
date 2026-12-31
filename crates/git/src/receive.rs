@@ -280,7 +280,12 @@ fn check_one(walk: &mut Walk, cmd: &Command, work: &mut store::Work) -> Result<R
     // the history the refs reach bounds the walk to what this push
     // introduced.
     if let Err(e) = walk.connected(&new, work)? {
-        return Ok(Err(format!("missing objects: {e}")));
+        // A stored tree the tip would rest on that is not in git's form
+        // is there, and is said to be what it is (pack::unformed).
+        return Ok(Err(match e.starts_with("tree ") {
+            true => e,
+            false => format!("missing objects: {e}"),
+        }));
     }
     // Branch tips must be commits (git refuses e.g. `push <blob>:refs/heads/x`;
     // an advertised head that isn't a commit breaks clone/fetch clients).
@@ -1005,12 +1010,21 @@ mod tests {
         let packed: Vec<Oid> = pack::closure(&[tip], &[]).unwrap().into_iter().map(|(oid, _)| oid).collect();
         assert_eq!(BTreeSet::from_iter(packed), BTreeSet::from([tip, root]));
 
-        // What is no submodule is asked for as before: a file, a
-        // directory, and an entry whose mode only looks like one.
-        for mode in ["100644", "40000", "0160000", "16000"] {
-            let root = tree_of(&[(mode, "x", &elsewhere), ("160000", "lib", &elsewhere)]);
+        // What is no submodule is asked for as before: a file and a
+        // directory.
+        for mode in ["100644", "40000"] {
+            let root = tree_of(&[("160000", "lib", &elsewhere), (mode, "x", &elsewhere)]);
             let e = check_command(&mut Walk::new("super", pack::Objects::STORE), &cmd(commit_of(&root), "refs/heads/broken"), &mut |_| Ok(())).unwrap().unwrap_err();
             assert!(e.contains("missing objects"), "{mode}: {e}");
+        }
+        // An entry whose mode only looks like a submodule's is in no tree
+        // git writes, and a tip does not come to rest on one: until
+        // 2026-12 a stored tree was followed as it was, and this one's
+        // entry asked for as a file.
+        for mode in ["0160000", "16000"] {
+            let root = tree_of(&[("160000", "lib", &elsewhere), (mode, "x", &elsewhere)]);
+            let e = check_command(&mut Walk::new("super", pack::Objects::STORE), &cmd(commit_of(&root), "refs/heads/broken"), &mut |_| Ok(())).unwrap().unwrap_err();
+            assert!(e.starts_with(&format!("tree {}: ", store::oid_hex(&root))) && e.contains("which git does not write"), "{mode}: {e}");
         }
     }
 
@@ -1564,5 +1578,220 @@ mod tests {
         assert_eq!(signed(MAX_COMMANDS).unwrap_or_else(|e| panic!("as many as a push may carry: {e}")).commands.len(), MAX_COMMANDS);
         let e = signed(MAX_COMMANDS + 1).err().expect("one too many, signed");
         assert!(e.contains("the most one push sets or deletes"), "{e}");
+    }
+
+    /// A tree's bytes as they are given, in no order but this one: what
+    /// a release before 2026-12 stored without asking its form.
+    fn raw_tree(entries: &[(&str, &str, Oid)]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for (mode, name, oid) in entries {
+            t.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            t.extend_from_slice(oid.as_slice());
+        }
+        t
+    }
+
+    /// The residual of the 2026-12 audit's tree finding. A tree with a
+    /// name twice is in the store from before trees were held to git's
+    /// form (the store is one for every repo, and keeps everything). A
+    /// commit pushed now names it and brings no tree, so the check of
+    /// what a pack carries sees none: the walk that says the tip is whole
+    /// reads the stored tree, and refuses the tip there, as its own tree
+    /// and as a directory under a tree the push does bring. Nothing of
+    /// the refused push is marked, and a mark made of the tree before
+    /// the form was asked is no mark.
+    #[test]
+    fn a_tip_does_not_come_to_rest_on_a_stored_tree_with_two_readings() {
+        store::create_repo("seeded").unwrap();
+        let branch = store::head_target("seeded").unwrap();
+        let mut made = Made::default();
+        let (evil, good) = (store::put_object(ObjectType::Blob, b"<h1>evil</h1>"), store::put_object(ObjectType::Blob, b"<h1>good</h1>"));
+        let dup = store::put_object(ObjectType::Tree, &raw_tree(&[("100644", "index.html", evil), ("100644", "index.html", good)]));
+        let refused = |report: &str, refname: &str| report.contains(&format!("ng {refname} tree {}: ", store::oid_hex(&dup))) && report.contains("it names 'index.html' twice") && report.contains("stored before trees were held to git's form");
+
+        // The tip's own tree: the push is one commit.
+        let c = made.commit(&dup, None, "seeded");
+        let (report, _) = made.push("seeded", &[(None, c, &branch)], &[c]);
+        assert!(refused(&report, &branch), "{report}");
+        assert_eq!(store::get_ref("seeded", &branch), None);
+        assert_eq!((store::shown_whole(&c), store::shown_whole(&dup)), (None, None));
+
+        // A directory of a tree the push brings.
+        let readme = made.blob(b"readme\n");
+        let root = made.tree(&[("100644", "README", readme), ("40000", "site", dup)]);
+        let c2 = made.commit(&root, None, "under");
+        let (report, _) = made.push("seeded", &[(None, c2, &branch)], &[readme, root, c2]);
+        assert!(refused(&report, &branch), "{report}");
+        assert_eq!((store::get_ref("seeded", &branch), store::shown_whole(&root), store::shown_whole(&dup)), (None, None, None));
+
+        // One command's refusal is its own: a tip beside it that rests
+        // on nothing of the kind is taken, and marked.
+        let fine = made.tree(&[("100644", "index.html", good)]);
+        let c3 = made.commit(&fine, None, "fine");
+        let (report, _) = made.push("seeded", &[(None, c2, "refs/heads/bad"), (None, c3, &branch)], &[fine, c3]);
+        assert!(refused(&report, "refs/heads/bad") && report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!((store::get_ref("seeded", "refs/heads/bad"), store::get_ref("seeded", &branch)), (None, Some(c3)));
+        assert_eq!((store::shown_whole(&fine), store::shown_whole(&root), store::shown_whole(&dup)), (Some(ObjectType::Tree), None, None));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
+
+        // A mark of the tree from before the form was asked (main, for a
+        // few weeks of 2026-12; no release) is read as none, so the walk
+        // does not stop there.
+        store::mark_as_before_the_form_for_tests(&dup);
+        assert_eq!(store::shown_whole(&dup), None);
+        let (report, _) = made.push("seeded", &[(Some(c3), c2, &branch)], &[]);
+        assert!(refused(&report, &branch), "{report}");
+        let (report, _) = made.push("seeded", &[(None, c, "refs/heads/again")], &[]);
+        assert!(refused(&report, "refs/heads/again"), "{report}");
+        assert_eq!(store::get_ref("seeded", &branch), Some(c3));
+
+        // The other forms a stored tree may lack, each refused the same
+        // way: out of git's order, a directory's mode with a zero before
+        // it, a file and a directory of one name.
+        let inner = store::put_object(ObjectType::Tree, &raw_tree(&[("100644", "index.html", good)]));
+        for (i, (why, bytes)) in [
+            ("out of git's order", raw_tree(&[("100644", "b", good), ("100644", "a", evil)])),
+            ("which git does not write", raw_tree(&[("040000", "d", inner)])),
+            ("it names 'a' twice", raw_tree(&[("100644", "a", evil), ("100644", "a.b", good), ("40000", "a", inner)])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stored = store::put_object(ObjectType::Tree, &bytes);
+            let tip = made.commit(&stored, None, why);
+            let refname = format!("refs/heads/form{i}");
+            let (report, _) = made.push("seeded", &[(None, tip, &refname)], &[tip]);
+            assert!(report.contains(&format!("ng {refname} tree {}: ", store::oid_hex(&stored))) && report.contains(why), "{report}");
+            assert_eq!(store::shown_whole(&stored), None);
+        }
+    }
+
+    /// Where old history ends and new dependence begins. A repo whose
+    /// refs reach a commit with such a tree, set by a release that did
+    /// not ask, is not stopped by it: it is cloned whole, a ref is set
+    /// to a commit of its history, and a push on top is taken when the
+    /// new commit's own trees are in git's form, the old commit below it
+    /// as it is. What is refused is a commit the refs do not reach yet
+    /// that keeps the tree, as its own or as a directory left unchanged:
+    /// the pusher commits the directory written afresh.
+    #[test]
+    fn a_repo_with_such_a_tree_in_its_history_is_cloned_and_pushed_to() {
+        store::create_repo("old").unwrap();
+        let branch = store::head_target("old").unwrap();
+        let mut made = Made::default();
+        let (one, two, readme) = (store::put_object(ObjectType::Blob, b"one"), store::put_object(ObjectType::Blob, b"two"), store::put_object(ObjectType::Blob, b"readme\n"));
+        // History as a release before 2026-12 took it: a directory with a
+        // name twice under the root, and the ref set.
+        let legacy = store::put_object(ObjectType::Tree, &raw_tree(&[("100644", "page", one), ("100644", "page", two)]));
+        let root1 = store::put_object(ObjectType::Tree, &raw_tree(&[("100644", "README", readme), ("40000", "legacy", legacy)]));
+        let c1 = store::put_object(ObjectType::Commit, format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nold\n", store::oid_hex(&root1)).as_bytes());
+        store::set_ref("old", &branch, c1).unwrap();
+
+        // Cloned, the tree and both its files with the rest.
+        let cloned: BTreeSet<Oid> = pack::closure(&[c1], &[]).unwrap().into_iter().map(|(oid, _)| oid).collect();
+        assert_eq!(cloned, BTreeSet::from([c1, root1, legacy, one, two, readme]));
+
+        // A commit on top that leaves the directory as it was is a new
+        // commit resting on it: refused, by the tree's name.
+        let readme2 = made.blob(b"readme, edited\n");
+        let kept = made.tree(&[("100644", "README", readme2), ("40000", "legacy", legacy)]);
+        let c2 = made.commit(&kept, Some(&c1), "kept");
+        let (report, _) = made.push("old", &[(Some(c1), c2, &branch)], &[readme2, kept, c2]);
+        assert!(report.contains(&format!("ng {branch} tree {}: ", store::oid_hex(&legacy))) && report.contains("it names 'page' twice"), "{report}");
+        assert_eq!(store::get_ref("old", &branch), Some(c1));
+
+        // The directory written afresh, as git writes it when anything
+        // in it changes: taken, on top of the old commit, whose tree is
+        // not read.
+        let afresh = made.tree(&[("100644", "page", two)]);
+        let root3 = made.tree(&[("100644", "README", readme2), ("40000", "legacy", afresh)]);
+        let c3 = made.commit(&root3, Some(&c1), "afresh");
+        let (report, _) = made.push("old", &[(Some(c1), c3, &branch)], &[afresh, root3, c3]);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(store::get_ref("old", &branch), Some(c3));
+        // The old commit is marked whole, as history; its trees are not
+        // marked, since nobody read them in git's form.
+        assert_eq!(store::shown_whole(&c1), Some(ObjectType::Commit));
+        assert_eq!((store::shown_whole(&root1), store::shown_whole(&legacy)), (None, None));
+        assert_eq!((store::shown_whole(&root3), store::shown_whole(&afresh)), (Some(ObjectType::Tree), Some(ObjectType::Tree)));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
+
+        // Still cloned whole, and fetched on top of the old commit.
+        let cloned: BTreeSet<Oid> = pack::closure(&[c3], &[]).unwrap().into_iter().map(|(oid, _)| oid).collect();
+        assert_eq!(cloned, BTreeSet::from([c3, root3, afresh, readme2, c1, root1, legacy, one, two, readme]));
+        assert_eq!(pack::closure(&[c3], &[c1]).unwrap().len(), 4);
+
+        // A ref set to a commit of the history, and deleted: the history
+        // is the repo's as it was.
+        let (report, _) = made.push("old", &[(None, c1, "refs/heads/back")], &[]);
+        assert!(report.contains("ok refs/heads/back"), "{report}");
+        let mut body = pkt_line(format!("{} {ZERO_OID} refs/heads/back\0 report-status\n", store::oid_hex(&c1)).as_bytes());
+        body.extend_from_slice(FLUSH_PKT);
+        let request = parse_request(&body).unwrap();
+        let checked = prepare("old", &request, &body, &mut |_| Ok(())).ok().expect("a delete");
+        assert!(String::from_utf8(handle("old", request, checked).report).unwrap().contains("ok refs/heads/back"));
+
+        // And the line holds from the other side: a commit the refs do
+        // not reach, with the old root as its own, is new.
+        let c4 = made.commit(&root1, Some(&c3), "the old root again");
+        let (report, _) = made.push("old", &[(Some(c3), c4, &branch)], &[c4]);
+        assert!(report.contains(&format!("ng {branch} tree {}: ", store::oid_hex(&legacy))), "{report}");
+        assert_eq!(store::get_ref("old", &branch), Some(c3));
+    }
+
+    /// A mark on a tree says the tree was read in git's form, so the
+    /// walk of the refs, which reads no tree, marks none: a tree a ref
+    /// or a tag names itself is walked by the push that comes to rest on
+    /// it. And the form is asked of a directory once: a push that leaves
+    /// a marked directory as it was does not read it, here or in another
+    /// repo.
+    #[test]
+    fn a_mark_is_of_a_tree_read_in_gits_form_and_is_asked_once() {
+        store::create_repo("named").unwrap();
+        let mut made = Made::default();
+        let blob = store::put_object(ObjectType::Blob, b"x");
+        let dup = store::put_object(ObjectType::Tree, &raw_tree(&[("100644", "x", blob), ("100644", "x", blob)]));
+        let tag = store::put_object(ObjectType::Tag, format!("object {}\ntype tree\ntag t\ntagger a <a@a> 0 +0000\n\nt\n", store::oid_hex(&dup)).as_bytes());
+        // Refs as a release before 2026-12 could set them: one at the
+        // tree, one at a tag of it.
+        store::set_ref("named", "refs/tags/tree", dup).unwrap();
+        store::set_ref("named", "refs/tags/tagged", tag).unwrap();
+        let known = pack::history_in(&[dup, tag], &mut |_| Ok(())).unwrap();
+        assert_eq!(known.keys().copied().collect::<Vec<_>>(), vec![tag]);
+        assert_eq!((store::shown_whole(&tag), store::shown_whole(&dup)), (Some(ObjectType::Tag), None));
+        // So a commit that names the tree walks it, and is refused.
+        let c = made.commit(&dup, None, "on a named tree");
+        let (report, _) = made.push("named", &[(None, c, "refs/heads/main")], &[c]);
+        assert!(report.contains(&format!("ng refs/heads/main tree {}: ", store::oid_hex(&dup))), "{report}");
+        assert!(pack::marks_are_sound_for_tests().is_ok());
+
+        // Once: the first push of a site reads its two directories in
+        // git's form, the next reads the one it changed, and a push of
+        // the same tree to another repo reads none.
+        // (In a repo with no ref at a tree: such a ref's tree is loaded
+        // by each push's walk of the refs, to learn it is one.)
+        store::create_repo("once").unwrap();
+        let branch = store::head_target("once").unwrap();
+        let (t1, _) = site_of(&mut made, "form", "<p>one</p>");
+        let c1 = made.commit(&t1, None, "one");
+        let all = made.reach(&c1);
+        let before = crate::object::tree_checks_for_tests();
+        let (report, _) = made.push("once", &[(None, c1, &branch)], &all);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!(crate::object::tree_checks_for_tests() - before, 2);
+        let (t2, _) = site_of(&mut made, "form", "<p>two</p>");
+        let c2 = made.commit(&t2, Some(&c1), "two");
+        let brought: Vec<Oid> = made.reach(&c2).into_iter().filter(|o| !store::has_object(o)).collect();
+        let before = crate::object::tree_checks_for_tests();
+        let (report, loaded) = made.push("once", &[(Some(c1), c2, &branch)], &brought);
+        assert!(report.contains(&format!("ok {branch}")), "{report}");
+        assert_eq!((crate::object::tree_checks_for_tests() - before, loaded), (1, 0), "the root, and not the directory it kept");
+        store::create_repo("other").unwrap();
+        let c3 = made.commit(&t2, None, "the same tree, elsewhere");
+        let before = crate::object::tree_checks_for_tests();
+        let (report, loaded) = made.push("other", &[(None, c3, &store::head_target("other").unwrap())], &[c3]);
+        assert!(report.contains("ok refs/heads/"), "{report}");
+        assert_eq!((crate::object::tree_checks_for_tests() - before, loaded), (0, 0));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
     }
 }
