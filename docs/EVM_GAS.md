@@ -215,8 +215,16 @@ later satoshis); there is no floating point anywhere in it.
   back are booked against the markup (section 4, `refill_costs`).
 - **The surplus** (markup, less refill costs, less what was credited) is
   credited back by the operators (`gas_credit_surplus`), to each balance
-  in proportion to the markup it paid: an entry in ic-git's own books,
-  with no transfer and no fee. It is not credited while a refill is
+  in proportion to the markup it paid and has not had back, and to none
+  more than that: a balance already credited all it paid has no share of
+  what others pay later, and what refills cost is borne by those still
+  out, in that proportion. Shares round down, and what that leaves stays
+  in the surplus for the next credit. (Until 2026-12 the shares went by
+  all the markup a balance ever paid, so one made whole was credited
+  again out of later payers' markup. A balance credited more than it
+  paid that way keeps it, and has no share until it has paid more than
+  it has had.) The credit is an entry in ic-git's own books, with no
+  transfer and no fee. It is not credited while a refill is
   under way, from a tick's first read until the minter has finished it,
   a lost reply included, since that refill's costs are not booked yet.
 - **The operators seed the first float**, and they fund the EOA for
