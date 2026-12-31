@@ -676,7 +676,10 @@ const homeAware = async () => (await (await fetch(CONSOLE)).text()).includes("co
     await sleep(4_000);
     const to = await b.evaluate('location.href');
     s = await b.state();
-    report('hijacked home redirecting to its subdomain: blocked, nothing there runs', r.errorText === 'net::ERR_BLOCKED_BY_CLIENT' && !to.startsWith(WWW) && s.pwned === 0, { errorText: r.errorText, to, ...s });
+    // Since zones (core 1.7.0) a name under ic-git.com is a site's only if
+    // its site host certifies it: the redirect is followed to a name no
+    // site holds, which is the stop page. Before, a rule blocked it.
+    report('hijacked home redirecting to its subdomain: the stop page, nothing there runs', !r.errorText && to.startsWith(WWW) && s.overlay && s.pwned === 0 && s.badge !== 'OK', { errorText: r.errorText, to, ...s });
     mode = 'honest';
     await b.go('https://u@ic-git.com/', 12_000);
     s = await b.state();

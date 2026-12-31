@@ -1392,6 +1392,20 @@ the console out at `ic-git.com` once and empties what a site host's app
 kept. It asks for no new permission. The live suites passed, strict,
 against v0.3.30 and the `ic-git#site-host` record of 2026-12-22: Chrome
 79/79, Firefox 61/61.
+0.9.0 carries the core as package 1.9.0 (#304 to #306, #328, #332),
+after the review of 2026-12. A name under a zone (`ic-git.com`) is the
+site its site host certifies it for, and a link to a repo's page at the
+console is followed (core 1.6.0, 1.7.0). The readers of the IC's
+answers know where their bytes end: an answer cut short, or with bytes
+after it, is refused, and the registry's answer is three ABI words or
+no record (1.8.0). One check of a page reads a thing once (1.9.0). What
+the two workers do alike is one file, `shared.js`. The refresh every
+ten minutes checks again the sites in use (a tab open, or a visit
+within 30 minutes) and no longer every site ever visited; a known site
+host is asked for its state once a day. At install a tab still on its
+way to a covered domain is not reloaded, which left it blank. It asks
+for no new permission. The live suites passed against v0.3.30: Chrome
+79/79, Firefox 61/61.
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
