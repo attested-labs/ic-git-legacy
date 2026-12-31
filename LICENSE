@@ -4,13 +4,13 @@ Parameters
 
 Licensor:             Jesse Glass
 
-Licensed Work:        ic-git, every version published after v0.3.31
-                      (commit a9e141fa5ca7f8007c562cf87f51feb8f0cfe94c).
+Licensed Work:        ic-git, every version that carries this License.
                       The Licensed Work is (c) 2026 Jesse Glass.
 
-                      v0.3.31 and every version before it were published
-                      under the Apache License, Version 2.0
-                      (licenses/Apache-2.0.txt), and remain under it.
+                      The versions published before it, v0.3.31 the last
+                      release among them, carry the Apache License,
+                      Version 2.0 (licenses/Apache-2.0.txt), and remain
+                      under it.
 
 Additional Use Grant: You may make production use of the Licensed Work in
                       the following ways.

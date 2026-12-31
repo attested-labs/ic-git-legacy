@@ -314,8 +314,8 @@ commit it actually came from rather than the branch tip (demo/README.md).
 
 ## License
 
-The Business Source License 1.1: LICENSE, for every version after
-v0.3.31. It is not an open source license. The source is public, and
+The Business Source License 1.1: LICENSE, for every version that
+carries it. It is not an open source license. The source is public, and
 anyone may read it, build it, change it and run it other than in
 production: rebuilding a module to compare its hash with what a
 canister runs is that, and needs nobody's permission. Each version
@@ -337,8 +337,8 @@ Running the canisters (the authority, the git canister, the governor,
 the site host), or a service built from them, in production needs
 permission: https://github.com/attested-labs/ic-git/issues.
 
-v0.3.31 and everything before it were published under Apache-2.0
-(`licenses/Apache-2.0.txt`) and stay under it. The code this repository
+What was published before it, v0.3.31 the last release, carries
+Apache-2.0 (`licenses/Apache-2.0.txt`) and stays under it. The code this repository
 carries from others keeps its own license: `@noble/curves` and
 `@noble/hashes` (MIT) in `core/bls12-381.js` and where that file is
 copied.
