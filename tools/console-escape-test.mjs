@@ -51,7 +51,8 @@ function dom() {
   const mk = id => ({
     id, innerHTML: '', textContent: '', className: '', hidden: false, isConnected: true, disabled: false, dataset: {},
     insertAdjacentHTML(_, h) { this.innerHTML += h; },
-    addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return mk('?'); }, focus() {},
+    // The listeners an element was given, by event: a test fires one.
+    on: {}, addEventListener(type, fn) { this.on = { ...this.on, [type]: fn }; }, querySelectorAll() { return []; }, querySelector() { return mk('?'); }, focus() {},
   });
   const getElementById = id => { if (!els.has(id)) els.set(id, mk(id)); return els.get(id); };
   // Everything any element was given as markup.
@@ -59,8 +60,10 @@ function dom() {
   return { document: { getElementById, querySelectorAll: () => [], baseURI: 'https://ic-git.com/' }, written, el: getElementById };
 }
 
-// fetch, answering by the first pattern the URL matches.
-const fetcher = answers => async url => {
+// fetch, answering by the first pattern the URL matches. `asked`, if
+// given, is told each request: [url, method].
+const fetcher = (answers, asked) => async (url, init = {}) => {
+  if (asked) asked.push([url, init.method || 'GET']);
   for (const [re, body, status = 200] of answers) {
     if (re.test(url)) {
       return {
@@ -112,7 +115,7 @@ await check('compare: counts that are not numbers are written as ?, not as marku
 
 // The browser at `hash`, with `answers` for its /api reads; what the console
 // was asked to mount is kept.
-async function browse(hash, answers) {
+async function browse(hash, answers, asked) {
   const page = dom();
   const mounted = [];
   const location = { hash, pathname: '/', origin: 'https://ic-git.com' };
@@ -120,7 +123,7 @@ async function browse(hash, answers) {
   // A commit is mounted with the browser's check of it, a function: the
   // first three arguments are what is compared here.
   new Function('document', 'window', 'location', 'fetch', 'Routes', 'Console', 'Diff', 'Objects', 'IC', 'console', BROWSER)(
-    page.document, win, location, fetcher(answers), Routes, { mount: async (...a) => { mounted.push(a.slice(0, 3)); } }, Diff, Objects, NO_OBJECTS, quiet);
+    page.document, win, location, fetcher(answers, asked), Routes, { mount: async (...a) => { mounted.push(a.slice(0, 3)); } }, Diff, Objects, NO_OBJECTS, quiet);
   await settle();
   return { page, mounted };
 }
@@ -361,7 +364,9 @@ const MD_TAG = /^<\/?(div|p|h[1-6]|b|i|code|pre|ul|ol|li|table|tr|th|td|blockquo
 function drawn(html, what) {
   const i = html.indexOf('<div class="md">');
   assert.ok(i >= 0, what + ': nothing was drawn');
-  const end = html.indexOf('<details class="fold">', i);
+  // Up to the fold under it, the page's own: a list's, or a file's source
+  // (which carries the page's id for it).
+  const end = html.indexOf('<details class="fold"', i);
   const md = html.slice(i, end < 0 ? undefined : end);
   for (const tag of md.match(/<[^>]*>?/g) || []) assert.match(tag, MD_TAG, what + ': wrote ' + tag);
   assert.ok(!/javascript:|vbscript:|data:text/i.test((md.match(/<a [^>]*>/g) || []).join(' ')), what + ': a link with a scheme that runs');
@@ -379,7 +384,11 @@ await check('Markdown: a hostile file is drawn as text in the drawing\'s own tag
   for (const dead of ['js', 'data', 'scheme', 'vb', 'up', 'frag']) assert.ok(!new RegExp('<a [^>]*>' + dead + '</a>').test(md), 'the link "' + dead + '" goes somewhere');
   assert.ok(!md.includes('\x00'), 'a NUL of the file reached the page');
   assert.ok(md.includes('held 0 and 1 and 99 places'), 'the file\'s own placeholders were filled in');
-  // The source under it is the file, escaped, as before.
+  // The source under it is the file, escaped, as before: built when its
+  // fold is opened, and looked at here once it is.
+  const fold = page.el('blob-source');
+  fold.open = true; fold.on.toggle();
+  assert.ok(fold.innerHTML.includes('<pre class="src">') && fold.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'the source is not under the fold once opened');
   assert.ok(!page.written().includes('<script>') && !page.written().includes('<img'), 'the page holds the file\'s markup');
 });
 await check('Markdown: a hostile README under a repository\'s list is drawn the same way, its sections folded', async () => {
@@ -416,6 +425,69 @@ await check('Markdown: a file written to cost time is drawn in little, or shown 
   }
   assert.ok(!/<a [^>]*>(q|out)<\/a>/.test(links), 'a link to nowhere goes somewhere');
   assert.ok((await view('# C#\n\n# Title ##\n')).includes('<h1>C#</h1><h1>Title</h1>'));
+});
+await check('Markdown: a file\'s source view is built when its fold is first opened, once, and written as text', async () => {
+  const md = '# title\n\n' + BAD + '\n\nline four\n';
+  const { page } = await browse('#/r/blob/main/docs/a.md', [[/\/api\/r\/commit\/main$/, { oid: 'a'.repeat(40) }], [/\/api\/r\/blob\//, md]]);
+  const main = page.el('main').innerHTML;
+  assert.ok(main.includes('<div class="md">'), 'the file was not drawn');
+  assert.match(main, /<details class="fold" id="blob-source"><summary>source, 6 lines<\/summary><\/details>/, 'the fold is not there, empty, with its count');
+  assert.ok(!page.written().includes('class="src"') && !page.written().includes('class="l"'), 'the source view was built before its fold was opened');
+  const fold = page.el('blob-source');
+  assert.equal(typeof fold.on.toggle, 'function', 'the fold does not listen for its opening');
+  // Closed (a toggle that closes it, or one before it opens): nothing.
+  fold.open = false; fold.on.toggle();
+  assert.equal(fold.innerHTML, '');
+  fold.open = true; fold.on.toggle();
+  assert.equal((fold.innerHTML.match(/<pre class="src">/g) || []).length, 1, 'the source was not built on opening');
+  assert.equal((fold.innerHTML.match(/<span class="l">/g) || []).length, 6, 'a span a line');
+  assert.ok(fold.innerHTML.includes('<span class="l">&lt;img src=x onerror=alert(1)&gt;</span>') && !fold.innerHTML.includes('<img'), 'the source is not written as text');
+  // Closed and opened again: the one built stays, and no second is made.
+  const once = fold.innerHTML;
+  fold.open = false; fold.on.toggle(); fold.open = true; fold.on.toggle();
+  assert.equal(fold.innerHTML, once, 'the source was built again');
+  // A file that is not drawn is its source at once, as before.
+  const plain = await browse('#/r/blob/main/a.txt', [[/\/api\/r\/commit\/main$/, { oid: 'a'.repeat(40) }], [/\/api\/r\/blob\//, 'one\ntwo']]);
+  assert.match(plain.page.el('main').innerHTML, /<pre class="src"><span class="l">one<\/span><span class="l">two<\/span><\/pre>/);
+  assert.ok(!plain.page.el('main').innerHTML.includes('blob-source'));
+});
+await check('the "this page" line: asked for by HEAD where the page can read its own headers, and not asked for anywhere else', async () => {
+  const pageAsked = asked => asked.filter(([url]) => url === '/');
+  // Where the page's origin is not its address's (sandboxed under /site/
+  // on the canister's host, where it is "null"; here, none at all): the
+  // headers could not be read, so nothing is asked.
+  let asked = [];
+  let b = await browse('#/', [[/\/api\/repos/, { repos: [] }]], asked);
+  assert.deepEqual(pageAsked(asked), [], 'the page was fetched for headers it cannot read');
+  assert.equal(b.page.el('prov').innerHTML, '');
+  const was = Object.getOwnPropertyDescriptor(globalThis, 'origin');
+  Object.defineProperty(globalThis, 'origin', { value: 'null', configurable: true, writable: true });
+  try {
+    asked = [];
+    await browse('#/', [[/\/api\/repos/, { repos: [] }]], asked);
+    assert.deepEqual(pageAsked(asked), [], 'a sandboxed page was fetched for headers it cannot read');
+  } finally { if (was) Object.defineProperty(globalThis, 'origin', was); else delete globalThis.origin; }
+  // At its home: one HEAD, never the page's body again; what it names is text.
+  Object.defineProperty(globalThis, 'origin', { value: 'https://ic-git.com', configurable: true, writable: true });
+  try {
+    asked = [];
+    const headers = { 'x-ic-git-commit': 'c'.repeat(40), 'x-ic-git-repo': 'ic-git' };
+    const answer = h => ({ ok: true, status: 200, statusText: 'OK', headers: { get: k => h[k] ?? null }, json: async () => ({}), text: async () => '' });
+    const fetch = (url, init = {}) => { asked.push([url, init.method || 'GET']); return Promise.resolve(answer(url === '/' ? headers : {})); };
+    const run = async () => {
+      const page = dom();
+      new Function('document', 'window', 'location', 'fetch', 'Routes', 'Console', 'Diff', 'Objects', 'IC', 'console', BROWSER)(
+        page.document, win, { hash: '#/', pathname: '/', origin: 'https://ic-git.com' }, fetch, Routes, { mount: async () => {} }, { hunks: () => [], header: () => '' }, Objects, NO_OBJECTS, quiet);
+      await settle();
+      return page;
+    };
+    let page = await run();
+    assert.deepEqual(pageAsked(asked), [['/', 'HEAD']], 'the page is asked about once, by HEAD');
+    assert.match(page.el('prov').innerHTML, /^this page: <a class="oid" href="[^"]*">ic-git@c{7,12}<\/a>$/);
+    headers['x-ic-git-repo'] = BAD; headers['x-ic-git-commit'] = BAD;
+    page = await run();
+    assert.ok(!page.el('prov').innerHTML.includes('<img'), 'a header was written as markup');
+  } finally { if (was) Object.defineProperty(globalThis, 'origin', was); else delete globalThis.origin; }
 });
 await check('the list of repositories: a clone address is cut short, whole in what the dots and the button give, and a name is written as text', async () => {
   const { page } = await browse('#/', [[/\/api\/repos$/, [{ name: 'r', head: 'refs/heads/main', site: true }, { name: BAD, head: BAD, site: false }]]]);

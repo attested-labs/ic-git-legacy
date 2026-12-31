@@ -1039,8 +1039,17 @@ const Routes = (() => {
 
   // Where this page itself came from: the canister stamps every /site
   // response with the commit it served. Shown, not trusted -- the trusted
-  // check is tools/verify.mjs against the registry.
-  fetch(location.pathname, { method: 'GET', cache: 'no-store' }).then(r => {
+  // check is tools/verify.mjs against the registry. Asked for by HEAD: the
+  // two headers are all that is read, and the canister certifies its
+  // answer to HEAD as it does the one to GET, with the same headers
+  // (crates/serve cert.rs METHODS), so the gateway passes them the same.
+  // And only where they can be read: where the page's origin is its
+  // address's (its home, a site host). Sandboxed under /site/ on the
+  // canister's host its origin is "null" (SAME, above), the request is
+  // cross-origin, the gateway exposes neither header, and nothing is
+  // asked. Until 2026-12 the whole page was fetched again for them,
+  // everywhere.
+  if (globalThis.origin === location.origin) fetch(location.pathname, { method: 'HEAD', cache: 'no-store' }).then(r => {
     const c = r.headers.get('x-ic-git-commit'), repo = r.headers.get('x-ic-git-repo');
     if (c) document.getElementById('prov').innerHTML =
       'this page: <a class="oid" href="' + esc(H(repo, 'commit', c)) + '">' + esc(repo) + '@' + esc(short(c)) + '</a>';
@@ -1438,16 +1447,26 @@ const Routes = (() => {
     const data = read.data, commit = read.commit || at;
     const binary = isBinary(data);
     const source = () => '<pre class="src">' + data.split('\n').map(l => '<span class="l">' + esc(l) + '</span>').join('') + '</pre>';
+    // A Markdown file is drawn, with its source behind a fold few open:
+    // one element a line, so it is built when the fold is first opened,
+    // as a file's diff is (showDiff). The fold's id is the page's own;
+    // nothing Md.draw writes carries one.
+    const drawn = !binary && isMarkdown(path) && data.length <= Md.MAX;
     const body = binary
       ? '<p class="muted">binary file, ' + data.length + ' bytes</p>'
-      : isMarkdown(path) && data.length <= Md.MAX
-        ? Md.draw(data, linkFrom(repo, rev, path)) + fold('source, ' + plural(data.split('\n').length, 'line'), source())
+      : drawn
+        ? Md.draw(data, linkFrom(repo, rev, path)) + '<details class="fold" id="blob-source"><summary>source, ' + plural(data.split('\n').length, 'line') + '</summary></details>'
         : source();
     render(crumbs(repo, rev, 'blob', path) +
       '<div class="row">' + tabs(repo, rev, '') + '</div>' +
       '<div class="row"><span class="muted">' + data.length + ' bytes at <a class="oid" href=\"' + esc(H(repo, 'commit', commit)) + '\">' + esc(short(commit)) + '</a></span>' +
       '<a href="' + esc(GIT) + '/api/' + esc(enc(repo)) + '/blob/' + esc(encodeURIComponent(commit)) + '/' + esc(enc(path)) + '">raw</a>' +
       '<span class="muted"><code>git show ' + esc(short(commit)) + ':' + esc(path) + '</code> reproduces this</span></div>' + body);
+    const src = drawn && document.getElementById('blob-source');
+    if (src) {
+      let built = false;
+      src.addEventListener('toggle', () => { if (src.open && !built) { built = true; src.insertAdjacentHTML('beforeend', source()); } });
+    }
   }
 
   // A commit in a list: its first line, who, when, its tree.
