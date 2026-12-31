@@ -19,7 +19,7 @@ bench = []
 
 [dependencies]
 # Keep these pinned to the versions ic-dev-kit-rs uses (see canisters/authority).
-ic-dev-kit-rs = { version = "0.4.3", features = ["storage"] }
+ic-dev-kit-rs = { version = "0.5.0", features = ["storage"] }
 ic-cdk = "0.20"
 ic-cdk-timers = "1"
 candid = "0.10"
