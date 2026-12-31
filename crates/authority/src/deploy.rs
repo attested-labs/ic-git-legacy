@@ -241,8 +241,18 @@ pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
     if dropped(&jobs, repo, &hex) {
         return false;
     }
+    // The day's count comes before any charge, and every job charged for
+    // is one of the day's, queued or not: this side cannot tell a job the
+    // owner's writers caused from one a git canister made up, and the
+    // carrying is charged to the owner. A git canister that sent job
+    // after job charges them for the day's number and no more; past it a
+    // job is refused and costs its repo nothing.
+    if let Err(why) = count_submitted(repo) {
+        refuse_submitted(repo, &hex, &why);
+        return false;
+    }
     // Asked before the charge, which moves the balance it reads.
-    let takes = takes(repo);
+    let covers = covers_deploy(repo);
     let owed = carried(&job).saturating_sub(draw_paid(repo, carried(&job)));
     if owed > 0 {
         if let Err(why) = crate::tenancy::charge_carried(crate::tenancy::payer_of(repo), owed, "deploy job") {
@@ -250,7 +260,7 @@ pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
             return false;
         }
     }
-    if let Err(why) = takes.and_then(|_| count_submitted(repo)) {
+    if let Err(why) = covers {
         refuse_submitted(repo, &hex, &why);
         return false;
     }
@@ -277,8 +287,9 @@ pub const SUBMITTED_JOBS_PER_DAY: u32 = 24;
 const SUBMITTED_PREFIX: &str = "deploy:submitted:";
 const DAY_NS: u64 = 86_400_000_000_000;
 
-/// How many jobs submitted for `repo` were queued today, or why another
-/// would be one too many.
+/// How many jobs submitted for `repo` were taken in today (queued, or
+/// charged their carrying and refused), or why another would be one too
+/// many.
 fn submitted_today(repo: &str) -> Result<u32, String> {
     let day = crate::clock::now_ns() / DAY_NS;
     let taken = match crate::kv::get_json::<(u64, u32)>(&format!("{SUBMITTED_PREFIX}{repo}")) {
@@ -316,6 +327,12 @@ fn count_submitted(repo: &str) -> Result<(), String> {
 /// for; any number for a repo nobody pays for.
 pub fn takes(repo: &str) -> Result<u64, String> {
     submitted_today(repo)?;
+    covers_deploy(repo)
+}
+
+/// `takes` but for the day's count, which `accept` takes a place in
+/// before it asks this.
+fn covers_deploy(repo: &str) -> Result<u64, String> {
     let price = price_now(repo);
     let payer = crate::tenancy::covers(repo, price, "deploy")?;
     Ok(paid(repo).saturating_add(crate::tenancy::pays_to_carry(payer, price)))
@@ -1688,6 +1705,30 @@ mod tests {
             assert_eq!(git.retries.borrow().last(), Some(&None));
         }
         assert_eq!(counted.jobs.get(), 1);
+        sides_off();
+    }
+
+    /// The carrying is charged for the day's number of jobs and no more:
+    /// a git canister that sends job after job, each for a commit it made
+    /// up, charges the repo's payer for those, and each one past them is
+    /// refused with the balance as it was.
+    #[test]
+    fn the_carrying_is_charged_for_the_days_jobs_and_no_more() {
+        let repo = "drain-made-up";
+        let (owner, c, _counted, _git) = gated_and_counted(repo, 114, 50_000);
+        crate::tenancy::credit(&owner, 1_000_000_000_000_000);
+        let made_up = |n: u8| -> Oid { let mut o = [0xee; 20]; o[0] = n; Oid::try_from(&o[..]).unwrap() };
+        for n in 0..SUBMITTED_JOBS_PER_DAY as u8 {
+            let before = crate::tenancy::balance(&owner);
+            accept(repo, made_up(n), resolve(repo, &c));
+            assert!(crate::tenancy::balance(&owner) < before, "job {n} is charged its carrying");
+        }
+        let before = crate::tenancy::balance(&owner);
+        for n in 100..110 {
+            assert!(!accept(repo, made_up(n), resolve(repo, &c)));
+        }
+        assert_eq!(crate::tenancy::balance(&owner), before, "past the day's, nothing is charged");
+        assert!(get_status(repo).unwrap().message.contains("the most a day takes"));
         sides_off();
     }
 
