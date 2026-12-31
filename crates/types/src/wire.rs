@@ -19,7 +19,7 @@
 //! rest are fetched by (`Staged`, `ReplyChunk`).
 
 use crate::authority_side::{Event, Published};
-use crate::git_side::{Cover, DeployConfigs, DomainSeen, PushPolicy, RecordKind, Retry, Standing};
+use crate::git_side::{Cover, DeployConfigs, Deploys, DomainSeen, PushPolicy, RecordKind, Retry, Standing};
 use crate::side::{Failure, Fut, Reply};
 use candid::CandidType;
 use serde::Deserialize;
@@ -143,8 +143,12 @@ messages! {
     /// `GitSide::set_cover` (2026-11). A git side from before it has no
     /// such method, and the write is retried until it has.
     SetCover = "set_cover" -> () { payer: candid::Principal, seq: u64, cover: Cover }
-    /// `GitSide::set_approved`.
-    SetApproved = "set_approved" -> () { repo: String, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry> }
+    /// `GitSide::set_approved`. `deploys` came in 2026-12. A git side
+    /// from before it ignores it and builds a job as before, which the
+    /// authority charges or refuses as it arrives; one from after it
+    /// reads an authority's message from before as no word on what is
+    /// taken, and builds as before.
+    SetApproved = "set_approved" -> () { repo: String, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys> }
     /// `GitSide::set_site`.
     SetSite = "set_site" -> Result<(), String> { repo: String, root: String }
     /// `GitSide::set_site_domains`. `proven` came in 2026-12. A git side
@@ -288,5 +292,28 @@ mod tests {
         let new = candid::encode_one(SetSiteDomains { repo: "r".into(), domains: vec!["a.example".into()], proven: Some(vec!["a.example".into()]), seen: Some(vec![]) }).unwrap();
         let m: Before = candid::decode_one(&new).unwrap();
         assert_eq!((m.repo.as_str(), m.domains.as_slice()), ("r", &["a.example".to_string()][..]));
+    }
+
+    /// `SetApproved` before `deploys` (2026-12): what an authority from
+    /// before it sends reads as no word on what it takes, and what one
+    /// from after sends reads, at a git side from before, as the set and
+    /// the retry alone.
+    #[test]
+    fn set_approved_reads_across_deploys() {
+        #[derive(CandidType, Deserialize)]
+        struct Before {
+            repo: String,
+            seq: u64,
+            approved: Option<Vec<String>>,
+            retry: Option<Retry>,
+        }
+        let retry = || Some(Retry { running: Some("c".into()) });
+        let old = candid::encode_one(Before { repo: "r".into(), seq: 7, approved: Some(vec!["k".into()]), retry: retry() }).unwrap();
+        let m: SetApproved = candid::decode_one(&old).unwrap();
+        assert_eq!((m.repo.as_str(), m.seq, m.approved, m.retry, m.deploys), ("r", 7, Some(vec!["k".to_string()]), retry(), None));
+        let deploys = Deploys { carries: 9, moot: vec!["c".into()] };
+        let new = candid::encode_one(SetApproved { repo: "r".into(), seq: 8, approved: None, retry: retry(), deploys: Some(deploys) }).unwrap();
+        let m: Before = candid::decode_one(&new).unwrap();
+        assert_eq!((m.repo.as_str(), m.seq, m.approved, m.retry), ("r", 8, None, retry()));
     }
 }

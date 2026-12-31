@@ -6,7 +6,7 @@
 //! authority calls; each is awaited and answers a `Reply` (phase 3, step
 //! 8). The mirror writes are made only by mirrors.rs, which numbers them.
 
-use ic_git_types::git_side::{Attested, DeployConfigs, DomainSeen, GitSide, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, DeployConfigs, Deploys, DomainSeen, GitSide, RecordKind, Release, Retry, Standing};
 pub use ic_git_types::git_side::{Cover, Payer};
 pub use ic_git_types::git_side::PushPolicy;
 use ic_git_types::oid::Oid;
@@ -89,8 +89,8 @@ pub async fn set_cover(payer: candid::Principal, seq: u64, cover: Cover) -> Repl
 /// has taken the write, and on a `retry` (a ballot's) submits the served
 /// commit's job even when nothing moved, unless the retry says the app
 /// runs it.
-pub async fn set_approved(repo: &str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Reply<()> {
-    via!(set_approved(repo, seq, approved, retry))
+pub async fn set_approved(repo: &str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys>) -> Reply<()> {
+    via!(set_approved(repo, seq, approved, retry, deploys))
 }
 
 /// The site config: the repo is served from `root`. The caller has checked
@@ -194,6 +194,11 @@ pub(crate) mod flaky {
         pub calls: RefCell<Vec<&'static str>>,
         /// The `retry` of each `set_approved`, in order.
         pub retries: RefCell<Vec<Option<Retry>>>,
+        /// The `deploys` of each `set_approved`, in order.
+        pub deploys: RefCell<Vec<Option<Deploys>>>,
+        /// When set, `set_approved` is taken as a git side from before
+        /// `deploys` takes it: with no word on what the authority takes.
+        pub before_deploys: Cell<bool>,
         /// What happens at this side while the next call of a name is
         /// on its way: another call of the canister, landing first.
         meanwhile: RefCell<Option<(&'static str, Box<dyn FnOnce()>)>>,
@@ -232,6 +237,8 @@ pub(crate) mod flaky {
                 queue: RefCell::new(Vec::new()),
                 calls: RefCell::new(Vec::new()),
                 retries: RefCell::new(Vec::new()),
+                deploys: RefCell::new(Vec::new()),
+                before_deploys: Cell::new(false),
                 meanwhile: RefCell::new(None),
                 labels: RefCell::new(None),
                 hosts: Hosts::default(),
@@ -288,9 +295,11 @@ pub(crate) mod flaky {
             self.go("set_cover", move || self.real.set_cover(payer, seq, cover), None)
         }
 
-        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>> {
+        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys>) -> Fut<'a, Reply<()>> {
             self.retries.borrow_mut().push(retry.clone());
-            self.go("set_approved", move || self.real.set_approved(repo, seq, approved, retry), None)
+            self.deploys.borrow_mut().push(deploys.clone());
+            let deploys = deploys.filter(|_| !self.before_deploys.get());
+            self.go("set_approved", move || self.real.set_approved(repo, seq, approved, retry, deploys), None)
         }
 
         fn set_site<'a>(&'a self, repo: &'a str, root: String) -> Fut<'a, Reply<Result<(), String>>> {

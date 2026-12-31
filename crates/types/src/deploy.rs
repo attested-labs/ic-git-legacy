@@ -164,6 +164,13 @@ pub struct Job {
     pub evm: Option<(EvmDeployConfig, Result<Artifact, String>)>,
 }
 
+/// How a leg's message begins when the git side built no artifact
+/// because the authority said it would not have one of that size carried
+/// (`Deploys::carries`). A job whose every leg says so is no deploy to
+/// try: the authority writes the message as the deploy's status and
+/// queues nothing.
+pub const NOT_CARRIED: &str = "not carried: ";
+
 /// Decode a hex artifact (0x-optional, surrounding whitespace tolerated) to
 /// creation bytecode. The single decode path: the deploy leg and the registry
 /// publisher must hash identical bytes, or the on-chain registry entry would

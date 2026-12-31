@@ -708,6 +708,7 @@ The steps in one canister:
      comparison cannot live on the authority: it does not know what is
      served, and gating the ask on its own last deploy alone would
      withhold that retry.
+   - Since 2026-12 `set_approved` also carries `Deploys`: what the authority's intake takes of the repo's jobs now (`deploy::takes`: the most bytes, none when the day's jobs are used up or the payer does not cover a deploy) and the commits it would drop a job for (`deploy::moot`). `follow_approvals` builds no job outside that, on a retry or a move, and the authority leaves the retry ask off a write that takes none. The intake asks `takes` again on arrival and charges the bytes carried (what the repo's pushes paid for first, `deploy::carry_paid`, then `tenancy::charge_carried`). `deploys` is an `opt` field at the end of the message: a git side from before it ignores it, and one from after it follows an authority that sends none as before.
    - The authority's intake, `deploy::accept` (for `submit_job`), queues
      a job unless the app already runs the commit (`is_live`, by its own
      configs: the latest successful install of that commit, into the

@@ -202,7 +202,7 @@ async fn set_cover(m: wire::SetCover) {
 /// taken (jobs::follow_approvals).
 #[ic_cdk::update(guard = "from_authority")]
 async fn set_approved(m: wire::SetApproved) {
-    answered(GIT.set_approved(&m.repo, m.seq, m.approved, m.retry).await)
+    answered(GIT.set_approved(&m.repo, m.seq, m.approved, m.retry, m.deploys).await)
 }
 
 /// `GitSide::set_site`: serve the repo from `root`; the authority decided
@@ -770,7 +770,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             // A push never approves anything, but it moves the tip the
             // approval walk starts from (a force push can drop the served
             // commit off the branch).
-            jobs::follow_approvals(&repo, None).await;
+            jobs::follow_approvals(&repo, None, None).await;
             git_response(200, RESULT, outcome.report)
         }
         _ => git_response(404, "text/plain", b"not found\n".to_vec()),
