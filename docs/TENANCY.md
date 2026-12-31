@@ -2030,6 +2030,27 @@ OISY to the console at `/site/ic-git/` before 2026-11 granted that
 origin, which every site there shares: any page there can ask OISY under
 it, so nothing OISY shows for that origin is the console's to approve.
 
+The console carries a policy of its own, in a `<meta
+http-equiv="Content-Security-Policy">` at the top of the page (since
+2026-12): each of its scripts and its style by the hash of its text, no
+object, frame or `<base>`, and no form sent to another origin. So markup
+that reached the page through a sink that missed its escaping runs
+nothing and styles nothing, with or without an extension; until then the
+escaping was the only layer for a browser without one. It is exactly the
+policy the core's `derivePolicy` gives for the file, which is what the
+extensions pin on the page, so the two cannot disagree:
+`tools/sync-core.mjs` writes the line (its `--check`, which CI runs,
+fails when a script changed and the line did not), and
+`tools/console-policy-test.mjs` holds them equal, and with `--chrome`
+runs the console under it in a browser. What the policy does not say:
+which hosts the page may read from (no `connect-src`, as in every pinned
+policy: docs/EXTENSION.md), and who may frame it. `frame-ancestors` is
+read from a header only, and the git canister sends a site at its domain
+no header of the site's (it reads no `_headers`; a site host does:
+"A site host's headers"). The console signs nothing in a frame, which is
+the page's own answer to that; a header would take the console at a site
+host, or the git canister sending one at a domain.
+
 Putting the console at its domain (operator steps; the domain procedure
 is under "Custom domains"):
 

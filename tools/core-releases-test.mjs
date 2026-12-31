@@ -114,6 +114,28 @@ step('a core that names no version, or two, fails', () => {
   write('core/verifier.js', t); sync();
 });
 
+// The console's policy line is the core's to write (sync-core.mjs): what
+// derivePolicy gives for the file as it is.
+step('a console script edited without its policy line rewritten fails the check; the sync rewrites the line; a console with no line fails', () => {
+  const t = read('browser/index.html');
+  const line = x => /^<meta http-equiv="Content-Security-Policy" content="([^"]*)">$/m.exec(x)[1];
+  assert.equal(sync('--check').code, 0);
+  write('browser/index.html', t.replace('<script>', '<script>window.added = 1;'));
+  const stale = sync('--check');
+  assert.equal(stale.code, 1, stale.out);
+  assert.match(stale.out, /browser\/index\.html is out of step/);
+  sync();
+  assert.equal(sync('--check').code, 0);
+  assert.notEqual(line(read('browser/index.html')), line(t), 'the line was not rewritten for the edited script');
+  assert.ok(read('browser/index.html').includes('<script>window.added = 1;'), 'the sync undid the edit');
+  write('browser/index.html', t.replace(/^<meta http-equiv="Content-Security-Policy"[^\n]*\n/m, ''));
+  const none = sync('--check');
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, /its policy line could not be written from the core \(it must hold one/);
+  write('browser/index.html', t); sync();
+  assert.equal(read('browser/index.html'), t);
+});
+
 rmSync(dir, { recursive: true, force: true });
 if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
 console.log('\nall passed');

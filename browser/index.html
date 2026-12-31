@@ -2,6 +2,22 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!--
+  The page's own policy: the scripts and the style below, each by the hash
+  of its text, and nothing else -- no script or style put into the page
+  runs or applies, no inline handler, no style attribute, no frame, object
+  or <base>, no form sent to another origin. It is the policy the core's
+  derivePolicy gives for this file, the one an extension pins on it
+  (docs/EXTENSION.md), so the two never disagree: `node tools/sync-core.mjs`
+  writes the line, its --check fails when a script or the style changed
+  and the line did not, and tools/console-policy-test.mjs holds the two
+  equal. It stands where no extension is installed, as a second layer
+  under the escaping every sink here does. A policy in a meta element
+  cannot say who may frame the page (frame-ancestors is a header's to
+  say), and the git canister sends this page no header of its own; in a
+  frame the console signs nothing (FRAMED, below).
+-->
+<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-K0TursbwisR8qPxarldCMoY9NR9+0zsQ2R2+lH2SooA=' 'sha256-0+nZKGanct1Yd5ltSaWM4Zpk1PRMQDbNZMifzKd8Heo=' 'sha256-WH1cA3H/12mosc1G/nB9T8ORTMpLfHUFw88it2zKIEI=' 'sha256-Fw4bR7z28fk/hSR5DV4ARwlde+lkVrttwacnvA/qiVk=' 'sha256-RBwT6CfW14MRVkGYKu5leBfBPu6D2xyfFZaPZ1WHlfc=' 'sha256-Z8WLtY/mUOZ0AhtFFILE7K3ROhbcdgy3zTboB/ZuReY='; style-src 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-SAD5w5hge2Q7lGl7gSNtMcAMfTN1yeroY9Ed6um4H/I='; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ic-git</title>
 <!--
@@ -38,6 +54,7 @@
   td, th { text-align:left; padding:.35rem .5rem; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:500; font-size:.85rem; }
   .muted { color: var(--muted); }
+  .thin { font-weight:400; }
   .crumbs { margin:.2rem 0 1rem; }
   .crumbs > * + *::before { content:" / "; color:var(--muted); }
   .row { display:flex; gap:1.5rem; flex-wrap:wrap; align-items:baseline; margin-bottom:.6rem; }
@@ -1708,7 +1725,7 @@ const Routes = (() => {
       : 'against <a class="oid" href="' + esc(H(repo, 'commit', d.base)) + '">' + esc(short(d.base)) + '</a>' +
         (base ? '' : parents.length > 1 ? ', its first parent' + parents.slice(1).map((p, i) =>
           ' &middot; <a href="' + esc(H(repo, 'commit', oid, p)) + '">against parent ' + (i + 2) + '</a>').join('') : '');
-    box.innerHTML = '<h3>' + n + (d.truncated ? ' or more' : '') + ' file' + (n === 1 && !d.truncated ? '' : 's') + ' changed <span class="muted" style="font-weight:400">' + against + '</span></h3>' +
+    box.innerHTML = '<h3>' + n + (d.truncated ? ' or more' : '') + ' file' + (n === 1 && !d.truncated ? '' : 's') + ' changed <span class="muted thin">' + against + '</span></h3>' +
       (d.truncated
         ? '<p class="err">Too large to verify in the browser: the list stops at ' + Objects.LIMITS.changes + ' changes or ' + Objects.LIMITS.dirs + ' directories read, there are more, and renames are not paired in a list cut short. What is listed is checked; what is not listed is not shown. ' + local + ' shows all of it.</p>'
         : '<p class="checked">Verified in your browser: every change from ' + (d.base ? 'commit <span class="oid">' + esc(d.base) + '</span>' : 'nothing') + ' to commit <span class="oid">' + esc(oid) + '</span>, read as git objects, each hashed to its id. The lines under a file are from its two blobs, checked the same way as they are read.</p>') +
