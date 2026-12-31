@@ -827,6 +827,18 @@ fn restream_objects(after: Option<String>) -> Result<store::Restreamed, String> 
     Ok(store::restream_page(after.as_ref(), store::RESTREAM_PAGE, &mut more))
 }
 
+/// One page of the look for stored trees that are not in git's form
+/// (operators; store::unformed_page): from the first object with no
+/// oid, then after the oid each page names as its `next`, until a page
+/// names none. It changes nothing; an update for the instructions a
+/// page of inflates may take, as `restream_objects` is.
+#[ic_cdk::update(guard = "is_admin")]
+fn unformed_trees(after: Option<String>) -> Result<store::Unformed, String> {
+    let after = after.map(|a| store::parse_oid(&a)).transpose()?;
+    let mut more = || ic_cdk::api::instruction_counter() < store::RESTREAM_INSTRUCTIONS;
+    Ok(store::unformed_page(after.as_ref(), store::RESTREAM_PAGE, &mut more))
+}
+
 // --- the move to the git canister (docs/CANISTER_SPLIT.md, step 13) ---------
 //
 // The freeze, the paged export and its digest (ic_git_git::transfer), and
@@ -1405,7 +1417,7 @@ mod tests {
         let chunk = store::put_object(ObjectType::Blob, b"export const pool = 1;");
         let spaced = store::put_object(ObjectType::Blob, b"spaced");
         let pool = tree_of(&[("100644", "layout.js", &chunk)]);
-        let root = tree_of(&[("100644", "a b.txt", &spaced), ("40000", "[pool]", &pool), ("100644", "index.html", &index)]);
+        let root = tree_of(&[("40000", "[pool]", &pool), ("100644", "a b.txt", &spaced), ("100644", "index.html", &index)]);
         let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nnext\n", store::oid_hex(&root)).as_bytes());
         store::set_ref("next", &store::head_target("next").unwrap(), commit).unwrap();
         site::set_config("next", String::new()).unwrap();

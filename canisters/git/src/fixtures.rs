@@ -55,10 +55,10 @@ pub fn seed(repo: &str) -> (Oid, Oid) {
     sub.extend_from_slice(b.as_slice());
     let sub = store::put_object(ObjectType::Tree, &sub);
     let mut t2 = Vec::new();
-    t2.extend_from_slice(b"40000 sub dir\0");
-    t2.extend_from_slice(sub.as_slice());
     t2.extend_from_slice(b"100644 a.txt\0");
     t2.extend_from_slice(a.as_slice());
+    t2.extend_from_slice(b"40000 sub dir\0");
+    t2.extend_from_slice(sub.as_slice());
     let t2 = store::put_object(ObjectType::Tree, &t2);
     let c2 = store::put_object(
         ObjectType::Commit,

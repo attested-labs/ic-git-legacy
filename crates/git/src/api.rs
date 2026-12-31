@@ -598,6 +598,31 @@ mod tests {
         }
     }
 
+    /// A commit of old history whose tree names a file twice (stored
+    /// before 2026-12) is listed, read and compared by no reading of the
+    /// tree at all: the listing, a file under it and the diff each
+    /// refuse, saying what the tree is. Until then the listing showed
+    /// both entries, a path read the first and the diff the last.
+    #[test]
+    fn a_tree_that_is_not_in_gits_form_is_listed_read_and_compared_by_none() {
+        store::create_repo("api-form").unwrap();
+        let (one, two) = (store::put_object(ObjectType::Blob, b"one\n"), store::put_object(ObjectType::Blob, b"two\n"));
+        let entry = |oid: &Oid| [&b"100644 page\0"[..], oid.as_slice()].concat();
+        let fine = store::put_object(ObjectType::Tree, &entry(&one));
+        let twice = store::put_object(ObjectType::Tree, &[entry(&two), entry(&one)].concat());
+        let c1 = store::put_object(ObjectType::Commit, format!("tree {}\nauthor Ann <ann@x> 1700000000 +0000\ncommitter Ann <ann@x> 1700000000 +0000\n\none\n", store::oid_hex(&fine)).as_bytes());
+        let c2 = store::put_object(ObjectType::Commit, format!("tree {}\nparent {}\nauthor Ann <ann@x> 1700000001 +0000\ncommitter Ann <ann@x> 1700000001 +0000\n\ntwo\n", store::oid_hex(&twice), store::oid_hex(&c1)).as_bytes());
+        store::set_ref("api-form", &store::head_target("api-form").unwrap(), c2).unwrap();
+        for url in ["/api/api-form/tree/HEAD", "/api/api-form/blob/HEAD/page", "/api/api-form/diff/HEAD"] {
+            let res = get(url);
+            assert_ne!(res.status_code, 200, "{url}");
+            assert!(String::from_utf8_lossy(&res.body).contains("a tree is not in git's form: it names 'page' twice"), "{url}: {}", String::from_utf8_lossy(&res.body));
+        }
+        // The commit is still there to read, and the one before it whole.
+        assert_eq!(get("/api/api-form/commit/HEAD").status_code, 200);
+        assert_eq!(get(&format!("/api/api-form/tree/{}", store::oid_hex(&c1))).status_code, 200);
+    }
+
     #[test]
     fn a_diff_is_against_the_first_parent_or_the_base_named() {
         let (c1, c2) = seed("api-diff");
@@ -734,10 +759,10 @@ mod tests {
         sub.extend_from_slice(b.as_slice());
         let sub = store::put_object(ObjectType::Tree, &sub);
         let mut t2 = Vec::new();
-        t2.extend_from_slice(b"40000 sub dir\0");
-        t2.extend_from_slice(sub.as_slice());
         t2.extend_from_slice(b"100644 a.txt\0");
         t2.extend_from_slice(a.as_slice());
+        t2.extend_from_slice(b"40000 sub dir\0");
+        t2.extend_from_slice(sub.as_slice());
         let t2 = store::put_object(ObjectType::Tree, &t2);
         let c2 = store::put_object(
             ObjectType::Commit,

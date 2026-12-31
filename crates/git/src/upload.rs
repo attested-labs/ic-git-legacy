@@ -637,7 +637,13 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
         // a stored tree or commit is that object, whose own objects must
         // be here too), but a submodule's commit, which is not this
         // repo's.
-        let names = pack::children(stored.object_type, &content).map_err(|e| format!("{} {}: {e}", stored.object_type.as_str(), store::oid_hex(&oid)))?;
+        // A stored tree is read in git's form or the walk is refused, as
+        // a push's is: a tip is not staged on a tree with two readings,
+        // and none is marked.
+        let names = pack::children(stored.object_type, &content).map_err(|e| match stored.object_type {
+            ObjectType::Tree => pack::unformed(&oid, &e),
+            other => format!("{} {}: {e}", other.as_str(), store::oid_hex(&oid)),
+        })?;
         let mut unmarked: Vec<Oid> = names.into_iter().filter(|kid| store::shown_whole(kid).is_none()).collect();
         unmarked.sort_unstable();
         unmarked.dedup();
@@ -1498,5 +1504,23 @@ mod tests {
         store::create_repo("one-line").unwrap();
         let report = send("one-line", &request(Some(&format!("ic-stage {tip}")), b"x"));
         assert!(report.contains("unpack ic-stage carries nothing after its line"), "{report}");
+    }
+
+    /// A tip is not staged on a stored tree that is not in git's form:
+    /// the upload's walk reads a tree as a push's does (pack.rs
+    /// `children`), so the one stored before 2026-12 with a name twice
+    /// ends the walk by its name, and neither it nor the commit over it
+    /// is marked.
+    #[test]
+    fn a_tip_is_not_staged_on_a_stored_tree_with_two_readings() {
+        fresh("unformed");
+        let blob = store::put_object(ObjectType::Blob, b"x");
+        let dup = store::put_object(ObjectType::Tree, &tree(&[("100644", "x", &blob), ("100644", "x", &blob)]));
+        let tip = store::put_object(ObjectType::Commit, format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nseeded\n", store::oid_hex(&dup)).as_bytes());
+        let report = send("unformed", &request(Some(&format!("ic-stage {}", store::oid_hex(&tip))), b""));
+        assert!(report.contains(&format!("tree {}: ", store::oid_hex(&dup))) && report.contains("it names 'x' twice"), "{report}");
+        assert!(staged_tips("unformed").is_empty());
+        assert_eq!((store::shown_whole(&tip), store::shown_whole(&dup)), (None, None));
+        assert!(pack::marks_are_sound_for_tests().is_ok());
     }
 }
