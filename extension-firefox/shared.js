@@ -187,7 +187,11 @@ const Shared = (() => {
   async function checked(host, repo, path = '', via) {
     // At a site host, the repo it serves is its own certified word, and
     // must be the one it was learned with.
-    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(via ? { fetch: via } : {}), ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
+    // One check, one set of reads (`reads`, the core's): what verify read
+    // -- the chain the endpoints are on, a record, the site host's state,
+    // a subnet's delegation -- checkBackends does not read again. Made
+    // here and dropped with the check; the next one reads everything anew.
+    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', reads: new Map(), ...(via ? { fetch: via } : {}), ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
     const r = await Verifier.verify(opts);
     r.backends = []; r.allowedBackends = []; r.warning = '';
     // The backends only matter for a page that will run: a page that failed

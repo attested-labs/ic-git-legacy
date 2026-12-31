@@ -650,6 +650,20 @@ decoded as other text.
   pinned domain changed hands. Both now do both.
 - Verified state is refreshed every ten minutes and rechecked on each
   visit; a failure is never reused -- the next visit checks again.
+- One check of a page reads a thing once. The core's `verify` and
+  `checkBackends` are given one set of reads between them (`reads`, core
+  1.9.0; `Shared.checked` makes it and drops it with the check): the
+  chain the two endpoints are on, each registry record, each canister's
+  certified state and each subnet's delegation are asked for and checked
+  the first time and answered from there after, and what does not wait
+  on another answer is asked for with it. Nothing is kept from one check
+  to the next. Measured by `tools/site-host-test.mjs`, which fails if a
+  read is made twice again: a page at a site host with its backends was
+  27 fetches and 8 signature checks, and is 20 and 4. On mainnet, where
+  the two governors, their records and an app canister are read as
+  well, counted on 2026-12-30: ic-vote at its site host 43 fetches
+  before and 30 now, the console as the git canister serves it 26 and
+  22.
 - `/site/<repo>` (no slash) is redirected to `/site/<repo>/` before it
   loads, query and fragment kept. The canister redirects it too, since
   relative URLs only resolve at the second (docs/TENANCY.md, "Custom

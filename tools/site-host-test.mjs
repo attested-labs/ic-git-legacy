@@ -654,4 +654,91 @@ const judged = async opts => (await V.checkBackends(REPO, { ...world(opts), cani
   }
 }
 
+// --- what one check of a page asks for (the review of 2026-12-30: a check
+// read the chain before every record, ic-git#site-host and the host's
+// state twice, and checked a subnet's delegation with every certificate).
+// One check, as the extensions make it: verify at the site host, then
+// checkBackends, with one `reads` between them. Counted here so a read
+// made twice again fails. In this world the pinned canisters and the
+// system canisters do not answer, so each is one read_state and no more;
+// on mainnet the two governors' states and the ic-git#canister and
+// ic-git#git records are read too, once each.
+{
+  const counted = (over = {}) => {
+    const w = world({ answer: wellKnown({ info: { repo: REPO, commit: SITE_COMMIT, git_canister: GIT } }), ...over });
+    const log = [];
+    const fetch = (u, i = {}) => {
+      let what = u.replace(/^https:\/\/[^/]+/, '');
+      try { const c = dec(new Uint8Array(i.body)).content; what += ' ' + (c.method_name === 'http_request' ? td.decode(c.arg).match(/\/\.well-known\/[a-z-]+/)[0] : c.method_name === 'get_object' ? 'get_object ' + td.decode(c.arg.subarray(8)) : c.method_name || ''); } catch (_) { /* no CBOR body: a page */ }
+      log.push('IC ' + what.trim());
+      return w.fetch(u, i);
+    };
+    const provider = { request: a => {
+      log.push('RPC ' + a.method + (a.method === 'eth_call' ? ' ' + td.decode(unhex(a.params[0].data.slice(138, 138 + 2 * parseInt(a.params[0].data.slice(74, 138), 16)))) : ''));
+      return w.provider.request(a);
+    } };
+    return { opts: { ...w, fetch, provider, siteHost: HOST, repo: REPO }, log };
+  };
+  // The signatures checked: counted at the verifier the core calls, in a
+  // core of its own that is given one that counts (the bundle's is frozen).
+  let signatures = 0;
+  const counting = { shortSignatures: { hash: m => Bls.shortSignatures.hash(m), verify: (...a) => { signatures++; return Bls.shortSignatures.verify(...a); } } };
+  const V = new Function('NobleBls', read('../core/verifier.js') + '\nreturn Verifier;')(counting);
+  const oneCheck = async (opts) => {
+    const r = await V.verify(opts);
+    const be = await V.checkBackends(REPO, { ...opts, host: r.host });
+    return { r, be };
+  };
+  {
+    const { opts, log } = counted();
+    const { r, be } = await oneCheck({ ...opts, reads: new Map() });
+    assert.equal(r.verified, true, JSON.stringify(r.checks));
+    assert.deepEqual(r.checks.map(c => c.id), ['H1', 'H0', 'H2', 'R', 'B', 'D', 'E']);
+    assert.equal(be.backends.find(b => b.canister === HOST).kind, 'approved');
+    const twice = log.filter((l, i) => log.indexOf(l) !== i);
+    assert.deepEqual(twice, [], 'asked for twice in one check');
+    const ic = log.filter(l => l.startsWith('IC ')), rpc = log.filter(l => l.startsWith('RPC '));
+    assert.deepEqual(rpc.slice().sort(), ['RPC eth_call ' + REPO + '#site', 'RPC eth_call ic-git#site-host', 'RPC eth_chainId'], 'the chain once, each record once');
+    assert.equal(ic.filter(l => /read_state/.test(l)).length, 6, 'one read_state a canister: the host, ic-git, the git canister, three system canisters');
+    assert.equal(ic.length, 14, ic.join('\n'));
+    // Three certificates (the host's state and its two answers), and the
+    // one delegation they all carry.
+    assert.equal(signatures, 4, 'signatures checked');
+    pass('one check of a page at a site host asks for nothing twice: ' + ic.length + ' requests of the IC and the gateway and ' + rpc.length + ' of the registry (27 fetches before 1.9.0 with two endpoints, 20 now), ' + signatures + ' signatures (8 before)');
+
+    // Each call on its own (no `reads` given) reads for itself, and no
+    // check hears another's answers: two checks ask twice.
+    signatures = 0;
+    const b = counted();
+    await oneCheck(b.opts);
+    assert.equal(b.log.filter(l => l === 'RPC eth_chainId').length, 2, 'verify and checkBackends each ask the chain when they share nothing');
+    assert.equal(b.log.filter(l => l === 'IC /api/v2/canister/' + HOST + '/read_state').length, 2);
+    const c = counted();
+    await oneCheck({ ...c.opts, reads: new Map() });
+    await oneCheck({ ...c.opts, reads: new Map() });
+    assert.equal(c.log.length, 2 * (ic.length + rpc.length), 'a second check makes every read again');
+    pass('nothing is kept from one check to the next: a second check makes every read again (' + c.log.length + ' requests for two)');
+
+    // A read that failed is not kept: the next to ask reads again.
+    const d = counted();
+    let down = true;
+    const flaky = { request: a => { if (a.method === 'eth_chainId' && down) { down = false; return Promise.reject(new Error('the endpoint is down')); } return d.opts.provider.request(a); } };
+    const reads = new Map();
+    const first = await V.readSiteHost(HOST, { ...d.opts, provider: flaky, reads });
+    assert.deepEqual(first.checks.map(x => [x.id, x.ok]), [['H1', true], ['H0', false]]);
+    const again = await V.readSiteHost(HOST, { ...d.opts, provider: flaky, reads });
+    assert.equal(again.siteHost, true, JSON.stringify(again.checks));
+    pass('a read that failed is not kept: asked again, it is made again');
+
+    // The reads made together change no verdict and no order: a host that
+    // fails H0 is still stopped there, whatever its answers say.
+    const e = counted({ module: FOREIGN });
+    const bad = await V.verify(e.opts);
+    assert.deepEqual(bad.checks.map(x => [x.id, x.ok]), [['H1', true], ['H0', false]]);
+    assert.equal(bad.verified, false);
+    assert.equal(bad.policy, undefined);
+    pass('a host that fails H0 is stopped at H0 as before, though its page and answers were asked for meanwhile');
+  }
+}
+
 console.log(`\nsite host reader: ${passed} checks passed`);
