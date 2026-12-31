@@ -18,7 +18,8 @@ Three kinds of proposal (`governor.did`):
   install argument (ic-git's is empty). An approver then stages the
   module's bytes in chunks; approvals are taken only once the staged
   bytes hash to the named sha256, so nobody approves a module the governor
-  does not hold (rejections and objections need no module). After installing, the governor asks the new code to publish
+  does not hold (rejections and objections need no module). The target
+  is stopped for the install ("Stopped for the install"). After installing, the governor asks the new code to publish
   `ic-git#canister` (commit, module sha256) to the registry, so the chain
   says what ic-git runs, as `<repo>#app` does for a governed backend.
 - **Policy**: replace the approvers (1 to 16) and the threshold K (1 to N).
@@ -67,6 +68,54 @@ module while it is installed.
 There is no emergency path (docs/GOVERNANCE.md, open questions): at 1 of
 1 every upgrade is immediate anyway, and the question returns when there
 are more approvers.
+
+### Stopped for the install
+
+From 0.3.0 the governor stops its target before it installs and starts
+it after, whatever the install came to. The governors in place on
+mainnet (0.2.0, "The handover of 2026-12-09") install into their target
+as it runs, and neither can be changed: a successor governor takes
+over by a Handover.
+
+A canister that is upgraded while one of its calls waits on an answer
+gets that answer after the upgrade: the IC runs the new module's code,
+at the place in its function table the old module named, over memory
+the old module's code left as it was mid-call. Nothing checks that the
+new module has the same function there. A stopped canister has no call
+waiting: the IC stops it only once every one has been answered, and
+takes no new call for it meanwhile. So:
+
+1. the module is uploaded to the target's chunk store, while it runs;
+2. `stop_canister`, which returns when the target has stopped;
+3. `install_chunked_code`, in upgrade mode;
+4. `start_canister`, asked up to three times;
+5. the call after the upgrade, as before.
+
+The target answers nobody between 2 and 4, seconds for an install, and
+longer when a call of its own is slow to be answered: a push or a page
+in that time fails and can be asked again.
+
+- **It does not stop.** The IC gives up after some minutes and leaves
+  the target stopping. The governor starts it again, installs nothing,
+  and the proposal stays open with the reason; `execute` tries again.
+- **The install fails.** The target is started with the module it had.
+  The proposal stays open, as before.
+- **It does not start.** The proposal stays open and says the target is
+  stopped, installed or not; `execute` installs the module again (over
+  itself, if it was installed) and starts it. Any approver can.
+- **The execution is lost** between the stop and the start (a trap in
+  the governor after one of its calls). Its proposal is held for a day,
+  as any lost execution's is. Half an hour after it began any approver
+  can start the target (`tools/governor.sh start`), which runs the
+  module it has; not sooner, so that no one approver starts a target
+  under an install in progress.
+
+A target one of whose calls is never answered never stops, and could
+never be upgraded again. For that an Upgrade can say `running = opt
+true` (`RUNNING=1 tools/governor.sh propose-upgrade ...`): installed as
+it runs, as 0.2.0 does. It is part of the proposal, shown by `review`,
+and the ballots are cast on it; the log's entry says which way the
+install went ("stopped for the install" or "it ran throughout").
 
 ### What it does not cover
 

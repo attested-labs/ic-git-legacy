@@ -7,6 +7,10 @@
 #                                                  built from <commit> (40 hex),
 #                                                  into the governor's target and
 #                                                  stage it; prints the proposal id
+#                                                  (RUNNING=1: installed into
+#                                                  the target as it runs, not
+#                                                  stopped first; for a target
+#                                                  that will not stop)
 #   tools/governor.sh stage <id> <module.gz>       (re)stage an upgrade's module,
 #                                                  e.g. after an interrupted run
 #   tools/governor.sh review <id>                  the proposal as the governor
@@ -18,6 +22,8 @@
 #                                                  yes, cast or replace your
 #                                                  ballot (YES=1: no question)
 #   tools/governor.sh execute <id>                 retry a reached proposal
+#   tools/governor.sh start                        start the target, for one an
+#                                                  execution left stopped
 #   tools/governor.sh withdraw <id>                drop your own proposal, or
 #                                                  one the approvers turned down
 #
@@ -137,13 +143,23 @@ case "$cmd" in
     fi
     sha=$(shasum -a 256 "$module" | cut -d' ' -f1)
     echo "proposing: commit $commit, module $sha ($(wc -c <"$module" | tr -d ' ') bytes)"
-    out=$(gov propose "(variant { Upgrade = record { commit = \"$commit\"; module_sha256 = \"$sha\"; arg = blob \"\" } })")
+    # A governor from 0.3.0 stops its target for the install and starts
+    # it after. RUNNING=1 proposes an install into the target as it
+    # runs, for a target that will not stop (docs/GOVERNOR.md, "Stopped
+    # for the install"); the proposal says so, and the ballots are on it.
+    running=
+    if [ "${RUNNING:-0}" = 1 ]; then
+      running='; running = opt true'
+      echo "proposing an install into the target AS IT RUNS (RUNNING=1)"
+    fi
+    out=$(gov propose "(variant { Upgrade = record { commit = \"$commit\"; module_sha256 = \"$sha\"; arg = blob \"\"$running } })")
     id=$(printf '%s' "$out" | sed -n 's/.*Ok = \([0-9_]*\) : nat64.*/\1/p' | tr -d _)
     [ -n "$id" ] || { echo "$out" >&2; exit 1; }
     echo "proposal $id; staging (if this stops, finish with: ${HINT}tools/governor.sh stage $id $module)"
     stage_module "$id" "$module"
     ;;
   stage) stage_module "${1:?proposal id}" "${2:?module file}" ;;
+  start) gov start '()' ;;
   review) gov review "(${1:?proposal id} : nat64)" ;;
   vote)
     id=${1:?proposal id}

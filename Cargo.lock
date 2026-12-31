@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "governor_canister"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "candid",
  "hex",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "ic-governor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "candid",
  "hex",

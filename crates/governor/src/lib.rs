@@ -106,6 +106,13 @@ pub const MAX_METHOD_NAME_BYTES: usize = 64;
 /// proposal can be executed again or withdrawn. Every call an execution
 /// makes returns well within it.
 pub const STUCK_NS: u64 = 24 * 3600 * 1_000_000_000;
+/// How long after an execution began an approver may start the target
+/// (`State::may_start`), for one whose execution was lost between the
+/// stop and the start: the target would otherwise answer nobody until
+/// the proposal could be executed again (STUCK_NS). Every call an
+/// execution makes returns well within it, the stop included, so an
+/// approver cannot start a target under an install in progress.
+pub const START_WAIT_NS: u64 = 30 * 60 * 1_000_000_000;
 /// The most log entries one `log` call returns, and roughly the most bytes
 /// (an Upgrade carries its install argument), well under the IC's reply
 /// limit.
@@ -138,10 +145,19 @@ pub enum Change {
     /// Install the module whose sha256 is `module_sha256` (hex) into the
     /// target in upgrade mode, with `arg`. `commit` is the ic-git commit
     /// (40 hex digits) it is built from.
+    ///
+    /// The target is stopped first and started after, whatever the
+    /// install came to: stopped, it has no call waiting on an answer, so
+    /// no answer arrives at code that did not send the call. `running`
+    /// (`opt true`) installs into the target as it runs, as every
+    /// governor before 0.3.0 did: for a target that will not stop, one of
+    /// whose calls is never answered, which could otherwise never be
+    /// upgraded again. The ballots are cast on it with the rest.
     Upgrade {
         commit: String,
         module_sha256: String,
         arg: Vec<u8>,
+        running: Option<bool>,
     },
     /// Replace the approvers and the threshold.
     Policy {
@@ -361,11 +377,17 @@ fn hex_of_len(s: &str, n: usize, what: &str) -> Result<Vec<u8>, String> {
     hex::decode(s).map_err(|e| e.to_string())
 }
 
+/// Whether an upgrade installs into the target as it runs
+/// (`Change::Upgrade::running`), where the rule is to stop it first.
+pub fn stays_running(running: &Option<bool>) -> bool {
+    *running == Some(true)
+}
+
 /// Refuse a change that could never execute, or would leave the target
 /// beyond any vote, before anyone votes on it. `me` is the governor.
 pub fn check(change: &Change, me: Principal, target: Principal) -> Result<(), String> {
     match change {
-        Change::Upgrade { commit, module_sha256, arg } => {
+        Change::Upgrade { commit, module_sha256, arg, .. } => {
             hex_of_len(commit, 20, "commit")?;
             hex_of_len(module_sha256, 32, "module_sha256")?;
             if arg.len() > MAX_ARG_BYTES {
@@ -395,9 +417,10 @@ pub fn check(change: &Change, me: Principal, target: Principal) -> Result<(), St
 /// proposal's id, so a ballot means one change and nothing else.
 pub fn subject(me: Principal, target: Principal, id: u64, change: &Change) -> Subject {
     let what = match change {
-        Change::Upgrade { commit, module_sha256, arg } => format!(
-            "upgrade {commit} {module_sha256} {}",
-            hex::encode(Sha256::digest(arg))
+        Change::Upgrade { commit, module_sha256, arg, running } => format!(
+            "upgrade {commit} {module_sha256} {}{}",
+            hex::encode(Sha256::digest(arg)),
+            if stays_running(running) { " running" } else { "" }
         ),
         Change::Policy { approvers, threshold } => {
             let mut a: Vec<String> = approvers.iter().map(|p| p.to_text()).collect();
@@ -583,7 +606,7 @@ impl State {
                 self.require_approver(who)?;
                 at_most(MAX_VOTE_ARG_BYTES)?;
             }
-            "execute" | "review" => {
+            "execute" | "review" | "start" => {
                 self.require_approver(who)?;
                 at_most(MAX_SMALL_ARG_BYTES)?;
             }
@@ -647,6 +670,26 @@ impl State {
         u.calls += 1;
         u.bytes += arg.len() as u64;
         Ok(())
+    }
+
+    /// May the target be started now, apart from an execution (`start`)?
+    /// Not while one is under way and may yet be between its stop and
+    /// its install (START_WAIT_NS): started then, the target would be
+    /// installed into as it runs, by one approver's call and no vote.
+    /// Starting a target that runs changes nothing.
+    pub fn may_start(&self, now: u64) -> Result<(), String> {
+        self.require_live()?;
+        match self.proposals.values().find_map(|p| match p.phase {
+            Phase::Executing { since_ns } if now.saturating_sub(since_ns) < START_WAIT_NS => Some((p.id, since_ns)),
+            _ => None,
+        }) {
+            Some((id, since)) => Err(format!(
+                "proposal {id} began executing {} seconds ago and starts the target itself; if it has not finished {} minutes after it began, start the target then",
+                now.saturating_sub(since) / 1_000_000_000,
+                START_WAIT_NS / 60_000_000_000
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn require_live(&self) -> Result<(), String> {
@@ -910,6 +953,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("execute", Rule::Inspect),
     ("withdraw", Rule::Inspect),
     ("review", Rule::Inspect),
+    ("start", Rule::Inspect),
     ("info", Rule::Operator),
     ("proposals", Rule::Operator),
     ("proposals_page", Rule::Operator),
@@ -954,6 +998,7 @@ pub fn readable(method: &str, arg: &[u8]) -> bool {
         "stage" => decode_args::<(u64, u64, Vec<u8>)>(arg).is_ok(),
         "vote" => decode_args::<(u64, Decision, Option<String>)>(arg).is_ok(),
         "execute" | "withdraw" | "review" => decode_one::<u64>(arg).is_ok(),
+        "start" => decode_args::<()>(arg).is_ok(),
         _ => false,
     }
 }
@@ -980,7 +1025,28 @@ mod tests {
             commit: "ab".repeat(20),
             module_sha256: hex::encode(Sha256::digest(module)),
             arg: vec![],
+            running: None,
         }
+    }
+
+    /// An approver may start the target, for one an execution left
+    /// stopped, but not while an execution may still be at its install.
+    #[test]
+    fn the_target_is_started_apart_from_an_execution_only_once_one_is_overdue() {
+        let a = p(1);
+        let mut s = state(&[a], 1);
+        assert!(s.takes("start", a, &candid::encode_args(()).unwrap(), 0).is_ok());
+        assert!(s.takes("start", p(9), &candid::encode_args(()).unwrap(), 0).is_err(), "approvers only");
+        assert!(readable("start", &candid::encode_args(()).unwrap()));
+        assert!(s.may_start(0).is_ok(), "nothing executes");
+        let id = s.open(a, upgrade(b"m"), 0).unwrap();
+        s.stage(a, id, 0, b"m", 0).unwrap();
+        s.cast(a, id, Decision::Approve, None, 0).unwrap();
+        s.begin(a, id, 1_000).unwrap();
+        assert!(s.may_start(1_000 + START_WAIT_NS - 1).unwrap_err().contains("starts the target itself"));
+        assert!(s.may_start(1_000 + START_WAIT_NS).is_ok(), "overdue: lost, or as good as");
+        s.finish(id, 1_000, done("upgraded"), 2_000);
+        assert!(s.may_start(2_000).is_ok(), "finished");
     }
 
     #[test]
@@ -997,9 +1063,9 @@ mod tests {
     #[test]
     fn changes_are_checked_when_proposed() {
         let (me, t) = (p(100), p(101));
-        let bad = Change::Upgrade { commit: "xyz".into(), module_sha256: "00".repeat(32), arg: vec![] };
+        let bad = Change::Upgrade { commit: "xyz".into(), module_sha256: "00".repeat(32), arg: vec![], running: None };
         assert!(check(&bad, me, t).unwrap_err().contains("commit"));
-        let upper = Change::Upgrade { commit: "AB".repeat(20), module_sha256: "00".repeat(32), arg: vec![] };
+        let upper = Change::Upgrade { commit: "AB".repeat(20), module_sha256: "00".repeat(32), arg: vec![], running: None };
         assert!(check(&upper, me, t).is_err());
         assert!(check(&Change::Handover { successor: t }, me, t).is_err());
         assert!(check(&Change::Handover { successor: me }, me, t).unwrap_err().contains("this governor"));
@@ -1016,6 +1082,18 @@ mod tests {
         assert_ne!(a, subject(p(99), t, 1, &upgrade(b"m")), "the governor");
         assert_ne!(a, subject(me, p(98), 1, &upgrade(b"m")), "the target");
         assert_ne!(a, subject(me, t, 1, &upgrade(b"n")), "the module");
+        // Whether the target is stopped for the install is part of what
+        // a ballot is on; saying it is, in so many words, is the same
+        // change as not saying.
+        let running = |r: Option<bool>| {
+            let mut u = upgrade(b"m");
+            if let Change::Upgrade { running, .. } = &mut u {
+                *running = r;
+            }
+            u
+        };
+        assert_ne!(a, subject(me, t, 1, &running(Some(true))), "into a running target");
+        assert_eq!(a, subject(me, t, 1, &running(Some(false))));
         let mut with_arg = upgrade(b"m");
         if let Change::Upgrade { arg, .. } = &mut with_arg {
             arg.push(1);
@@ -1145,7 +1223,7 @@ mod tests {
         // 2 of 3: one approver fills every slot with modules nobody can stage.
         let (a, b, c) = (p(1), p(2), p(3));
         let mut s = state(&[a, b, c], 2);
-        let junk = |n: u8| Change::Upgrade { commit: "ab".repeat(20), module_sha256: hex::encode([n; 32]), arg: vec![] };
+        let junk = |n: u8| Change::Upgrade { commit: "ab".repeat(20), module_sha256: hex::encode([n; 32]), arg: vec![], running: None };
         let ids: Vec<u64> = (0..MAX_OPEN_EACH as u8).map(|n| s.open(a, junk(n), 0).unwrap()).collect();
         assert!(s.open(a, junk(9), 0).unwrap_err().contains("of yours"));
         let id = ids[0];
@@ -1227,7 +1305,7 @@ mod tests {
         assert!(s.log_page(250, 10).entries.is_empty());
         assert!(s.log_page(999, 10).next.is_none());
         // Large install arguments end a page early, but never at zero entries.
-        let big = Change::Upgrade { commit: "ab".repeat(20), module_sha256: "00".repeat(32), arg: vec![0; MAX_ARG_BYTES] };
+        let big = Change::Upgrade { commit: "ab".repeat(20), module_sha256: "00".repeat(32), arg: vec![0; MAX_ARG_BYTES], running: None };
         for _ in 0..40 {
             let id = s.open(p(1), big.clone(), 0).unwrap();
             s.withdraw(p(1), id, 1).unwrap();
@@ -1241,7 +1319,7 @@ mod tests {
     fn open_proposals_are_paged_by_id_and_by_weight() {
         let approvers: Vec<Principal> = (1..=MAX_APPROVERS as u8).map(p).collect();
         let mut s = state(&approvers, 1);
-        let big = Change::Upgrade { commit: "ab".repeat(20), module_sha256: "00".repeat(32), arg: vec![0; MAX_ARG_BYTES] };
+        let big = Change::Upgrade { commit: "ab".repeat(20), module_sha256: "00".repeat(32), arg: vec![0; MAX_ARG_BYTES], running: None };
         for a in &approvers {
             for _ in 0..MAX_OPEN_EACH {
                 s.open(*a, big.clone(), 0).unwrap();

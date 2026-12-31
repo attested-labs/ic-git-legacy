@@ -11,7 +11,20 @@ type Change = variant {
   // Install the module whose sha256 is `module_sha256` (hex) into the
   // target in upgrade mode, with `arg`. `commit` is the ic-git commit
   // (40 hex digits) it is built from.
-  Upgrade : record { arg : blob; module_sha256 : text; commit : text };
+  //
+  // The target is stopped first and started after, whatever the
+  // install came to: stopped, it has no call waiting on an answer, so
+  // no answer arrives at code that did not send the call. `running`
+  // (`opt true`) installs into the target as it runs, as every
+  // governor before 0.3.0 did: for a target that will not stop, one of
+  // whose calls is never answered, which could otherwise never be
+  // upgraded again. The ballots are cast on it with the rest.
+  Upgrade : record {
+    arg : blob;
+    module_sha256 : text;
+    commit : text;
+    running : opt bool;
+  };
   // Make `successor` the target's only controller.
   Handover : record { successor : principal };
 };
@@ -102,8 +115,8 @@ type Result = variant { Ok : text; Err : text };
 type Result_1 = variant { Ok : nat64; Err : text };
 type Result_2 = variant { Ok : ProposalView; Err : text };
 type Result_3 = variant { Ok : StageStatus; Err : text };
-type Result_4 = variant { Ok : VoteOutcome; Err : text };
-type Result_5 = variant { Ok; Err : text };
+type Result_4 = variant { Ok; Err : text };
+type Result_5 = variant { Ok : VoteOutcome; Err : text };
 type StageStatus = record {
   staged_bytes : nat64;
   staged_sha256 : text;
@@ -148,11 +161,17 @@ service : (InitArgs) -> {
   // held is harmless. Approvers only; nothing extends a module whose staged
   // bytes already hash to the proposal's module_sha256.
   stage : (nat64, nat64, blob) -> (Result_3);
+  // Start the target. Approvers only, and not within half an hour of an
+  // execution's beginning, which starts it itself. For a target that an
+  // execution left stopped: one lost between its stop and its start holds
+  // its proposal for a day, and the target would answer nobody until
+  // then. Starting a target that runs changes nothing.
+  start : () -> (Result_4);
   // Approve, reject or object (with a reason). A later ballot replaces the
   // caller's earlier one. The ballot that brings the proposal to K executes
   // it in the same call.
-  vote : (nat64, Decision, opt text) -> (Result_4);
+  vote : (nat64, Decision, opt text) -> (Result_5);
   // Drop an open proposal: its proposer, or any approver once the approvers
   // have turned it down (more reject or object than N - K).
-  withdraw : (nat64) -> (Result_5);
+  withdraw : (nat64) -> (Result_4);
 }

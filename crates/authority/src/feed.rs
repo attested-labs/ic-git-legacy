@@ -371,7 +371,7 @@ pub fn published(key: &str, commit: &str, tx_hash: &str) {
 /// (canisters/governor/governor.did). Candid lets a reader leave fields out.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 enum Change {
-    Upgrade { commit: String, module_sha256: String },
+    Upgrade { commit: String, module_sha256: String, running: Option<bool> },
     Policy { approvers: Vec<Principal>, threshold: u32 },
     Handover { successor: Principal },
 }
@@ -379,7 +379,14 @@ enum Change {
 impl Change {
     fn describe(&self) -> String {
         match self {
-            Change::Upgrade { commit, module_sha256 } => format!("upgrade ic-git to commit {} (module sha256 {})", short(commit), module_sha256),
+            Change::Upgrade { commit, module_sha256, running } => format!(
+                "upgrade ic-git to commit {} (module sha256 {}){}",
+                short(commit),
+                module_sha256,
+                // docs/GOVERNOR.md, "Stopped for the install": the rule
+                // from governor 0.3.0, and this its exception.
+                if *running == Some(true) { ", installed as it runs" } else { "" }
+            ),
             Change::Policy { approvers, threshold } => format!("policy {} of {}", threshold, approvers.len()),
             Change::Handover { successor } => format!("hand ic-git over to {successor}"),
         }
@@ -924,7 +931,7 @@ mod tests {
     /// outcome once, in time order, and moves its cursor past the log.
     #[test]
     fn governor_mirror_reports_each_change_once() {
-        let up = Change::Upgrade { commit: "a".repeat(40), module_sha256: "b".repeat(64) };
+        let up = Change::Upgrade { commit: "a".repeat(40), module_sha256: "b".repeat(64), running: None };
         let ballot = |who: u8, at: u64, d: Vote, reason: Option<&str>| GovBallot {
             approver: p(who),
             decision: d,
