@@ -1580,6 +1580,9 @@ stage() {
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 upgrade_to() { printf '(variant { Upgrade = record { commit = "%s"; module_sha256 = "%s"; arg = blob "" } })' "$COMMIT" "$1"; }
+# The same, installed into the target as it runs (docs/GOVERNOR.md,
+# "Stopped for the install").
+upgrade_running_to() { printf '(variant { Upgrade = record { commit = "%s"; module_sha256 = "%s"; arg = blob ""; running = opt true } })' "$COMMIT" "$1"; }
 id_of() { sed -n 's/.*Ok = \([0-9_]*\) : nat64.*/\1/p' | tr -d _; }
 
 section "pricing"
@@ -1745,6 +1748,7 @@ expect "the git canister's upgrade is proposed to its governor" "$UG" '^[0-9]+$'
 stage "$OP" "$UG" "$GITC_WASM" >/dev/null
 UGOUT=$(flat "$(gov "$OP" vote "($UG : nat64, variant { Approve }, null)")")
 expect "  ...and executed" "$UGOUT" "upgraded $G to $GITC_SHA"
+expect "  ...the git canister stopped for the install" "$UGOUT" "\\(commit $COMMIT\\), stopped for the install"
 # The new code asked the authority to publish ic-git#git: the authority
 # read the module hash the IC holds for the git canister and found it the
 # stated one (a mismatch would say so), and had no registry to publish to.
@@ -2007,7 +2011,11 @@ expect "a deploy under the gas its init code needs is refused before it is signe
 expect "  ...with no nonce reserved" "$(call "$OP" ruled evm_next_nonce --query)" '^\(null\)$'
 expect "  ...and nothing logged" "$(call "$OP" ruled evm_deploy_history '(null)' --query)" 'vec \{\}'
 OUT=$(flat "$(gov "$OP" vote "($U1 : nat64, variant { Approve }, null)")")
-expect "1 of 1 approves: executed in the same call" "$OUT" "reached = true.*Ok = \"upgraded $R to $GZ_SHA"
+expect "1 of 1 approves: executed in the same call" "$OUT" "reached = true.*Ok = \"upgraded $R to $GZ_SHA \\(commit $COMMIT\\), stopped for the install"
+# A target an execution left stopped is started by an approver; one
+# that runs is left as it is.
+expect "  ...an approver may start the target, which runs already" "$(flat "$(gov "$OP" start '()')")" '^\(variant \{ Ok \}\)$'
+expect "  ...and nobody else" "$(gov "$TEN" start '()')" 'only an approver'
 expect "  ...the target asked the new code to publish its record, which failed and is kept" "$OUT" 'record not published: .*tried again in 60 s until it lands'
 PEND=$(flat "$(call "$OP" ruled registry_pending_records --query)")
 expect "  ...the record kept names the voted module" "$PEND" "module_sha256 = \"$GZ_SHA\""
@@ -2024,8 +2032,10 @@ expect "K = 0 is refused when proposed" "$(gov "$OP" propose "(variant { Policy 
 expect "policy change executed by the one approver" "$(flat "$(gov "$OP" vote "($PO : nat64, variant { Approve }, null)")")" 'policy is now 2 of 3'
 expect "  ...in effect" "$(flat "$(gov "$OP" info --query)")" 'threshold = 2 : nat32'
 
-# Under 2 of 3 an upgrade (back to the raw module) waits, and an objection holds it.
-U2=$(gov "$V1" propose "$(upgrade_to "$RAW_SHA")" | id_of)
+# Under 2 of 3 an upgrade (back to the raw module) waits, and an objection
+# holds it. This one is installed into the target as it runs, and says so.
+U2=$(gov "$V1" propose "$(upgrade_running_to "$RAW_SHA")" | id_of)
+expect "an upgrade into a running target says so to whoever reviews it" "$(flat "$(gov "$V1" review "($U2 : nat64)")")" 'running = opt true'
 stage "$V1" "$U2" "$AUTH_WASM" >/dev/null
 expect "one approval of two: held" "$(flat "$(gov "$OP" vote "($U2 : nat64, variant { Approve }, null)")")" 'reached = false'
 expect "an objection needs a reason" "$(gov "$V2" vote "($U2 : nat64, variant { Object }, null)")" 'reason'
@@ -2042,7 +2052,7 @@ expect "  ...with the first upgrade executed" "$(flat "$GFEED")" "proposal $U1 e
 expect "  ...the policy change" "$(flat "$GFEED")" 'policy 2 of 3'
 expect "  ...the objection with its reason" "$(flat "$GFEED")" 'object proposal.*Reason: rebuild did not match yet'
 expect "  ...and the module is unchanged" "$(cd "$WORK" && dfx canister info "$R" --identity "$OP" 2>&1)" "Module hash: 0x$GZ_SHA"
-expect "the objector approves instead: 3 approvals, executed" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Approve }, null)")")" "Ok = \"upgraded $R to $RAW_SHA"
+expect "the objector approves instead: 3 approvals, executed" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Approve }, null)")")" "Ok = \"upgraded $R to $RAW_SHA \\(commit $COMMIT\\), it ran throughout"
 PEND=$(flat "$(call "$OP" ruled registry_pending_records --query)")
 expect "  ...and the record kept is the new module's" "$PEND" "module_sha256 = \"$RAW_SHA\""
 refuse "  ...as the upgrade dropped the old one's" "$PEND" "$GZ_SHA"

@@ -105,8 +105,18 @@ async fn management<A: CandidType, R: CandidType + for<'de> Deserialize<'de>>(
 /// Install `module` into `target` in upgrade mode, through the target's own
 /// chunk store (the governor controls it; the governor itself, having no
 /// controllers, could not upload chunks to its own).
-async fn install(target: Principal, module: &[u8], sha: &[u8], arg: Vec<u8>) -> Result<(), String> {
-    let _: () = management("clear_chunk_store", CanisterIdRecord { canister_id: target }).await?;
+///
+/// The target is stopped for the install and started after it, whatever
+/// the install came to (`Change::Upgrade`): a canister stops once none of
+/// its calls waits on an answer, so no answer arrives at code that did
+/// not send the call, which an install into a running canister allows
+/// (the answer runs the new module's code at the old one's table index,
+/// over state the new one may have laid out anew). The module is
+/// uploaded first, while the target still runs, so it is stopped for the
+/// install alone. `running` leaves it running throughout.
+async fn install(target: Principal, module: &[u8], sha: &[u8], arg: Vec<u8>, running: bool) -> Result<(), String> {
+    let id = || CanisterIdRecord { canister_id: target };
+    let _: () = management("clear_chunk_store", id()).await?;
     let mut hashes = Vec::new();
     for chunk in module.chunks(CHUNK_BYTES) {
         let h: ChunkHash = management(
@@ -115,6 +125,18 @@ async fn install(target: Principal, module: &[u8], sha: &[u8], arg: Vec<u8>) -> 
         )
         .await?;
         hashes.push(h);
+    }
+    if !running {
+        // A target that does not stop (the IC gives up after some minutes,
+        // and leaves it stopping) is started again, and nothing is
+        // installed.
+        if let Err(e) = management::<_, ()>("stop_canister", id()).await {
+            let started = start_target(target).await.map_or_else(|e| format!("; and {e}"), |()| "; it runs again".into());
+            let _: Result<(), String> = management("clear_chunk_store", id()).await;
+            return Err(format!(
+                "{e}{started}. Nothing was installed. A target stops once none of its calls waits on an answer: execute again later, or, for one that will not stop, propose the upgrade with running = opt true"
+            ));
+        }
     }
     let installed: Result<(), String> = management(
         "install_chunked_code",
@@ -128,20 +150,42 @@ async fn install(target: Principal, module: &[u8], sha: &[u8], arg: Vec<u8>) -> 
         },
     )
     .await;
+    // Started whatever the install came to: the old module runs again
+    // after one that failed. A target left stopped fails the proposal,
+    // installed or not, so `execute` tries again: an install of the same
+    // module over itself, and the start.
+    let started = if running { Ok(()) } else { start_target(target).await };
     // Free the target's chunk storage either way; a failure here costs only
     // storage until the next install clears it.
-    let _: Result<(), String> =
-        management("clear_chunk_store", CanisterIdRecord { canister_id: target }).await;
-    installed
+    let _: Result<(), String> = management("clear_chunk_store", id()).await;
+    match (installed, started) {
+        (installed, Ok(())) => installed,
+        (Ok(()), Err(e)) => Err(format!("the module is installed and the target is stopped: {e}. Execute again to start it")),
+        (Err(i), Err(e)) => Err(format!("{i}; and the target is stopped: {e}. Execute again to start it")),
+    }
+}
+
+/// Start `target`, asked a few times: a target left stopped answers
+/// nobody. Starting one that runs is no error.
+async fn start_target(target: Principal) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..3 {
+        match management::<_, ()>("start_canister", CanisterIdRecord { canister_id: target }).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Run a reached proposal. The result says what happened, for the log.
 async fn execute_change(target: Principal, after_upgrade: Option<String>, p: &Proposal) -> Result<Executed, String> {
     let note = |note: String| Executed { note, policy: None };
     match &p.change {
-        Change::Upgrade { commit, module_sha256, arg } => {
+        Change::Upgrade { commit, module_sha256, arg, running } => {
             let sha = hex::decode(module_sha256).map_err(|e| e.to_string())?;
-            install(target, &p.module, &sha, arg.clone()).await?;
+            let running = ic_governor::stays_running(running);
+            install(target, &p.module, &sha, arg.clone(), running).await?;
             // The new code is told what it is, to publish it (ic-git's
             // registry_publish_canister writes ic-git#canister). Its
             // failure (no registry, an RPC error, no reply in time) does
@@ -162,7 +206,8 @@ async fn execute_change(target: Principal, after_upgrade: Option<String>, p: &Pr
                     Err(e) => format!("record not published: {e}"),
                 },
             };
-            Ok(note(format!("upgraded {target} to {module_sha256} (commit {commit}); {record}")))
+            let how = if running { "it ran throughout" } else { "stopped for the install" };
+            Ok(note(format!("upgraded {target} to {module_sha256} (commit {commit}), {how}; {record}")))
         }
         Change::Policy { approvers, threshold } => {
             let policy = policy_of(approvers, *threshold)?;
@@ -284,6 +329,18 @@ async fn vote(id: u64, decision: Decision, reason: Option<String>) -> Result<Vot
 async fn execute(id: u64) -> Result<String, String> {
     enter("execute")?;
     run(caller(), id).await
+}
+
+/// Start the target. Approvers only, and not within half an hour of an
+/// execution's beginning, which starts it itself. For a target that an
+/// execution left stopped: one lost between its stop and its start holds
+/// its proposal for a day, and the target would answer nobody until
+/// then. Starting a target that runs changes nothing.
+#[ic_cdk::update]
+async fn start() -> Result<(), String> {
+    enter("start")?;
+    let target = with(|s| s.may_start(ic_cdk::api::time()).map(|()| s.target()))?;
+    start_target(target).await
 }
 
 /// Drop an open proposal: its proposer, or any approver once the approvers
