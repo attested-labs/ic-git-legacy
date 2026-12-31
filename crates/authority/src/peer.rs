@@ -11,7 +11,7 @@
 use candid::Principal;
 use ic_git_common::call::Canister;
 use ic_git_common::peer::Peer;
-use ic_git_types::git_side::{Attested, Cover, DeployConfigs, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, Deploys, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{Fut, Reply};
 use ic_git_types::wire::{self, send, Staged, Transport};
@@ -163,8 +163,8 @@ impl<T: Transport> GitSide for Git<T> {
         Box::pin(send(&self.transport, wire::SetCover { payer, seq, cover }))
     }
 
-    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>> {
-        Box::pin(send(&self.transport, wire::SetApproved { repo: repo.into(), seq, approved, retry }))
+    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys>) -> Fut<'a, Reply<()>> {
+        Box::pin(send(&self.transport, wire::SetApproved { repo: repo.into(), seq, approved, retry, deploys }))
     }
 
     fn set_site<'a>(&'a self, repo: &'a str, root: String) -> Fut<'a, Reply<Result<(), String>>> {
@@ -431,7 +431,7 @@ mod tests {
             }
             m if m == wire::SetApproved::METHOD => {
                 let m: wire::SetApproved = dec(arg);
-                enc(GIT.set_approved(&m.repo, m.seq, m.approved, m.retry).await.unwrap())
+                enc(GIT.set_approved(&m.repo, m.seq, m.approved, m.retry, m.deploys).await.unwrap())
             }
             m if m == wire::SetSite::METHOD => {
                 let m: wire::SetSite = dec(arg);
@@ -630,7 +630,7 @@ mod tests {
         // authority through the outbox, here this crate's own.
         ic_git_git::to_authority::set_test_side(Some(std::rc::Rc::new(for_git::Authority)));
         let key = ic_git_git::mirror::commit_key(tip.as_slice());
-        assert_eq!(block_on(git.set_approved(name, 1, Some(vec![key]), None)), Ok(()));
+        assert_eq!(block_on(git.set_approved(name, 1, Some(vec![key]), None, None)), Ok(()));
         assert_eq!(ic_git_git::site::served_commit(name).unwrap(), tip);
         ic_git_git::to_authority::set_test_side(None);
 

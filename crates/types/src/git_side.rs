@@ -166,6 +166,29 @@ pub struct Retry {
     pub running: Option<String>,
 }
 
+/// What the authority takes of the repo's deploy jobs now, carried on the
+/// approved set's write (2026-12): the git side builds and sends a job
+/// only when it would be taken, since building one reads and proves its
+/// artifacts and sending one carries up to `wire::MAX_JOB_BYTES` across,
+/// and a ballot, which is what most often asks, costs its caster nothing.
+/// Until then a job was built on every ballot while the app was behind
+/// and whenever the served commit moved, and refused once it was there.
+///
+/// `carries` is the most bytes of job it takes: none when a job would be
+/// refused (the day's jobs are used up, or whoever pays for the repo does
+/// not cover a deploy), and otherwise what the repo's pushes paid to
+/// carry and no job has used, with what the payer's balance past a
+/// deploy pays for; a job past what was paid is charged as it arrives.
+/// `moot` is the commits a job for which it would drop: a deploy of each
+/// is queued or running, or the app runs it. Only the git side knows
+/// which commit is served, so it makes both comparisons; the authority
+/// still checks the job it is handed.
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Deploys {
+    pub carries: u64,
+    pub moot: Vec<String>,
+}
+
 /// Where a commit with ballots stands in its repo, as the git side sees
 /// it (`GitSide::standings`). The authority keeps the ballots; only the
 /// git side has the history, so it is asked which of them can still come
@@ -254,8 +277,10 @@ pub trait GitSide {
     /// the served commit's job. A ballot sends the `Retry`, so voters can
     /// get an app whose deploy failed back in step with the site; the
     /// authority drops a job for a commit the app already runs or a
-    /// deploy of which is queued.
-    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>>;
+    /// deploy of which is queued. `deploys` is what the authority takes
+    /// now, and no job is built that it would not take; an authority
+    /// from before 2026-12 sends none, and is followed as before.
+    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys>) -> Fut<'a, Reply<()>>;
 
     /// Turn on site serving for the repo from `root` (phase 3, step 12c:
     /// the authority decides who may, the git side holds the config and

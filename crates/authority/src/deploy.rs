@@ -216,6 +216,19 @@ pub fn queue_len() -> usize {
 /// anything. A repo takes `SUBMITTED_JOBS_PER_DAY` of them a day; one
 /// past that is refused, and its status says why. Returns whether the job
 /// was queued.
+///
+/// The job's bytes were read, proved and carried across by the time it
+/// is here, and whoever pays for the repo pays for that as it arrives
+/// (2026-12), whatever becomes of the job: a push has paid for the job
+/// it hands over, which is drawn on first (`carry_paid`), and the rest
+/// is charged as `deploy_now` charges it (`tenancy::charge_carried`). A
+/// balance short of it pays what it has and the job is refused. Until
+/// then only a push's job was paid for: one built for a ballot, or for
+/// an approval given and withdrawn in turn, cost nobody anything, and a
+/// ballot is free. The git side is told what would be taken before it
+/// builds anything (`takes`, `moot`, on the approved set's write), so
+/// what is refused here is a job from a git side that was not told (one
+/// from before 2026-12), or one that arrives after things changed.
 pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
     // A job for a repo this side never created is dropped before it
     // leaves a trace (a day's count, a queued job, a status) that a name
@@ -224,13 +237,20 @@ pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
         return false;
     }
     let hex = oid_hex(&commit);
-    let cfg = crate::configs::get(repo);
     let mut jobs = queue_load();
-    let in_flight = in_queue(&jobs, repo, &hex) || deploying(repo, &hex);
-    if in_flight || is_live(repo, &hex, cfg.wasm.as_ref().map(|c| c.target.as_str()), cfg.evm.is_some()) {
+    if dropped(&jobs, repo, &hex) {
         return false;
     }
-    if let Err(why) = count_submitted(repo) {
+    // Asked before the charge, which moves the balance it reads.
+    let takes = takes(repo);
+    let owed = carried(&job).saturating_sub(draw_paid(repo, carried(&job)));
+    if owed > 0 {
+        if let Err(why) = crate::tenancy::charge_carried(crate::tenancy::payer_of(repo), owed, "deploy job") {
+            refuse_submitted(repo, &hex, &why);
+            return false;
+        }
+    }
+    if let Err(why) = takes.and_then(|_| count_submitted(repo)) {
         refuse_submitted(repo, &hex, &why);
         return false;
     }
@@ -257,12 +277,11 @@ pub const SUBMITTED_JOBS_PER_DAY: u32 = 24;
 const SUBMITTED_PREFIX: &str = "deploy:submitted:";
 const DAY_NS: u64 = 86_400_000_000_000;
 
-/// Count a job submitted for `repo` against the day's, or say why it is
-/// one too many.
-fn count_submitted(repo: &str) -> Result<(), String> {
-    let key = format!("{SUBMITTED_PREFIX}{repo}");
+/// How many jobs submitted for `repo` were queued today, or why another
+/// would be one too many.
+fn submitted_today(repo: &str) -> Result<u32, String> {
     let day = crate::clock::now_ns() / DAY_NS;
-    let taken = match crate::kv::get_json::<(u64, u32)>(&key) {
+    let taken = match crate::kv::get_json::<(u64, u32)>(&format!("{SUBMITTED_PREFIX}{repo}")) {
         Some((d, n)) if d == day => n,
         _ => 0,
     };
@@ -271,8 +290,130 @@ fn count_submitted(repo: &str) -> Result<(), String> {
             "repo {repo} has had {taken} deploy jobs queued from its pushes and approvals today (UTC), the most a day takes; deploy_now deploys its release commit"
         ));
     }
-    crate::kv::set_json(&key, &(day, taken + 1));
+    Ok(taken)
+}
+
+/// Count a job submitted for `repo` against the day's, or say why it is
+/// one too many.
+fn count_submitted(repo: &str) -> Result<(), String> {
+    let taken = submitted_today(repo)?;
+    let day = crate::clock::now_ns() / DAY_NS;
+    crate::kv::set_json(&format!("{SUBMITTED_PREFIX}{repo}"), &(day, taken + 1));
     Ok(())
+}
+
+/// Would a job the git side submitted for `repo` now be queued, and of
+/// how many bytes at most? The one answer to it: the approved set's
+/// write tells the git side, before it builds anything
+/// (mirrors.rs, `Deploys::carries`), and `accept` asks again when a job
+/// is here, since a balance and a day's count move while one is built
+/// and carried. `Err` is why none would be: the repo is not this side's,
+/// the day's jobs are used up, or whoever pays for the repo does not
+/// cover a deploy at what one costs it now (or is behind on rent).
+/// `Ok` is the most bytes of job the payer has paid or would pay to
+/// have carried: what pushes paid for and no job has used
+/// (`carry_paid`), and what the balance past the deploy's price pays
+/// for; any number for a repo nobody pays for.
+pub fn takes(repo: &str) -> Result<u64, String> {
+    submitted_today(repo)?;
+    let price = price_now(repo);
+    let payer = crate::tenancy::covers(repo, price, "deploy")?;
+    Ok(paid(repo).saturating_add(crate::tenancy::pays_to_carry(payer, price)))
+}
+
+const CARRY_PAID_PREFIX: &str = "deploy:carry-paid:";
+
+/// The bytes of job the repo's pushes paid to have carried and no job
+/// has used.
+fn paid(repo: &str) -> u64 {
+    crate::kv::get_json(&format!("{CARRY_PAID_PREFIX}{repo}")).unwrap_or(0)
+}
+
+/// A push to `repo` was charged for carrying `bytes` of its deploy job
+/// (`Cover::charge_job`, tenancy.rs): the job's arrival draws on them
+/// (`accept`). With votes required the job is built once its commit is
+/// approved, and a tip that never is leaves its bytes for the next job:
+/// they were paid for.
+pub fn carry_paid(repo: &str, bytes: u64) {
+    if bytes > 0 {
+        crate::kv::set_json(&format!("{CARRY_PAID_PREFIX}{repo}"), &paid(repo).saturating_add(bytes));
+    }
+}
+
+/// Use up to `bytes` of what the repo's pushes paid to have carried, and
+/// say how many that was.
+fn draw_paid(repo: &str, bytes: u64) -> u64 {
+    let have = paid(repo);
+    let used = have.min(bytes);
+    if used > 0 {
+        let key = format!("{CARRY_PAID_PREFIX}{repo}");
+        if have == used {
+            crate::kv::remove(&key);
+        } else {
+            crate::kv::set_json(&key, &(have - used));
+        }
+    }
+    used
+}
+
+/// Would `accept` drop a job for the commit, as one there is nothing to
+/// do for? A deploy of it is queued or running, or the app runs it.
+fn dropped(jobs: &[DeployJob], repo: &str, commit_hex: &str) -> bool {
+    let cfg = crate::configs::get(repo);
+    in_queue(jobs, repo, commit_hex)
+        || deploying(repo, commit_hex)
+        || is_live(repo, commit_hex, cfg.wasm.as_ref().map(|c| c.target.as_str()), cfg.evm.is_some())
+}
+
+/// The commits of `repo` a job for which `accept` would drop
+/// (`dropped`), for the approved set's write (`Deploys::moot`): the git
+/// side, which alone knows the commit a repo serves, builds no job for
+/// one of them. Every commit `dropped` could be true of is asked: the
+/// ones queued or deploying, the one last installed and, where the
+/// chain's leg alone decides, the ones its deploy history holds (at
+/// most the log's length). Nothing for a repo with nothing configured,
+/// which the git side builds no job for.
+pub fn moot(repo: &str) -> Vec<String> {
+    let cfg = crate::configs::get(repo);
+    if cfg.wasm.is_none() && cfg.evm.is_none() {
+        return Vec::new();
+    }
+    let jobs = queue_load();
+    let mut commits: std::collections::BTreeSet<String> = jobs.iter().filter(|j| j.repo == repo).map(|j| j.commit.clone()).collect();
+    commits.extend(get_status(repo).map(|s| s.commit));
+    commits.extend(latest_install(repo).map(|r| r.commit));
+    if cfg.wasm.is_none() {
+        commits.extend(evm::history(Some(repo)).into_iter().map(|r| r.commit));
+    }
+    commits.into_iter().filter(|c| dropped(&jobs, repo, c)).collect()
+}
+
+/// A ballot brought `commit_hex` to its votes, and the write that
+/// follows asks the git side for no job, because none would be taken
+/// (`takes`): the commit's status says why its approval deployed
+/// nothing, as the refusal of its job said until 2026-12, when the job
+/// was still built and carried here to be refused. Not for a commit
+/// there is nothing to do for (`dropped`), a repo with nothing to
+/// deploy, or while a deploy runs, whose status is its own.
+pub fn not_asked(repo: &str, commit_hex: &str) {
+    let cfg = crate::configs::get(repo);
+    if cfg.wasm.is_none() && cfg.evm.is_none() {
+        return;
+    }
+    let Err(why) = takes(repo) else { return };
+    if dropped(&queue_load(), repo, commit_hex) || get_status(repo).is_some_and(|s| s.message == DEPLOYING) {
+        return;
+    }
+    put_status(
+        repo,
+        &DeployStatus {
+            commit: commit_hex.to_string(),
+            ok: false,
+            message: format!("no deploy job was asked for: {why}; a ballot asks again, or deploy_now"),
+            wasm_len: 0,
+            wasm_sha256: String::new(),
+        },
+    );
 }
 
 /// What a commit that waits for its voters' approval says as its deploy
@@ -1374,6 +1515,216 @@ mod tests {
             block_on(crate::tenancy::vote(repo, &owner, &oid_hex(&c), true)).unwrap();
         }
         (owner, old, new)
+    }
+
+    /// This side as the git side reaches it, counting what crosses: each
+    /// job handed over, and the bytes it encodes to.
+    #[derive(Default)]
+    struct Counted {
+        jobs: std::cell::Cell<u32>,
+        bytes: std::cell::Cell<usize>,
+    }
+
+    impl ic_git_types::authority_side::AuthoritySide for Counted {
+        fn charge_push<'a>(&'a self, repo: &'a str, charge: ic_git_types::authority_side::PushCharge) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            crate::for_git::Authority.charge_push(repo, charge)
+        }
+
+        fn submit_job<'a>(&'a self, seq: u64, repo: &'a str, commit_hex: &'a str, job: Job) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.jobs.set(self.jobs.get() + 1);
+            self.bytes.set(self.bytes.get() + candid::encode_one(&job).unwrap().len());
+            crate::for_git::Authority.submit_job(seq, repo, commit_hex, job)
+        }
+
+        fn notify<'a>(&'a self, seq: u64, event: ic_git_types::authority_side::Event) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            crate::for_git::Authority.notify(seq, event)
+        }
+
+        fn publish_git_record<'a>(&'a self, commit_hex: &'a str, module_sha256_hex: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::authority_side::Published, String>>> {
+            crate::for_git::Authority.publish_git_record(commit_hex, module_sha256_hex)
+        }
+    }
+
+    /// A repo of `owner`'s, who pays for it, requiring one vote, with a
+    /// wasm deploy configured and a commit holding a module of `len`
+    /// bytes that no push paid for; both sides counted. The caller sets
+    /// the test sides back to `None` when done.
+    fn gated_and_counted(repo: &str, seed: u8, len: usize) -> (Principal, Oid, std::rc::Rc<Counted>, std::rc::Rc<crate::to_git::flaky::Flaky>) {
+        use futures::executor::block_on;
+        crate::clock::set_test_now(20_000 * DAY_NS + 5);
+        let counted = std::rc::Rc::new(Counted::default());
+        ic_git_git::to_authority::set_test_side(Some(counted.clone()));
+        let git = std::rc::Rc::new(crate::to_git::flaky::Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let owner = Principal::from_slice(&[seed; 8]);
+        crate::tenancy::test_repo(repo);
+        block_on(crate::tenancy::transfer_repo(repo, &owner, true, owner)).unwrap();
+        set_config(repo, "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        block_on(crate::tenancy::set_required_votes(repo, &owner, false, 1)).unwrap();
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        module.resize(len, 0);
+        let commit = store::commit_file_for_tests(repo, "app.wasm", &module, None);
+        (owner, commit, counted, git)
+    }
+
+    fn sides_off() {
+        ic_git_git::to_authority::set_test_side(None);
+        crate::to_git::set_test_side(None);
+    }
+
+    /// A ballot costs its caster nothing, so it has no job built that
+    /// nobody pays for (2026-12, a medium): on a repo whose payer does
+    /// not cover a deploy, ballot after ballot builds no job and carries
+    /// no byte, the write asks for no retry, and the status says why the
+    /// approval deployed nothing. Until then each one had the commit's
+    /// job read, proved and carried across, to be refused at its charge.
+    /// A balance that covers the deploy and not the carrying of the job
+    /// gets none either; one that covers both gets the job, once, and
+    /// pays for what was carried as it arrives.
+    #[test]
+    fn a_ballot_has_no_job_built_that_nobody_pays_for() {
+        use futures::executor::block_on;
+        let repo = "drain";
+        let (owner, c, counted, git) = gated_and_counted(repo, 110, 100_000);
+        let hex = oid_hex(&c);
+        let pr = crate::tenancy::pricing();
+        let ballot = || block_on(crate::tenancy::vote(repo, &owner, &hex, true)).unwrap();
+        let said = || git.deploys.borrow().last().cloned().flatten().unwrap();
+
+        // Short of a deploy: nothing is asked for, however often.
+        crate::tenancy::credit(&owner, pr.ic_deploy - 1);
+        for _ in 0..5 {
+            ballot();
+            assert_eq!(git.retries.borrow().last(), Some(&None), "no retry is asked for");
+            assert_eq!(said().carries, 0);
+        }
+        assert_eq!((counted.jobs.get(), counted.bytes.get()), (0, 0));
+        assert_eq!(queue_len(), 0);
+        assert_eq!(crate::tenancy::balance(&owner), pr.ic_deploy - 1, "and nothing is charged");
+        assert_eq!(ic_git_git::site::served_commit(repo).unwrap(), c, "the site follows the approval all the same");
+        let st = get_status(repo).unwrap();
+        assert_eq!(st.commit, hex);
+        assert!(st.message.contains("no deploy job was asked for") && st.message.contains("insufficient balance for deploy"), "{}", st.message);
+
+        // The deploy covered, and 1000 bytes of a job of 100,000: the
+        // write says so, and the git side builds none.
+        crate::tenancy::credit(&owner, 1 + 1000 * pr.push_per_byte);
+        ballot();
+        assert_eq!(said().carries, 1000);
+        assert!(git.retries.borrow().last().unwrap().is_some(), "a job would be taken: the retry is asked for");
+        assert_eq!((counted.jobs.get(), counted.bytes.get()), (0, 0));
+
+        // Both covered: the job is built, carried once and queued, and
+        // its bytes are paid for. A ballot while it waits builds none.
+        crate::tenancy::credit(&owner, 200_000 * pr.push_per_byte);
+        let before = crate::tenancy::balance(&owner);
+        ballot();
+        assert_eq!(counted.jobs.get(), 1);
+        assert_eq!(queue_len(), 1);
+        let paid = before - crate::tenancy::balance(&owner);
+        assert!(paid >= 100_000 * pr.push_per_byte && paid <= counted.bytes.get() as u64 * pr.push_per_byte, "{paid}");
+        ballot();
+        assert_eq!(said().moot, vec![hex.clone()]);
+        assert_eq!(counted.jobs.get(), 1, "a deploy of it is queued");
+        assert_eq!(crate::tenancy::balance(&owner), before - paid);
+        sides_off();
+    }
+
+    /// The day's jobs used up, a ballot has none built: the write says
+    /// none is taken, as `accept` would refuse it; the next day it is
+    /// built. Until 2026-12 the cap was asked only once the job was
+    /// here.
+    #[test]
+    fn a_ballot_has_no_job_built_past_the_days() {
+        use futures::executor::block_on;
+        let repo = "drain-day";
+        let (owner, c, counted, git) = gated_and_counted(repo, 111, 1_000);
+        let hex = oid_hex(&c);
+        crate::tenancy::credit(&owner, 100_000_000_000);
+        crate::kv::set_json(&format!("{SUBMITTED_PREFIX}{repo}"), &(20_000u64, SUBMITTED_JOBS_PER_DAY));
+        assert!(takes(repo).unwrap_err().contains("a day"));
+        for _ in 0..3 {
+            block_on(crate::tenancy::vote(repo, &owner, &hex, true)).unwrap();
+        }
+        assert_eq!((counted.jobs.get(), counted.bytes.get()), (0, 0));
+        assert_eq!(git.deploys.borrow().last().cloned().flatten().unwrap().carries, 0);
+        assert!(get_status(repo).unwrap().message.contains("a day"));
+        // And a job that arrives all the same is refused, as before.
+        assert!(!accept(repo, c, resolve(repo, &c)));
+        assert_eq!(queue_len(), 0);
+        crate::clock::set_test_now(20_001 * DAY_NS);
+        block_on(crate::tenancy::vote(repo, &owner, &hex, true)).unwrap();
+        assert_eq!(counted.jobs.get(), 1);
+        assert_eq!(queue_len(), 1);
+        sides_off();
+    }
+
+    /// A git side from before it is told what is taken (the authority
+    /// upgraded first) builds as before: a ballot's retry it is not
+    /// asked for, and a job it builds because the served commit moved
+    /// is charged as it arrives, with what the balance has when that is
+    /// short, and refused.
+    #[test]
+    fn a_job_from_a_git_side_not_told_is_charged_as_it_arrives() {
+        use futures::executor::block_on;
+        let repo = "drain-old";
+        let (owner, c, counted, git) = gated_and_counted(repo, 112, 2_000_000);
+        git.before_deploys.set(true);
+        let hex = oid_hex(&c);
+        let pr = crate::tenancy::pricing();
+        // The deploy covered, the carrying not: the first approval moves
+        // what is served, and the old git side builds its job.
+        crate::tenancy::credit(&owner, pr.ic_deploy + 1000 * pr.push_per_byte);
+        block_on(crate::tenancy::vote(repo, &owner, &hex, true)).unwrap();
+        assert_eq!(counted.jobs.get(), 1);
+        assert_eq!(queue_len(), 0, "refused");
+        assert_eq!(crate::tenancy::balance(&owner), 0, "what the balance had was taken");
+        let st = get_status(repo).unwrap();
+        assert!(st.message.contains("the submitted job was refused") && st.message.contains("carried from the git side"), "{}", st.message);
+        // From here the payer covers no deploy: no retry is asked for,
+        // and the old git side builds nothing on a ballot.
+        for _ in 0..5 {
+            block_on(crate::tenancy::vote(repo, &owner, &hex, true)).unwrap();
+            assert_eq!(git.retries.borrow().last(), Some(&None));
+        }
+        assert_eq!(counted.jobs.get(), 1);
+        sides_off();
+    }
+
+    /// A push pays for the job it hands over (`Cover::charge_job`), and
+    /// the job's arrival draws on that before the balance: the tip of a
+    /// vote-gated repo, paid for when it was pushed, is not charged
+    /// again when its approval has it built. The next job, which no
+    /// push paid for, is charged.
+    #[test]
+    fn a_job_a_push_paid_for_is_not_charged_again() {
+        let repo = "paid-once";
+        let (owner, c, _counted, _git) = gated_and_counted(repo, 113, 50_000);
+        let pr = crate::tenancy::pricing();
+        crate::tenancy::credit(&owner, 100_000_000_000);
+        let job = resolve(repo, &c);
+        let bytes = candid::encode_one(&job).unwrap().len() as u64;
+        let push = ic_git_types::authority_side::PushCharge { bytes: 10, read: 0, payer: Some(owner), refused: false, job: bytes };
+        crate::tenancy::charge(repo, push).unwrap();
+        assert_eq!(paid(repo), bytes);
+        let before = crate::tenancy::balance(&owner);
+        assert_eq!(takes(repo), Ok(bytes + (before - pr.ic_deploy) / pr.push_per_byte));
+        assert!(accept(repo, c, job));
+        assert_eq!(crate::tenancy::balance(&owner), before, "the push paid");
+        assert!(paid(repo) < 1_000, "what the job carried is used up: {}", paid(repo));
+        // A job for another commit: nothing is left of what was paid.
+        let left = paid(repo);
+        let next = store::commit_file_for_tests(repo, "app.wasm", &[1u8; 50_000], Some(c));
+        let job = resolve(repo, &next);
+        let owed = carried(&job) - left;
+        assert!(accept(repo, next, job));
+        assert_eq!(crate::tenancy::balance(&owner), before - owed * pr.push_per_byte);
+        assert_eq!(paid(repo), 0);
+        // A refused push pays for no job.
+        let refused = ic_git_types::authority_side::PushCharge { bytes: 10, read: 0, payer: Some(owner), refused: true, job: 0 };
+        crate::tenancy::charge(repo, refused).unwrap();
+        assert_eq!(paid(repo), 0);
+        sides_off();
     }
 
     /// A refusal names a repo this side knows, or is not kept: a status for

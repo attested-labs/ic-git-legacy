@@ -8,7 +8,7 @@
 use crate::gitproof;
 use crate::store::{self, Oid, StoredObject};
 use ic_git_types::deploy::{DeployConfig, EvmDeployConfig, Job};
-use ic_git_types::git_side::{DeployConfigs, Release, Retry};
+use ic_git_types::git_side::{DeployConfigs, Deploys, Release, Retry};
 use ic_git_types::proof::{plain, Artifact};
 use ic_git_types::wire::MAX_JOB_BYTES;
 
@@ -177,7 +177,17 @@ pub async fn submit(repo: &str, commit: &Oid) {
 /// 3, step 9); a repo with nothing configured to deploy submits nothing.
 /// A repo that requires no votes deploys on push, so this does nothing
 /// for it.
-pub async fn follow_approvals(repo: &str, retry: Option<&Retry>) {
+///
+/// `deploys` is what the authority says it takes, on the write this
+/// follows (2026-12): no job is built for a commit it would drop, or
+/// one of more bytes than it takes (`taken`). What is served moves all
+/// the same, and the next ballot the authority takes a job for retries.
+/// Until then every ballot on a repo whose deploy kept failing, and
+/// every approval given and withdrawn in turn, had a job of up to
+/// `MAX_JOB_BYTES` read, proved and carried across to be refused there,
+/// for nothing to whoever cast it. A push sends none: it has paid for
+/// its job (`Cover::charge_job`).
+pub async fn follow_approvals(repo: &str, retry: Option<&Retry>, deploys: Option<&Deploys>) {
     let commit = match crate::site::advance(repo) {
         Some(c) => c,
         None => {
@@ -193,7 +203,24 @@ pub async fn follow_approvals(repo: &str, retry: Option<&Retry>) {
     if configs.wasm.is_none() && configs.evm.is_none() {
         return;
     }
+    if deploys.is_some_and(|d| !taken(d, &configs, &commit)) {
+        return;
+    }
     submit(repo, &commit).await;
+}
+
+/// Would the authority take `commit`'s job under `configs`, by what it
+/// said it takes? Not one for a commit it would drop, none at all when
+/// it carries none, and otherwise one of no more bytes than it carries:
+/// the job is measured as a push's is (`plan`), which reads the commit
+/// and the trees on the way to each artifact and inflates no artifact.
+/// A commit that cannot be measured has a job that says so in place of
+/// its artifacts, a few bytes.
+fn taken(deploys: &Deploys, configs: &DeployConfigs, commit: &Oid) -> bool {
+    if deploys.carries == 0 || deploys.moot.contains(&store::oid_hex(commit)) {
+        return false;
+    }
+    plan(configs, commit, store::get_object_stored, &mut |_| Ok(())).map_or(true, |p| p.bytes <= deploys.carries)
 }
 
 /// Whether a push to the deploy branch should enqueue a deploy: true when
@@ -240,10 +267,12 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// An authority that records the jobs it is handed.
+    /// An authority that records the jobs it is handed, and the bytes
+    /// they encode to.
     #[derive(Default)]
     struct Recorder {
         jobs: RefCell<Vec<String>>,
+        bytes: std::cell::Cell<usize>,
     }
 
     impl AuthoritySide for Recorder {
@@ -251,8 +280,9 @@ mod tests {
             ready(Ok(Ok(())))
         }
 
-        fn submit_job<'a>(&'a self, _seq: u64, repo: &'a str, commit_hex: &'a str, _job: Job) -> Fut<'a, Reply<Result<(), String>>> {
+        fn submit_job<'a>(&'a self, _seq: u64, repo: &'a str, commit_hex: &'a str, job: Job) -> Fut<'a, Reply<Result<(), String>>> {
             self.jobs.borrow_mut().push(format!("{repo}@{commit_hex}"));
+            self.bytes.set(self.bytes.get() + candid::encode_one(&job).unwrap().len());
             ready(Ok(Ok(())))
         }
 
@@ -372,7 +402,7 @@ mod tests {
             let retry = retry.map(|running| Retry {
                 running: running.map(store::oid_hex),
             });
-            block_on(git.set_approved("follow", seq, keys, retry)).unwrap();
+            block_on(git.set_approved("follow", seq, keys, retry, None)).unwrap();
         };
         // `retry`: a ballot's ask, with the commit the app runs, or `None`
         // inside when the authority cannot vouch for one.
@@ -430,6 +460,63 @@ mod tests {
         set(12, Some(vec![&c1]), Some(None));
         assert_eq!(site::served_commit("follow").unwrap(), c1);
         assert_eq!(taken().len(), 6);
+        to_authority::set_test_side(None);
+    }
+
+    /// The approved set's write says what the authority takes
+    /// (`Deploys`), and no job is built that it would not: none when it
+    /// carries none, none of more bytes than it carries, none for a
+    /// commit it would drop, whether the served commit moved or a ballot
+    /// asks for the retry. What is served moves all the same. Until
+    /// 2026-12 each of these built the job and carried it across to be
+    /// refused there, and a ballot, which costs its caster nothing,
+    /// could ask as often as it liked.
+    #[test]
+    fn no_job_is_built_that_the_authority_would_not_take() {
+        let repo = "taken";
+        store::create_repo(repo).unwrap();
+        let wasm = DeployConfig { target: "aaaaa-aa".into(), source_path: "app.wasm".into(), mode: Default::default() };
+        assert!(mirror::set_deploy_configs(repo, 1, DeployConfigs { wasm: Some(wasm), evm: None }));
+        let authority = Rc::new(Recorder::default());
+        to_authority::set_test_side(Some(authority.clone()));
+        let git = Git { is_operator: |_| false };
+        let seq = std::cell::Cell::new(0u64);
+        let set = |approved: Vec<&Oid>, retry: bool, carries: u64, moot: Vec<&Oid>| {
+            seq.set(seq.get() + 1);
+            let keys = approved.into_iter().map(|c| mirror::commit_key(c.as_slice())).collect();
+            let retry = retry.then_some(Retry { running: None });
+            let deploys = Deploys { carries, moot: moot.into_iter().map(store::oid_hex).collect() };
+            block_on(git.set_approved(repo, seq.get(), Some(keys), retry, Some(deploys))).unwrap();
+        };
+        let sent = || (authority.jobs.borrow().len(), authority.bytes.get());
+
+        let c1 = push(repo, &vec![1u8; 100_000], None);
+        let c2 = push(repo, &vec![2u8; 100_000], Some(c1));
+        let size = carried_bytes(repo, &c1, store::get_object_stored, &mut |_| Ok(())).unwrap();
+        // The served commit moves to c1, and the authority takes no job:
+        // none is built, and ballot after ballot's retry builds none.
+        set(vec![&c1], false, 0, vec![]);
+        assert_eq!(site::served_commit(repo).unwrap(), c1);
+        for _ in 0..5 {
+            set(vec![&c1], true, 0, vec![]);
+        }
+        // It carries less than the job comes to: none either.
+        set(vec![&c1], true, size - 1, vec![]);
+        // It would drop a job for c1 (queued there, or what the app runs).
+        set(vec![&c1], true, u64::MAX, vec![&c1]);
+        assert_eq!(sent(), (0, 0));
+        // It takes the job: built and sent, once a write.
+        set(vec![&c1], true, size, vec![]);
+        assert_eq!(sent().0, 1);
+        assert!(sent().1 as u64 <= size && sent().1 > 100_000);
+        // The same for a commit the write moves to: not taken, the site
+        // moves and no job follows; a later ballot's retry sends it.
+        set(vec![&c1, &c2], false, 0, vec![]);
+        assert_eq!(site::served_commit(repo).unwrap(), c2);
+        set(vec![&c1, &c2], false, u64::MAX, vec![&c2]);
+        assert_eq!(sent().0, 1);
+        set(vec![&c1, &c2], true, u64::MAX, vec![&c1]);
+        assert_eq!(*authority.jobs.borrow(), vec![format!("{repo}@{}", store::oid_hex(&c1)), format!("{repo}@{}", store::oid_hex(&c2))]);
         to_authority::set_test_side(None);
     }
 }
