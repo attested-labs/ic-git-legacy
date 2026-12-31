@@ -2,7 +2,7 @@
 name = "site_canister"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "BUSL-1.1"
 publish = false
 description = "A site host: one ic-git site at an origin of its own, copied there by the git canister, its only controller (docs/LARGE_SITES.md, section 1)."
 

@@ -314,8 +314,34 @@ commit it actually came from rather than the branch tip (demo/README.md).
 
 ## License
 
-Apache-2.0: LICENSE. The same for every crate in the workspace and for
-the demo.
+The Business Source License 1.1: LICENSE, for every version after
+v0.3.31. It is not an open source license. The source is public, and
+anyone may read it, build it, change it and run it other than in
+production: rebuilding a module to compare its hash with what a
+canister runs is that, and needs nobody's permission. Each version
+becomes Apache-2.0 four years after it is published.
+
+Production use is what LICENSE's Additional Use Grant names:
+
+- **Verifying.** The verifier (`core/`, `loader/`, the two extensions,
+  `tools/verify.mjs`, `tools/pin-site.mjs`) may be used, changed,
+  embedded and distributed by anyone, to check what a canister or a
+  site serves against its record on chain.
+- **Using an instance.** Whoever uses ic-git as it is run here (or by
+  someone with permission to run it) uses the console, the interfaces
+  and the tools freely, for their own repos, sites and canisters. What
+  they host stays theirs, under the license they choose.
+- **The demo** (`demo/`), for any use.
+
+Running the canisters (the authority, the git canister, the governor,
+the site host), or a service built from them, in production needs
+permission: https://github.com/attested-labs/ic-git/issues.
+
+v0.3.31 and everything before it were published under Apache-2.0
+(`licenses/Apache-2.0.txt`) and stay under it. The code this repository
+carries from others keeps its own license: `@noble/curves` and
+`@noble/hashes` (MIT) in `core/bls12-381.js` and where that file is
+copied.
 
 ## Reporting
 

@@ -59,8 +59,9 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.8
-# The workspace crates are publish = false; they are Apache-2.0 like the
-# repository (LICENSE), and the check skips them as private either way.
+# The workspace crates are publish = false; they are under the
+# repository's license (LICENSE, BUSL-1.1; the demo Apache-2.0), and the
+# check skips them as private either way.
 private = { ignore = true }
 
 [bans]
