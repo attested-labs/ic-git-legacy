@@ -12,11 +12,13 @@
 // registry endpoints, the sandbox, the stored state and its queue, what a
 // tab is told of a site, the words of the badge both show, and the upkeep
 // (what an origin kept from before it was covered, whose a name is, the
-// refresh). Until 2026-12 each worker kept its own copy of all of it, a
-// third of each file, held to the other by nothing, and the copies had
-// drifted: Firefox passed a name's `why` through to the page (summary)
-// and Chrome's copy did not; Chrome dropped what it kept of a domain's
-// sites when the domain changed hands (forgetSites) and Firefox kept it.
+// refresh, and which sites are in use, so that the refresh reads those
+// again and no others). Until 2026-12 each worker kept its own copy of
+// all of it, a third of each file, held to the other by nothing, and the
+// copies had drifted: Firefox passed a name's `why` through to the page
+// (summary) and Chrome's copy did not; Chrome dropped what it kept of a
+// domain's sites when the domain changed hands (forgetSites) and Firefox
+// kept it.
 //
 // What each worker adds is passed in (setup), as site-hosts.js is given
 // its own: how an origin's data and service workers are removed, how the
@@ -187,7 +189,11 @@ const Shared = (() => {
   async function checked(host, repo, path = '', via) {
     // At a site host, the repo it serves is its own certified word, and
     // must be the one it was learned with.
-    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(via ? { fetch: via } : {}), ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
+    // One check, one set of reads (`reads`, the core's): what verify read
+    // -- the chain the endpoints are on, a record, the site host's state,
+    // a subnet's delegation -- checkBackends does not read again. Made
+    // here and dropped with the check; the next one reads everything anew.
+    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', reads: new Map(), ...(via ? { fetch: via } : {}), ...(path ? { path } : {}), ...(isSiteHost(host) ? { siteHost: host } : { host }) };
     const r = await Verifier.verify(opts);
     r.backends = []; r.allowedBackends = []; r.warning = '';
     // The backends only matter for a page that will run: a page that failed
@@ -205,12 +211,44 @@ const Shared = (() => {
     return r;
   }
 
+  // --- which sites are in use ---
+  // A site is in use while a tab is at one of its pages, or one was
+  // loaded in the last LIVE_MINUTES. The refresh keeps those current and
+  // drops what is kept of every other (refresh): until 2026-12 it checked
+  // every site kept, in full, every ten minutes until the browser closed,
+  // whether or not a tab would ever show it again.
+  // When a page of each site last loaded (storage.session, by keyOf):
+  // each worker says so as a tab loads one (visited).
+  const LIVE_MINUTES = 30;
+  const visited = (host, repo) => exclusive(async () => {
+    const { visits = {} } = await api.storage.session.get('visits');
+    visits[keyOf(host, repo)] = Date.now();
+    await api.storage.session.set({ visits });
+  }).catch(() => {});
+  // Where a site's pages are, as tabs.query matches them: on a host under
+  // /site/<repo>/, at a site host anywhere on its origin, and anywhere at
+  // each domain the site is served at.
+  const pagesOf = (host, repo) => [siteUrl(host, repo) + '*', ...DOMAINS().filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => 'https://' + d.domain + '/*')];
+  // Whether a site is in use at `now`, given the visits. A tab that
+  // cannot be asked about counts as one that is there.
+  async function inUse(host, repo, visits, now) {
+    if (now - (visits[keyOf(host, repo)] || 0) < LIVE_MINUTES * 60_000) return true;
+    for (const url of pagesOf(host, repo)) {
+      // Asked inside a promise: a pattern the browser refuses at the call
+      // is an answer that could not be had, as one it rejects is.
+      const tabs = await Promise.resolve().then(() => api.tabs.query({ url })).catch(() => null);
+      if (!tabs || tabs.length) return true;
+    }
+    return false;
+  }
+
   // --- upkeep: what each worker adds, and what is done with it ---
   // clearOrigin(origin): remove everything the browser removes for one
   // origin that a page there keeps and reads back, or that answers for it.
   // clearWorkers(domains): remove the service workers at each (and in
-  // Chrome their caches). forgetSites(repos): drop every page kept for the
-  // sites of these repos, with what was set for it (Chrome's rules).
+  // Chrome their caches). forgetSites(repos, host): drop every page kept
+  // for the sites of these repos (on `host` only, if given), with what was
+  // set for it (Chrome's rules).
   // verifySite(host, repo): the worker's full check of a site's
   // entrypoint, kept in its state.
   let worker = { clearOrigin: async () => {}, clearWorkers: async () => {}, forgetSites: async () => {}, verifySite: async () => {} };
@@ -301,16 +339,40 @@ const Shared = (() => {
   }
   // Keep what is verified current: a republished record or a redeploy
   // changes the policy, and the next visit should not be the one to find
-  // out, nor wait.
+  // out, nor wait. For the sites in use (inUse), and no others: what is
+  // kept of a site no tab is at and none has loaded for LIVE_MINUTES is
+  // dropped instead (forgetSites), so its next visit is checked in full
+  // before anything of it is shown as checked, as a first visit is.
+  // Nothing kept is ever older than one refresh for want of this one: it
+  // is read again here, or it is gone. A site host is still covered when
+  // nothing is kept of its site (SiteHosts.known is not touched here).
   async function refresh() {
     await SiteHosts.reread().catch(() => {});
-    // Which of the pinned domains' repos have a site host: asked again.
-    for (const repo of new Set(PINNED_DOMAINS.map(d => d.repo))) await resolveRepo(repo, true);
-    // And whose each learned name is.
-    for (const n of SiteHosts.names()) await nameAt(n.domain, true);
-    // Each site's entrypoint. Its other pages are checked again when a tab
-    // next loads one, which is when it matters.
-    for (const site of Object.values(await load())) if (site.host && !site.path) await worker.verifySite(site.host, site.repo).catch(() => {});
+    const now = Date.now();
+    const { visits = {} } = await api.storage.session.get('visits');
+    const kept = new Map();
+    for (const s of Object.values(await load())) if (s.host) kept.set(keyOf(s.host, s.repo), s);
+    const live = new Set(), idle = [];
+    for (const [key, s] of kept) if (await inUse(s.host, s.repo, visits, now)) live.add(key); else idle.push(s);
+    const used = d => live.has(keyOf(hostOfDomain(d), d.repo));
+    // Which of the pinned domains' repos have a site host, and whose each
+    // learned name is: asked again for a domain whose site is in use. Any
+    // other is asked at its next visit, when the answer is older than the
+    // refresh's period (settled).
+    for (const repo of new Set(PINNED_DOMAINS.filter(used).map(d => d.repo))) await resolveRepo(repo, true);
+    for (const n of SiteHosts.names().filter(used)) await nameAt(n.domain, true);
+    // The sites not in use: dropped, unless a page of one has loaded since
+    // they were told apart (read behind whatever a visit has queued).
+    const since = (await exclusive(() => api.storage.session.get('visits')).catch(() => ({}))).visits || {};
+    for (const s of idle) if (!((since[keyOf(s.host, s.repo)] || 0) > now)) await worker.forgetSites([s.repo], s.host);
+    await exclusive(async () => {
+      const { visits = {} } = await api.storage.session.get('visits');
+      for (const [key, at] of Object.entries(visits)) if (Date.now() - at >= LIVE_MINUTES * 60_000) delete visits[key];
+      await api.storage.session.set({ visits });
+    }).catch(() => {});
+    // Each site in use: its entrypoint. Its other pages are checked again
+    // when a tab next loads one, which is when it matters.
+    for (const site of Object.values(await load())) if (site.host && !site.path && live.has(keyOf(site.host, site.repo))) await worker.verifySite(site.host, site.repo).catch(() => {});
   }
   // Called once by each worker as it starts, in its first turn (a worker
   // woken for an event must have its listeners by then).
@@ -332,5 +394,5 @@ const Shared = (() => {
 
   return { HOSTS, isSiteHost, own, originOf, PINNED_DOMAINS, DOMAINS, hostOfDomain, RPCS, REFRESH_MINUTES, SITE_SANDBOX, sandboxed, twoRpcs,
     exclusive, load, save, PAGES, siteUrl, keyOf, siteOf, allowedKey, allowed, summary, shown, looks, answeredByWorker, checked,
-    nameAt, resolveRepo, settled, clearOnce, clearAll, refresh, setup };
+    LIVE_MINUTES, visited, inUse, nameAt, resolveRepo, settled, clearOnce, clearAll, refresh, setup };
 })();

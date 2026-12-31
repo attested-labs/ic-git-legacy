@@ -17,6 +17,13 @@
 //   - tools/verify.mjs, its "// === shared: unverifiableSubresource ==="
 //     block: check E's walk. Until 2026-12 it was pasted in by hand and
 //     held to the core's by tools/loader-test.mjs alone.
+// And one line of the console is the core's to say: the policy in its
+// <meta http-equiv="Content-Security-Policy">, which is what the core's
+// derivePolicy gives for the file (the hash of each inline script and of
+// the style), so the page's own policy and the one an extension pins on
+// it are one. It is written after the codec block, from the file as it
+// then is; a script or the style edited without it leaves the line
+// stale, and --check says so.
 // It also copies extension/content.js, the content script both extensions
 // share, and extension/site-hosts.js and extension/shared.js, which both
 // workers load, to extension-firefox/. Until 2026-12 what is in shared.js
@@ -85,6 +92,29 @@ const spliced = (file, blocks) => {
 spliced('loader/index.html', [bls, core]);
 spliced('browser/index.html', [codec]);
 spliced('tools/verify.mjs', [scanner]);
+// The console's own policy line (above): one <meta>, on a line of its
+// own, its content the core's policy for the file. The line is no script
+// and no style, so writing it changes nothing the policy pins; that is
+// checked, not assumed.
+const CONSOLE_POLICY = /^<meta http-equiv="Content-Security-Policy" content="([^"]*)">$/gm;
+// Why the line could not be written, if it could not: said with the
+// release list's problems, and the line left as it is.
+const policyProblems = [];
+{
+  const c = copies.find(c => c.name === 'browser/index.html');
+  try {
+    if ([...c.want.matchAll(CONSOLE_POLICY)].length !== 1) throw new Error('it must hold one <meta http-equiv="Content-Security-Policy" content="..."> line');
+    const Verifier = new Function(core.text + '\nreturn Verifier;')();
+    const policyOf = text => Verifier.derivePolicy(new TextEncoder().encode(text), 'https://ic-git.com/');
+    const policy = await policyOf(c.want);
+    if (policy.includes('"')) throw new Error('its policy holds a double quote');
+    const want = c.want.replace(CONSOLE_POLICY, '<meta http-equiv="Content-Security-Policy" content="' + policy + '">');
+    if (await policyOf(want) !== policy) throw new Error('writing its policy line changed its policy');
+    c.want = want;
+  } catch (e) {
+    policyProblems.push('browser/index.html: its policy line could not be written from the core (' + (e.message || e) + ')');
+  }
+}
 const whole = (name, want) => {
   const url = new URL('../' + name, import.meta.url);
   copies.push({ name, url, now: existsSync(url) ? readFileSync(url, 'utf8') : '', want });
@@ -189,7 +219,7 @@ if (process.argv.includes('--release')) {
   writeFileSync(RELEASES, out);
   console.log(`core/RELEASES: ${entry}`);
 }
-const problems = releaseProblems(arg('--base'));
+const problems = [...policyProblems, ...releaseProblems(arg('--base'))];
 
 if (process.argv.includes('--check')) {
   for (const c of stale) console.error(`${c.name} is out of step with its source: run node tools/sync-core.mjs`);

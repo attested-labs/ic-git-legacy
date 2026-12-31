@@ -50,8 +50,12 @@ requests name the site being checked (for example <code>ic-vote</code>):</p>
 <p>So the operators of those endpoints (the Internet Computer's public API
 gateway and the two RPC providers) see which ic-git site is being checked,
 which canisters it calls, and from which network address: when you open one of
-its pages, every ten minutes after while the browser stays open, and (in
-Firefox) when a page first calls a canister not yet checked. This is why the Chrome Web Store
+its pages, every ten minutes after while a tab stays at the site and for half
+an hour after its last page loaded (in versions up to 0.8.0, for as long as
+the browser stays open), and (in Firefox) when a page first calls a canister
+not yet checked. Once a day the gateway is also asked who controls each
+canister the extension has learned serves an ic-git site (in versions up to
+0.8.0, every ten minutes, and the two RPC providers with it). This is why the Chrome Web Store
 listing declares "Web history" and the Firefox add-on declares browsing
 activity.</p>
 

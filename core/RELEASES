@@ -171,3 +171,29 @@
   of (tools/sync-core.mjs writes it, as it now writes the scanner block
   into tools/verify.mjs); no function a caller has changed. Check E
   accepts and refuses the same pages as 1.7.0.
+
+1.9.0 808571f7cea0339dbe921a6166f5782126f323b59501191926f6a7261a6061a3 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  One check reads a thing once. A new option, `reads` (a Map): verify,
+  readSiteHost and checkBackends each start one for their own call, and a
+  caller that makes several calls as one check of one page passes the
+  same Map to each, with the same options otherwise. Kept in it, each
+  under what it reads: the chain a provider is on (asked before every
+  record until now), a registry record by its key, a canister's
+  certified state by its id, and a subnet's delegation by the sha256 of
+  its bytes (its signature was checked with every certificate that
+  carried it; the subnet's key and ranges are still read from it for
+  each canister). A read that failed is not kept. Nothing is kept past
+  the Map, and a call given none shares with no other call.
+  readCanisterState given no `reads` reads as before.
+  Asked together, where each waited for the one before: in readSiteHost,
+  once H1 holds, the ic-git#site-host record and the host's two certified
+  answers; in verify, the site's root (get_site) with the record and the
+  page when the host is named, and with `siteHost` and `repo` all three
+  while the host is read; in checkBackends, the canisters known before
+  the site's info with the info. So a request may now be made whose
+  answer no check comes to read (the page of a host that fails H1, a
+  host's answers when it fails H0). The checks, their order, where a
+  failed one ends the list, and every verdict are as in 1.8.0.
+  Measured by tools/site-host-test.mjs, one check of a page at a site
+  host with its backends, two registry endpoints: 27 fetches and 8
+  signature checks in 1.8.0, 20 and 4 now.

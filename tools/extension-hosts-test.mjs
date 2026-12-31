@@ -916,7 +916,7 @@ step('both: what a tab is told of a site passes on why a name is no site\'s, as 
 step('both: each worker takes what the two share from shared.js, and keeps no copy of its own', () => {
   const Shared = ['HOSTS', 'isSiteHost', 'own', 'originOf', 'PINNED_DOMAINS', 'DOMAINS', 'hostOfDomain', 'RPCS', 'REFRESH_MINUTES', 'SITE_SANDBOX', 'sandboxed', 'twoRpcs',
     'exclusive', 'load', 'save', 'PAGES', 'siteUrl', 'keyOf', 'siteOf', 'allowedKey', 'allowed', 'summary', 'shown', 'looks', 'answeredByWorker', 'checked',
-    'nameAt', 'resolveRepo', 'settled', 'clearOnce', 'clearAll', 'refresh', 'setup'];
+    'LIVE_MINUTES', 'visited', 'inUse', 'nameAt', 'resolveRepo', 'settled', 'clearOnce', 'clearAll', 'refresh', 'setup'];
   assert.equal(read('extension-firefox/shared.js'), read('extension/shared.js'), 'the two copies differ: node tools/sync-core.mjs');
   const exported = /\n  return \{([^}]*)\};\n\}\)\(\);\n$/.exec(read('extension/shared.js'));
   assert.ok(exported, 'shared.js: what it gives was not found');
@@ -975,22 +975,122 @@ await stepAsync('both: at install the tabs whose page was at a domain when the w
   }
 });
 
-await stepAsync('both: the refresh asks again where each domain is served and checks each kept site\'s entrypoint, through the worker\'s own check', async () => {
+// The refresh (the review of 2026-12-30): until then it checked every site
+// kept, in full, every ten minutes for as long as the browser ran, asked
+// about every pinned domain and every learned name, and read every known
+// site host. Now only what is in use.
+await stepAsync('both: the refresh checks the entrypoint of each site in use -- a tab at it, or a page of it loaded in the last half hour -- and drops what is kept of every other', async () => {
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const g = Verifier.DEFAULTS.git, u = Verifier.DEFAULTS.canister;
+    const NOW = Date.now(), MIN = 60_000;
+    const site = (host, repo, path, ruleId) => ({ host, repo, path, ruleId, status: 'verified', checkedAt: NOW - 9 * MIN });
+    const store = {
+      sites: {
+        // a: a page of it loaded five minutes ago, no tab at it now.
+        [g + '/a']: site(g, 'a', '', 100), [g + '/a\nx/']: site(g, 'a', 'x/', 101),
+        // b: loaded two hours ago, and no tab.
+        [g + '/b']: site(g, 'b', '', 102), [g + '/b\ny/']: site(g, 'b', 'y/', 103),
+        // c: never marked (a worker of a package before this one), a tab at it.
+        [g + '/c']: site(g, 'c', '', 104),
+        // d on the other host: no tab, no visit; d on this one, a visit.
+        [u + '/d']: site(u, 'd', '', 105), [g + '/d']: site(g, 'd', '', 106),
+        // e: its tabs cannot be asked about.
+        [g + '/e']: site(g, 'e', '', 107),
+      },
+      visits: { [g + '/a']: NOW - 5 * MIN, [g + '/b']: NOW - 120 * MIN, [g + '/d']: NOW - 29 * MIN, [g + '/gone']: NOW - 300 * MIN },
+    };
+    const open = ['https://' + g + '.raw.icp0.io/site/c/?q#f'];
+    const queried = [];
+    const { w, log } = load(file, ['Shared'], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [],
+      'api.tabs.query': q => {
+        queried.push(q.url);
+        if (q.url.includes('/site/e/')) throw new Error('the tabs cannot be asked about');
+        return open.filter(t => t.startsWith(q.url.replace(/\*$/, ''))).map((url, i) => ({ id: i + 1, url }));
+      } });
+    assert.equal(w.Shared.LIVE_MINUTES, 30, file);
+    const alarm = log.find(([p]) => p === 'api.alarms.onAlarm.addListener')[1][0];
+    const asked = [], verified = [], states = [];
+    const was = { siteHostOf: Verifier.siteHostOf, verify: Verifier.verify, readSiteHost: Verifier.readSiteHost, readCanisterState: Verifier.readCanisterState };
+    Verifier.siteHostOf = async repo => { asked.push(repo); return null; };
+    Verifier.verify = async o => { verified.push(o.host + '/' + o.repo + ':' + (o.path || '')); return { verified: false, checks: [], host: o.host }; };
+    Verifier.readSiteHost = async id => { throw new Error('the refresh read the whole of site host ' + id); };
+    Verifier.readCanisterState = async id => { states.push(id); return { certified: false, checks: [] }; };
+    try {
+      assert.equal(await alarm({ name: 'another' }), undefined);
+      assert.deepEqual([asked, verified], [[], []], file + ': another alarm refreshed');
+      log.length = 0;
+      await alarm({ name: 'refresh' });
+      assert.deepEqual(verified.sort(), [g + '/a:', g + '/c:', g + '/d:', g + '/e:'], file + ': the entrypoint of each site in use once, no other page, no other site');
+      assert.deepEqual(Object.keys(store.sites).sort(), [g + '/a', g + '/a\nx/', g + '/c', g + '/d', g + '/e'].sort(), file + ': what is kept of a site not in use was not dropped, or a site in use lost a page');
+      // No pinned domain's site is in use: none is asked about.
+      assert.deepEqual(asked, [], file + ': a pinned domain nobody is at was asked about');
+      assert.deepEqual(states, [], file + ': a site host was read, with none known');
+      assert.deepEqual(Object.keys(store.visits).sort(), [g + '/a', g + '/d'].sort(), file + ': the visits kept are those of the last half hour');
+      assert.ok(queried.includes('https://' + g + '.raw.icp0.io/site/b/*') && !queried.includes('https://' + g + '.raw.icp0.io/site/a/*'), file + ': tabs are asked about for a site with no late visit, and only for one');
+      if (file === 'extension/background.js') {
+        // Chrome: the pinned policies of the pages dropped go with them.
+        const removed = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => a[0].removeRuleIds || []);
+        for (const id of [102, 103, 105]) assert.ok(removed.includes(id), 'the rule ' + id + ' of a page dropped stays');
+        assert.ok(!removed.includes(101), 'the rule of a page kept and not checked again was removed');
+      }
+    } finally { Object.assign(Verifier, was); }
+  }
+});
+
+await stepAsync('both: the refresh asks again where a pinned domain is served only while its site is in use, and a tab at the domain is a tab at the site', async () => {
   for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
     const g = Verifier.DEFAULTS.git;
-    const store = { sites: { [g + '/a']: { host: g, repo: 'a', path: '', ruleId: 100 }, [g + '/a\nx/']: { host: g, repo: 'a', path: 'x/', ruleId: 101 }, [g + '/b']: { host: g, repo: 'b', path: '', ruleId: 102 } } };
-    const { log } = load(file, [], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [], 'api.tabs.query': () => [] });
+    const store = { sites: { [g + '/' + PINNED_REPO]: { host: g, repo: PINNED_REPO, path: '', ruleId: 100, status: 'verified' }, [g + '/b']: { host: g, repo: 'b', path: '', ruleId: 101, status: 'verified' } } };
+    const { log } = load(file, [], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [],
+      'api.tabs.query': q => (q.url === 'https://' + PINNED_DOMAIN + '/*' ? [{ id: 3, url: 'https://' + PINNED_DOMAIN + '/#/r' }] : []) });
     const alarm = log.find(([p]) => p === 'api.alarms.onAlarm.addListener')[1][0];
     const asked = [], verified = [];
     const was = { siteHostOf: Verifier.siteHostOf, verify: Verifier.verify };
     Verifier.siteHostOf = async repo => { asked.push(repo); return null; };
     Verifier.verify = async o => { verified.push(o.repo + ':' + (o.path || '')); return { verified: false, checks: [], host: o.host }; };
     try {
-      assert.equal(await alarm({ name: 'another' }), undefined);
-      assert.deepEqual([asked, verified], [[], []], file + ': another alarm refreshed');
       await alarm({ name: 'refresh' });
-      assert.deepEqual(asked, [...new Set(Object.values(Verifier.DEFAULTS.domains))], file);
-      assert.deepEqual(verified.sort(), ['a:', 'b:'], file + ': each entrypoint once, no other page');
+      assert.deepEqual(asked, [PINNED_REPO], file);
+      assert.deepEqual(verified, [PINNED_REPO + ':'], file);
+      assert.deepEqual(Object.keys(store.sites), [g + '/' + PINNED_REPO], file);
+    } finally { Object.assign(Verifier, was); }
+  }
+});
+
+await stepAsync('both: a page of a site loading marks the site in use, and a site marked while the refresh runs is not dropped by it', async () => {
+  const g = Verifier.DEFAULTS.git;
+  {
+    const store = {};
+    const { w } = load('extension/background.js', ['visit', 'Shared'], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [] });
+    await w.Shared.exclusive(() => {});
+    const before = Date.now();
+    // Not HTML: stopped at once, and still a visit to the site.
+    await w.visit(7, A, 1, 'application/json', false);
+    await w.Shared.exclusive(() => {});
+    assert.ok(store.visits && store.visits[g + '/a'] >= before, 'Chrome: a visit did not mark its site: ' + JSON.stringify(store.visits));
+    // An address no record covers marks nothing.
+    await w.visit(7, 'https://' + git + '/site/a/other.html', 1, 'text/html', false);
+    await w.Shared.exclusive(() => {});
+    assert.deepEqual(Object.keys(store.visits), [g + '/a']);
+  }
+  {
+    assert.match(read('extension-firefox/background.js'), /const \{ host, repo, path \} = at;\n    \/\/ A page of the site is loading: the site is in use \(Shared\.inUse\)\.\n    visited\(host, repo\);/, 'Firefox: the page listener does not mark the site it sets the policy of');
+  }
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    // b is not in use when the refresh tells the sites apart; a page of it
+    // loads while the refresh is still asking about the tabs of the next.
+    const store = { sites: { [g + '/b']: { host: g, repo: 'b', path: '', ruleId: 100, status: 'verified' }, [g + '/c']: { host: g, repo: 'c', path: '', ruleId: 101, status: 'verified' } } };
+    let shared;
+    const { w, log } = load(file, ['Shared'], store, { 'api.storage.local.get': () => ({}), 'api.declarativeNetRequest.getDynamicRules': () => [], 'api.scripting.getRegisteredContentScripts': () => [],
+      'api.tabs.query': async q => { if (q.url.includes('/site/c/')) { await new Promise(r => setTimeout(r, 5)); await shared.visited(g, 'b'); } return []; } });
+    shared = w.Shared;
+    const alarm = log.find(([p]) => p === 'api.alarms.onAlarm.addListener')[1][0];
+    const was = { siteHostOf: Verifier.siteHostOf, verify: Verifier.verify };
+    Verifier.siteHostOf = async () => null;
+    Verifier.verify = async o => ({ verified: false, checks: [], host: o.host });
+    try {
+      await alarm({ name: 'refresh' });
+      assert.deepEqual(Object.keys(store.sites), [g + '/b'], file + ': the site a page of which loaded meanwhile was dropped, or the idle one kept');
     } finally { Object.assign(Verifier, was); }
   }
 });
