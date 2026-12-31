@@ -2333,7 +2333,12 @@ pub async fn cast_ballot(
     note_ballot(repo, &m, &key, reached, standings.is_some());
     // The write asks the git side to retry the served commit's deploy
     // (mirrors::mark_ballot): the site and the app follow the approvals
-    // there (phase 3, step 9).
+    // there (phase 3, step 9). It asks for no job this side would not
+    // take (deploy::takes), and then the commit's status says why its
+    // approval deployed nothing.
+    if reached && m.required_votes > 0 {
+        crate::deploy::not_asked(repo, commit_hex);
+    }
     crate::mirrors::mark_ballot(repo);
     crate::mirrors::flush(repo).await;
     Ok(Cast { tally, was_reached })
@@ -2469,6 +2474,9 @@ fn charge_in(repo: &str, m: Option<RepoMeta>, c: PushCharge) -> Result<(), Strin
         first_bytes(&mut m);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
         save_counts(repo, &m);
+        // The job's bytes are paid for: its arrival is not charged them
+        // again (deploy::accept).
+        crate::deploy::carry_paid(repo, c.job);
     }
     count_charged(c.payer, fee);
     Ok(())
@@ -2618,12 +2626,28 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 /// that changes hands while the git side answers does not have its new
 /// owner pay for what the old one asked.
 pub fn covers_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
+    covers(repo, cycles, what).map_err(|e| format!("{e}; nothing was asked of the git side"))
+}
+
+/// `covers_action`, for a caller that asked nothing of the git side or
+/// has its answer already (`deploy::takes`): who pays, or why the repo's
+/// payer does not cover `cycles`.
+pub fn covers(repo: &str, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
     let Some(owner) = paying(repo, &existing(repo)?)? else { return Ok(None) };
     let have = balance(&owner);
     if have < cycles {
-        return Err(format!("insufficient balance for {what}: need {cycles} cycles, have {have}; nothing was asked of the git side"));
+        return Err(format!("insufficient balance for {what}: need {cycles} cycles, have {have}"));
     }
     Ok(Some(owner))
+}
+
+/// The most bytes `charge_carried` would be paid for by `payer`, the one
+/// `covers` named, once `cycles` of their balance are set aside for the
+/// action the bytes are for: any number for no payer (an exempt repo), or
+/// at a price of nothing.
+pub fn pays_to_carry(payer: Option<Principal>, cycles: u64) -> u64 {
+    let Some(owner) = payer else { return u64::MAX };
+    balance(&owner).saturating_sub(cycles).checked_div(pricing().push_per_byte).unwrap_or(u64::MAX)
 }
 
 /// What carrying `bytes` across from the git side costs `payer`, the one

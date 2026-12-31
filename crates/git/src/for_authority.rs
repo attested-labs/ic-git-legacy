@@ -15,7 +15,7 @@
 
 use crate::{mirror, store};
 use candid::Principal;
-use ic_git_types::git_side::{Attested, Cover, DeployConfigs, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, Deploys, DomainSeen, GitSide, Paid, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{ready, Fut, Reply};
 use ic_git_types::wire::{pieces, Staged, MAX_CHUNK, MAX_STAGED_BYTES};
@@ -124,12 +124,12 @@ impl GitSide for Git {
 
     /// A write that is taken is followed (jobs::follow_approvals): what
     /// the repo serves is recorded, and its job submitted when that moved
-    /// or `retry` says to. A stale write changes nothing, so it moves
-    /// nothing either.
-    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>> {
+    /// or `retry` says to, if `deploys` says the authority would take it.
+    /// A stale write changes nothing, so it moves nothing either.
+    fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>, deploys: Option<Deploys>) -> Fut<'a, Reply<()>> {
         Box::pin(async move {
             if mirror::set_approved(repo, seq, approved) {
-                crate::jobs::follow_approvals(repo, retry.as_ref()).await;
+                crate::jobs::follow_approvals(repo, retry.as_ref(), deploys.as_ref()).await;
             }
             Ok(())
         })

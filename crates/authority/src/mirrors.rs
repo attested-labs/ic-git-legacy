@@ -31,9 +31,17 @@
 //! write, to submit the served commit's job even when nothing moved
 //! (`mark_ballot`). The ask stays with the mark until the git side has
 //! taken a write that carried it.
+//!
+//! And every write of the approved set says what this side takes of the
+//! repo's deploy jobs now (2026-12, `deploy::takes`, `deploy::moot`), so
+//! the git side builds and carries none that would be refused or
+//! dropped; the retry ask is left off a write that takes none. A ballot
+//! is free to cast, and until then each one on a repo whose deploy kept
+//! failing had a job of up to 32 MiB built and carried across for
+//! nothing.
 
 use candid::Principal;
-use ic_git_types::git_side::Retry;
+use ic_git_types::git_side::{Deploys, Retry};
 use ic_git_types::side::Reply;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -283,6 +291,12 @@ pub fn repos_pending() -> Vec<String> {
 /// deploys say (`deploy::running`); which commit is served only the git
 /// side knows, so it decides whether there is anything to retry, and is
 /// spared building a job the intake would drop when the app runs it.
+///
+/// The write says what the intake takes as of this message
+/// (`deploy::takes`: the day's jobs, the payer's balance), and carries
+/// no retry ask when that is nothing, which a git side from before
+/// `deploys` heeds too. What it says may be out of date by the time a
+/// job arrives; the intake asks again then, and charges what was carried.
 async fn send(repo: &str, m: Mirror, seq: u64, retry: bool) -> Reply<()> {
     match m {
         Mirror::PushPolicy => match crate::tenancy::push_policy_of(repo) {
@@ -291,10 +305,15 @@ async fn send(repo: &str, m: Mirror, seq: u64, retry: bool) -> Reply<()> {
         },
         Mirror::Approved => match crate::tenancy::approved_of(repo) {
             Some(approved) => {
-                let retry = retry.then(|| Retry {
+                let carries = crate::deploy::takes(repo).unwrap_or(0);
+                let retry = (retry && carries > 0).then(|| Retry {
                     running: crate::deploy::running(repo),
                 });
-                crate::to_git::set_approved(repo, seq, approved, retry).await
+                let deploys = Deploys {
+                    carries,
+                    moot: crate::deploy::moot(repo),
+                };
+                crate::to_git::set_approved(repo, seq, approved, retry, Some(deploys)).await
             }
             None => Ok(()),
         },
