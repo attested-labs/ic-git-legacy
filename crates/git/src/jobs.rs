@@ -152,13 +152,11 @@ pub async fn submit(repo: &str, commit: &Oid) {
     if crate::outbox::job_waiting(repo, &hex) {
         return;
     }
-    let job = resolve(repo, commit);
-    crate::outbox::send(crate::outbox::Outgoing::SubmitJob {
-        repo: repo.to_string(),
-        commit: hex,
-        job,
-    })
-    .await;
+    send(repo, hex, resolve(repo, commit)).await;
+}
+
+async fn send(repo: &str, commit: String, job: Job) {
+    crate::outbox::send(crate::outbox::Outgoing::SubmitJob { repo: repo.to_string(), commit, job }).await;
 }
 
 /// After anything that can change a votes-gated repo's newest approved
@@ -203,10 +201,29 @@ pub async fn follow_approvals(repo: &str, retry: Option<&Retry>, deploys: Option
     if configs.wasm.is_none() && configs.evm.is_none() {
         return;
     }
-    if deploys.is_some_and(|d| !taken(d, &configs, &commit)) {
-        return;
+    match deploys.map_or(Taken::Whole, |d| taken(d, &configs, &commit)) {
+        Taken::Whole => submit(repo, &commit).await,
+        Taken::Not => {}
+        // A job past what is paid to carry is not built, and is not
+        // dropped in silence either: a job of a few bytes goes in its
+        // place, each leg saying why it carries no artifact, so the
+        // deploy's status says what to do.
+        Taken::Said(why) => {
+            let hex = store::oid_hex(&commit);
+            if !crate::outbox::job_waiting(repo, &hex) {
+                let job = Job { wasm: configs.wasm.map(|c| (c, Err(why.clone()))), evm: configs.evm.map(|c| (c, Err(why.clone()))) };
+                send(repo, hex, job).await;
+            }
+        }
     }
-    submit(repo, &commit).await;
+}
+
+/// What `taken` answers: the job whole, none, or one that says why it
+/// carries no artifact.
+enum Taken {
+    Whole,
+    Not,
+    Said(String),
 }
 
 /// Would the authority take `commit`'s job under `configs`, by what it
@@ -216,11 +233,25 @@ pub async fn follow_approvals(repo: &str, retry: Option<&Retry>, deploys: Option
 /// and the trees on the way to each artifact and inflates no artifact.
 /// A commit that cannot be measured has a job that says so in place of
 /// its artifacts, a few bytes.
-fn taken(deploys: &Deploys, configs: &DeployConfigs, commit: &Oid) -> bool {
+fn taken(deploys: &Deploys, configs: &DeployConfigs, commit: &Oid) -> Taken {
     if deploys.carries == 0 || deploys.moot.contains(&store::oid_hex(commit)) {
-        return false;
+        return Taken::Not;
     }
-    plan(configs, commit, store::get_object_stored, &mut |_| Ok(())).map_or(true, |p| p.bytes <= deploys.carries)
+    match plan(configs, commit, store::get_object_stored, &mut |_| Ok(())) {
+        Ok(p) if p.bytes > deploys.carries => {
+            let why = format!(
+                "{}the deploy job comes to {} bytes, and what is paid or held to have one carried covers {}: deposit, then a ballot asks again, or deploy_now",
+                ic_git_types::deploy::NOT_CARRIED, p.bytes, deploys.carries
+            );
+            // The job that says so is carried too, and paid for.
+            let said = Job { wasm: configs.wasm.clone().map(|c| (c, Err(why.clone()))), evm: configs.evm.clone().map(|c| (c, Err(why.clone()))) };
+            match candid::encode_one(&said).map_or(u64::MAX, |b| b.len() as u64) <= deploys.carries {
+                true => Taken::Said(why),
+                false => Taken::Not,
+            }
+        }
+        _ => Taken::Whole,
+    }
 }
 
 /// Whether a push to the deploy branch should enqueue a deploy: true when
@@ -500,23 +531,31 @@ mod tests {
         for _ in 0..5 {
             set(vec![&c1], true, 0, vec![]);
         }
-        // It carries less than the job comes to: none either.
-        set(vec![&c1], true, size - 1, vec![]);
+        // It carries less than even a few words come to: none either.
+        set(vec![&c1], true, 10, vec![]);
         // It would drop a job for c1 (queued there, or what the app runs).
         set(vec![&c1], true, u64::MAX, vec![&c1]);
         assert_eq!(sent(), (0, 0));
+        // It carries less than the job comes to: no artifact is read or
+        // sent, and a job of a few bytes says why, for the deploy's
+        // status.
+        set(vec![&c1], true, size - 1, vec![]);
+        assert_eq!(sent().0, 1);
+        let said = sent().1;
+        assert!(said < 1_000, "{said}");
         // It takes the job: built and sent, once a write.
         set(vec![&c1], true, size, vec![]);
-        assert_eq!(sent().0, 1);
-        assert!(sent().1 as u64 <= size && sent().1 > 100_000);
+        assert_eq!(sent().0, 2);
+        assert!((sent().1 - said) as u64 <= size && sent().1 - said > 100_000);
         // The same for a commit the write moves to: not taken, the site
         // moves and no job follows; a later ballot's retry sends it.
         set(vec![&c1, &c2], false, 0, vec![]);
         assert_eq!(site::served_commit(repo).unwrap(), c2);
         set(vec![&c1, &c2], false, u64::MAX, vec![&c2]);
-        assert_eq!(sent().0, 1);
+        assert_eq!(sent().0, 2);
         set(vec![&c1, &c2], true, u64::MAX, vec![&c1]);
-        assert_eq!(*authority.jobs.borrow(), vec![format!("{repo}@{}", store::oid_hex(&c1)), format!("{repo}@{}", store::oid_hex(&c2))]);
+        let (j1, j2) = (format!("{repo}@{}", store::oid_hex(&c1)), format!("{repo}@{}", store::oid_hex(&c2)));
+        assert_eq!(*authority.jobs.borrow(), vec![j1.clone(), j1, j2]);
         to_authority::set_test_side(None);
     }
 }

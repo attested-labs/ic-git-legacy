@@ -241,6 +241,16 @@ pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
     if dropped(&jobs, repo, &hex) {
         return false;
     }
+    // A job the git side did not build, since it came to more than this
+    // side said it would have carried (`ic_git_types::deploy::NOT_CARRIED`):
+    // nothing to try, and what it says is the deploy's status. It takes
+    // none of the day's places and costs its repo nothing.
+    let said = |a: &Result<Artifact, String>| a.as_ref().err().and_then(|e| e.strip_prefix(ic_git_types::deploy::NOT_CARRIED)).map(str::to_string);
+    let legs: Vec<Option<String>> = job.wasm.iter().map(|(_, a)| said(a)).chain(job.evm.iter().map(|(_, a)| said(a))).collect();
+    if !legs.is_empty() && legs.iter().all(Option::is_some) {
+        refuse_submitted(repo, &hex, legs[0].as_deref().unwrap_or_default());
+        return false;
+    }
     // The day's count comes before any charge, and every job charged for
     // is one of the day's, queued or not: this side cannot tell a job the
     // owner's writers caused from one a git canister made up, and the
@@ -1629,20 +1639,26 @@ mod tests {
         ballot();
         assert_eq!(said().carries, 1000);
         assert!(git.retries.borrow().last().unwrap().is_some(), "a job would be taken: the retry is asked for");
-        assert_eq!((counted.jobs.get(), counted.bytes.get()), (0, 0));
+        // No artifact is read or carried: a few bytes say why, nothing is
+        // queued or charged, and the status says what to do.
+        assert!(counted.jobs.get() == 1 && counted.bytes.get() < 1_000, "{}", counted.bytes.get());
+        assert_eq!(queue_len(), 0);
+        assert_eq!(crate::tenancy::balance(&owner), pr.ic_deploy + 1000 * pr.push_per_byte);
+        let st = get_status(repo).unwrap();
+        assert!(st.message.contains("the deploy job comes to") && st.message.contains("covers 1000") && st.message.contains("deploy_now"), "{}", st.message);
 
         // Both covered: the job is built, carried once and queued, and
         // its bytes are paid for. A ballot while it waits builds none.
         crate::tenancy::credit(&owner, 200_000 * pr.push_per_byte);
         let before = crate::tenancy::balance(&owner);
         ballot();
-        assert_eq!(counted.jobs.get(), 1);
+        assert_eq!(counted.jobs.get(), 2);
         assert_eq!(queue_len(), 1);
         let paid = before - crate::tenancy::balance(&owner);
         assert!(paid >= 100_000 * pr.push_per_byte && paid <= counted.bytes.get() as u64 * pr.push_per_byte, "{paid}");
         ballot();
         assert_eq!(said().moot, vec![hex.clone()]);
-        assert_eq!(counted.jobs.get(), 1, "a deploy of it is queued");
+        assert_eq!(counted.jobs.get(), 2, "a deploy of it is queued");
         assert_eq!(crate::tenancy::balance(&owner), before - paid);
         sides_off();
     }
