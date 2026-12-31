@@ -71,6 +71,12 @@ fn walk(get: impl Fn(&Oid) -> Option<StoredObject>, commit: &Oid, path: &str, wo
             }));
         }
         let body = stored.content_metered(work).map_err(Stop::Work)?;
+        // A tree on the path is in git's form, as every reader of a
+        // tree here takes it (`object::tree_entries`): what a deploy is
+        // built from is what the site, the diff and the listing read.
+        // The checker asks less (the looked-up name once), so this is
+        // asked before it.
+        ic_git_types::tree::check(&body).map_err(|e| format!("tree {}: a tree is not in git's form: {e}", hex::encode(next)))?;
         let entry = lookup(&body, name)?;
         proof.push(canonical(ObjectType::Tree, &body));
         next = entry.oid;
@@ -133,6 +139,19 @@ mod tests {
     use ic_git_types::proof::MAX_DEPTH;
 
     fn tree(entries: &[(&str, &str, &Oid)]) -> (Oid, Vec<u8>) {
+        // In git's order, as a tree is read (`object::tree_entries`).
+        let mut entries = entries.to_vec();
+        entries.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
+        let mut body = Vec::new();
+        for (mode, name, oid) in entries {
+            body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            body.extend_from_slice(oid.as_slice());
+        }
+        (store::put_object(ObjectType::Tree, &body), body)
+    }
+
+    /// A tree of `entries` in the order given: one git does not write.
+    fn tree_as_given(entries: &[(&str, &str, &Oid)]) -> (Oid, Vec<u8>) {
         let mut body = Vec::new();
         for (mode, name, oid) in entries {
             body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
@@ -255,6 +274,15 @@ mod tests {
         let proof = vec![canonical(ObjectType::Commit, &commit_body), canonical(ObjectType::Tree, &root_body)];
         for blob in [&b"a"[..], &b"b"[..]] {
             assert!(check(&id(&c), "x", blob, &proof).unwrap_err().contains("twice"));
+        }
+        // And none is made: the prover reads a tree on the path in git's
+        // form, as the site and the diff do, whatever name is asked for
+        // (the checker alone would pass a path beside the doubled name).
+        let (root, _) = tree_as_given(&[("100644", "x", &a), ("100644", "x", &b), ("100644", "y", &a)]);
+        let c = commit(&root);
+        for path in ["x", "y"] {
+            assert!(prove(&c, path).unwrap_err().contains("it names 'x' twice"), "{path}");
+            assert!(measure(store::get_object_stored, &c, path, &mut |_| Ok(())).unwrap().unwrap_err().contains("it names 'x' twice"), "{path}");
         }
     }
 

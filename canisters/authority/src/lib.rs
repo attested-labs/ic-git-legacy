@@ -650,8 +650,8 @@ async fn gas_refill_now() -> Result<refill::RefillReport, String> {
 }
 
 /// Credit the markup's surplus back to the balances it came from, in
-/// proportion to the markup each paid. Operators only. Returns what was
-/// credited, in the ledger's smallest unit.
+/// proportion to the markup each paid and has not had back. Operators
+/// only. Returns what was credited, in the ledger's smallest unit.
 #[ic_cdk::update(guard = "is_admin")]
 fn gas_credit_surplus() -> Result<candid::Nat, String> {
     gas::credit_surplus().map(candid::Nat::from)

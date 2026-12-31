@@ -94,9 +94,10 @@ thread_local! {
         StableBTreeMap::init(crate::memory::get(crate::memory::MEM_TOKEN_INDEX)),
     );
 
-    /// oid -> its pack type code, for the objects shown whole
-    /// (`shown_whole`): commits and tags since the marks began, trees
-    /// and blobs too since a push's walk stopped at them.
+    /// oid -> its mark, for the objects shown whole (`shown_whole`):
+    /// commits and tags since the marks began, trees and blobs too
+    /// since a push's walk stopped at them. A commit's, a blob's and a
+    /// tag's is its pack type code; a tree's is `TREE_IN_FORM`.
     static WHOLE: RefCell<StableBTreeMap<Oid, u8, Memory>> = RefCell::new(
         StableBTreeMap::init(crate::memory::get(crate::memory::MEM_WHOLE)),
     );
@@ -570,16 +571,56 @@ pub fn get_object(oid: &Oid) -> Option<Vec<u8>> {
 /// visited, once its pack is stored (pack::show_whole); and for what an
 /// upload's walk reads, a file as it is read and anything else once
 /// each object it names is marked (upload.rs `stage`).
+///
+/// A mark on a tree says one thing more: the tree is in git's form
+/// (`ic_git_types::tree::check`), and so is every tree under it, since
+/// each was read in that form by the walk that marked it
+/// (`pack::children`) or was marked already. A walk that stops at a
+/// marked directory therefore leaves nothing unasked, and the form is
+/// asked of a directory once, not at every push that keeps it. A mark on
+/// a commit or a tag says no such thing of its trees: the walk of the
+/// refs marks those and reads no tree (pack::history_in).
+///
+/// A tree's mark is `TREE_IN_FORM`, not its pack type code. The marks
+/// of 2026-12 before trees were held to the form used the type code for
+/// a tree too, for one the walk had followed as it was stored; no
+/// release carried them, so only a canister that ran main between the
+/// two (a local one) holds any. Such a mark is read as none, here: the
+/// tree is walked again by the next push that meets it, and marked anew
+/// if it passes.
 pub fn shown_whole(oid: &Oid) -> Option<ObjectType> {
-    WHOLE.with(|w| w.borrow().get(oid)).and_then(ObjectType::from_pack_code)
+    match WHOLE.with(|w| w.borrow().get(oid))? {
+        TREE_IN_FORM => Some(ObjectType::Tree),
+        code if code == ObjectType::Tree as u8 => None,
+        code => ObjectType::from_pack_code(code),
+    }
 }
+
+/// A tree's mark (`shown_whole`): no pack type code, so a tree marked
+/// before the form was asked is told from one marked since.
+pub const TREE_IN_FORM: u8 = 5;
 
 /// Mark `oid`, an object of this type that the store holds with
 /// everything it reaches, shown whole. The caller has shown that
 /// (`shown_whole`): a wrong mark is a ref on history the store does not
-/// hold, for good.
+/// hold, for good. Of a tree the caller has shown more, that it is in
+/// git's form and each tree under it is: it read the tree through
+/// `pack::children`, and each tree that one names is marked or was read
+/// so by the same walk. A wrong mark there is a tree with two readings
+/// that the next push's walk does not look at.
 pub fn show_whole(oid: &Oid, object_type: ObjectType) {
-    WHOLE.with(|w| w.borrow_mut().insert(*oid, object_type as u8));
+    let mark = match object_type {
+        ObjectType::Tree => TREE_IN_FORM,
+        other => other as u8,
+    };
+    WHOLE.with(|w| w.borrow_mut().insert(*oid, mark));
+}
+
+/// A mark as main made one of a tree before trees were held to git's
+/// form (tests): the tree's type code, for a tree nobody checked.
+#[cfg(test)]
+pub fn mark_as_before_the_form_for_tests(oid: &Oid) {
+    WHOLE.with(|w| w.borrow_mut().insert(*oid, ObjectType::Tree as u8));
 }
 
 /// Every mark (tests): for a check that each is of an object the store
@@ -956,6 +997,67 @@ pub fn restream_page(after: Option<&Oid>, budget: usize, more: &mut dyn FnMut() 
     out
 }
 
+/// A page of the look for stored trees that are not in git's form
+/// (`unformed_page`), oids in hex.
+#[derive(candid::CandidType, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Unformed {
+    /// How many objects the page went through.
+    pub checked: u64,
+    /// How many of them are trees.
+    pub trees: u64,
+    /// The trees not in git's form, each as `<oid>: <what is not>`; and
+    /// a tree that does not inflate, or is larger than an object may be,
+    /// named the same way.
+    pub unformed: Vec<String>,
+    /// The oid the next page starts after; none once the walk is done.
+    pub next: Option<String>,
+}
+
+/// One page of the look for stored trees that are not in git's form
+/// (`ic_git_types::tree::check`): paged as `restream_page` is, and it
+/// changes nothing. No push brings such a tree since 2026-12, and none
+/// is read as a directory by anything (`object::tree_entries`), so what
+/// a page names is only what was stored before: a tree no new commit may
+/// rest on, and under which a site serves nothing. An operator's look at
+/// what the store holds, before and after the release that asks; where
+/// one is named, the refs that reach it say whose it is.
+pub fn unformed_page(after: Option<&Oid>, budget: usize, more: &mut dyn FnMut() -> bool) -> Unformed {
+    let stated = |v: &Vec<u8>| v.get(1..5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
+    let values = OBJECTS.with(|o| page(&o.borrow(), from(after), budget, |_| true, |_, v| stated(v).max(1)));
+    let mut out = Unformed::default();
+    let mut last: Option<Oid> = None;
+    let mut stopped = false;
+    for (oid, value) in &values {
+        if last.is_some() && !more() {
+            stopped = true;
+            break;
+        }
+        last = Some(*oid);
+        out.checked += 1;
+        if value.first() != Some(&(ObjectType::Tree as u8)) {
+            continue;
+        }
+        out.trees += 1;
+        let len = stated(value);
+        let why = if len as u64 > crate::pack::MAX_OBJECT {
+            Some(format!("{len} bytes, more than an object may have: not read"))
+        } else {
+            match inflate_metered(&value[5..], len as u64, &mut unmetered) {
+                Ok((content, _)) if content.len() == len => ic_git_types::tree::check(&content).err(),
+                Ok((content, _)) => Some(format!("inflates to {} bytes, {len} stated", content.len())),
+                Err(e) => Some(format!("does not inflate: {e}")),
+            }
+        };
+        if let Some(why) = why {
+            out.unformed.push(format!("{}: {why}", oid_hex(oid)));
+        }
+    }
+    out.next = last
+        .filter(|l| stopped || OBJECTS.with(|o| o.borrow().range((Bound::Excluded(*l), Bound::Unbounded)).next().is_some()))
+        .map(|l| oid_hex(&l));
+    out
+}
+
 /// `value` with a stream deflated here at the fastest level, of the
 /// content the store reads in it: when that is the length it states and
 /// hashes to `oid` (`claimed`).
@@ -1132,6 +1234,53 @@ mod tests {
         assert!(second.next.is_some() && second.next != first.next);
         let again = restream_page(None, usize::MAX, &mut || true);
         assert_eq!((again.checked, again.restreamed.len(), again.unreadable.len(), again.next), (25, 0, 1, None));
+    }
+
+    /// The operator's look names each stored tree that is not in git's
+    /// form with what is not, across pages, and nothing else; it changes
+    /// nothing.
+    #[test]
+    fn the_look_for_unformed_trees_names_each_and_nothing_else() {
+        let blob = put_object(ObjectType::Blob, b"x");
+        let entry = |mode: &str, name: &str| [format!("{mode} {name}\0").as_bytes(), blob.as_slice()].concat();
+        let good = put_object(ObjectType::Tree, &[entry("100644", "a"), entry("40000", "b")].concat());
+        let empty = put_object(ObjectType::Tree, b"");
+        let twice = put_object(ObjectType::Tree, &[entry("100644", "a"), entry("100644", "a")].concat());
+        let padded = put_object(ObjectType::Tree, &entry("040000", "d"));
+        let cut = put_object(ObjectType::Tree, b"100644 a\0short");
+        for i in 0..20 {
+            put_object(ObjectType::Blob, format!("filler {i}").as_bytes());
+        }
+        put_object(ObjectType::Commit, format!("tree {}\n\nc\n", oid_hex(&twice)).as_bytes());
+        let mut walked = Unformed::default();
+        let (mut after, mut pages) = (None, 0);
+        loop {
+            let page = unformed_page(after.as_ref(), 40, &mut || true);
+            pages += 1;
+            walked.checked += page.checked;
+            walked.trees += page.trees;
+            walked.unformed.extend(page.unformed);
+            match page.next {
+                Some(next) => after = Some(parse_oid(&next).unwrap()),
+                None => break,
+            }
+        }
+        assert!(pages > 3, "{pages} pages");
+        assert_eq!((walked.checked, walked.trees), (27, 5));
+        let mut expected = vec![
+            format!("{}: it names 'a' twice", oid_hex(&twice)),
+            format!("{}: the mode of 'd' is \"040000\", which git does not write", oid_hex(&padded)),
+            format!("{}: a tree entry's id is cut short", oid_hex(&cut)),
+        ];
+        expected.sort();
+        assert_eq!(walked.unformed, expected);
+        assert!(!walked.unformed.iter().any(|u| u.starts_with(&oid_hex(&good)) || u.starts_with(&oid_hex(&empty))));
+        // Told to stop at once: one object, and where the next starts.
+        let first = unformed_page(None, usize::MAX, &mut || false);
+        assert_eq!(first.checked, 1);
+        assert!(first.next.is_some());
+        let whole = unformed_page(None, usize::MAX, &mut || true);
+        assert_eq!((whole.checked, whole.unformed.len(), whole.next), (27, 3, None));
     }
 
     /// A commit's parents are read off its first lines, the same as a

@@ -16,9 +16,10 @@ pub struct TreeEntry {
     pub oid: Oid,
 }
 
-/// Whether a tree entry's mode is a directory's, in either spelling.
+/// Whether a tree entry's mode is a directory's: the one spelling git
+/// writes, and the one a tree read here has (`tree_entries`).
 pub fn is_tree_mode(mode: &str) -> bool {
-    mode == "40000" || mode == "040000"
+    mode == "40000"
 }
 
 /// Whether a tree entry's mode is a submodule's (a gitlink): the entry
@@ -28,13 +29,44 @@ pub fn is_gitlink_mode(mode: &str) -> bool {
     mode == "160000"
 }
 
-/// A stored tree's entries, as they are. No push brings a tree that is not
-/// in git's form (`ic_git_types::tree::check`, asked at the pack read and
-/// the upload), so in one pushed since 2026-12 a name is there once and a
-/// directory's mode is `40000`; a tree stored before may still name one
-/// twice, and its readers differ on which entry they take (the first: the
-/// site, `oid_at_path`; the last: the diff).
+#[cfg(test)]
+thread_local! {
+    /// The trees held to git's form (`tree_entries`), for the tests.
+    static TREE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many trees `tree_entries` has held to git's form (tests).
+#[cfg(test)]
+pub fn tree_checks_for_tests() -> u64 {
+    TREE_CHECKS.with(|c| c.get())
+}
+
+/// A tree's entries, of a tree in git's form and of no other: each name
+/// once, in git's order, each mode one git writes
+/// (`ic_git_types::tree::check`). This is the one reading of a tree for
+/// everything that is served, listed, compared, proved or depended on
+/// from one: a path (`oid_at_path`), the site and its bundle, the API's
+/// listing, the diff (`tree_walk`), a deploy's proof (gitproof.rs) and
+/// the walk that says a pushed tip is whole (`pack::children`). So no
+/// two of them can take different entries of one tree: a tree with a
+/// second reading has none, to each.
+///
+/// The form is asked of the bytes a push or an upload brings as well
+/// (pack.rs, upload.rs), but that is not what a reader may rest on. The
+/// store is one for every repo and nothing leaves it, and a tree stored
+/// before 2026-12 was never asked: one with a name twice was one file to
+/// the diff (a map: the last of a name) and another to the site (a
+/// search: the first), and a commit pushed later can name it and bring no
+/// tree at all. So the form is asked here, of every tree at every
+/// reading. It is one pass over bytes already inflated, less than the
+/// entries cost to build.
+///
+/// Only a clone reads a tree otherwise (`tree_ids_as_stored`): it sends
+/// what the store holds and chooses between no entries.
 pub fn tree_entries(content: &[u8]) -> Result<Vec<TreeEntry>, String> {
+    #[cfg(test)]
+    TREE_CHECKS.with(|c| c.set(c.get() + 1));
+    ic_git_types::tree::check(content).map_err(|e| format!("a tree is not in git's form: {e}"))?;
     let mut out = Vec::new();
     let mut i = 0;
     while i < content.len() {
@@ -56,6 +88,28 @@ pub fn tree_entries(content: &[u8]) -> Result<Vec<TreeEntry>, String> {
             name: content[space + 1..nul].to_vec(),
             oid: Oid::try_from(sha).unwrap(),
         });
+        i = nul + 21;
+    }
+    Ok(out)
+}
+
+/// The objects a stored tree names, as it is stored: every entry's but a
+/// submodule's, a name twice and all. What a clone sends with a tree, and
+/// nothing else reads a tree so: a repo whose history holds a tree from
+/// before 2026-12 that is not in git's form is still cloned whole, old
+/// commits with new. No entry is chosen over another here, so there is
+/// no second reading to take: each id is sent, and git makes of the tree
+/// what it does. `Err` only for bytes that are no entries at all.
+pub fn tree_ids_as_stored(content: &[u8]) -> Result<Vec<Oid>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        let space = content[i..].iter().position(|&b| b == b' ').ok_or("malformed tree mode")? + i;
+        let nul = content[space..].iter().position(|&b| b == 0).ok_or("malformed tree entry")? + space;
+        let sha = content.get(nul + 1..nul + 21).ok_or("malformed tree sha")?;
+        if &content[i..space] != b"160000" {
+            out.push(Oid::try_from(sha).unwrap());
+        }
         i = nul + 21;
     }
     Ok(out)

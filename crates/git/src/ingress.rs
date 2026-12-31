@@ -33,6 +33,7 @@ pub const RULES: &[(&str, Rule)] = &[
     // canister, reads besides them.
     ("registry_publish_canister", Operator),
     ("restream_objects", Operator),
+    ("unformed_trees", Operator),
     ("freeze", Operator),
     ("unfreeze", Operator),
     ("set_importer", Operator),
