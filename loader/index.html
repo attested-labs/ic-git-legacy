@@ -6074,7 +6074,6 @@ function unverifiableSubresource(servedPath, body) {
   // only by hand.
   for (const k of ['canister', 'registry', 'rpc']) $(k).value = Verifier.DEFAULTS[k];
   $('repo').value = q.get('repo') || '';
-  for (const k of ['registry', 'rpc']) $(k).value = Verifier.DEFAULTS[k];
 
   // Run the checked bytes, not a second fetch: the page replaces this one.
   // Two changes, neither loosening a check: a <base> so its relative URLs

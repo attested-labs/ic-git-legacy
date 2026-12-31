@@ -15,9 +15,10 @@
 // refresh, and which sites are in use, so that the refresh reads those
 // again and no others). Until 2026-12 each worker kept its own copy of
 // all of it, a third of each file, held to the other by nothing, and the
-// copies had drifted: Firefox passed a name's `why` through to the page (summary)
-// and Chrome's copy did not; Chrome dropped what it kept of a domain's
-// sites when the domain changed hands (forgetSites) and Firefox kept it.
+// copies had drifted: Firefox passed a name's `why` through to the page
+// (summary) and Chrome's copy did not; Chrome dropped what it kept of a
+// domain's sites when the domain changed hands (forgetSites) and Firefox
+// kept it.
 //
 // What each worker adds is passed in (setup), as site-hosts.js is given
 // its own: how an origin's data and service workers are removed, how the

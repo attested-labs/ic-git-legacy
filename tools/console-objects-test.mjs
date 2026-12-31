@@ -125,6 +125,35 @@ await check('objects: bytes that do not hash to the id asked for are refused', a
   await assert.rejects(Objects.reader(lying(new Map([[c2, objects.get(c1)]])))(c2, 'commit'), e => e.refused);
 });
 
+await check('objects: commits and trees are kept up to a number, the one asked for longest ago going first; one dropped is read and checked again', async () => {
+  const counting = () => { const asked = []; return { asked, get: async oid => { asked.push(oid); return objects.get(oid); } }; };
+  const tree = git('rev-parse', c2 + '^{tree}').toString().trim();
+  // Within the number: each read once, however often it is asked for.
+  let c = counting(), read = Objects.reader(c.get);
+  for (let i = 0; i < 3; i++) { await read(c1, 'commit'); await read(c2, 'commit'); await read(tree, 'tree'); }
+  assert.deepEqual(c.asked, [c1, c2, tree]);
+  // Two kept: the third read drops the one asked for longest ago, which is
+  // c2, since c1 was asked for again after it.
+  c = counting(); read = Objects.reader(c.get, 2);
+  await read(c1, 'commit'); await read(c2, 'commit'); await read(c1, 'commit'); await read(tree, 'tree');
+  assert.deepEqual(c.asked, [c1, c2, tree]);
+  await read(c1, 'commit');
+  assert.deepEqual(c.asked, [c1, c2, tree], 'the one asked for last was dropped');
+  assert.equal((await read(c2, 'commit')).type, 'commit');
+  assert.deepEqual(c.asked, [c1, c2, tree, c2], 'the one dropped was not read again');
+  // Read again, it is checked again: a lie then is refused.
+  let lie = false;
+  read = Objects.reader(async oid => (lie && oid === c1 ? objects.get(c2) : objects.get(oid)), 1);
+  await read(c1, 'commit'); await read(c2, 'commit');
+  lie = true;
+  await assert.rejects(read(c1, 'commit'), e => e.refused === true);
+  // A blob is never kept.
+  c = counting(); read = Objects.reader(c.get);
+  const blob = blobOf(c2, 'README.md');
+  await read(blob, 'blob'); await read(blob, 'blob');
+  assert.deepEqual(c.asked, [blob, blob]);
+});
+
 await check('objects: a commit is read as git reads it', async () => {
   const read = Objects.reader(honest);
   const c = Objects.commit((await read(c2, 'commit')).body);

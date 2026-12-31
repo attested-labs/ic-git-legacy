@@ -17,7 +17,7 @@
   say), and the git canister sends this page no header of its own; in a
   frame the console signs nothing (FRAMED, below).
 -->
-<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-K0TursbwisR8qPxarldCMoY9NR9+0zsQ2R2+lH2SooA=' 'sha256-0+nZKGanct1Yd5ltSaWM4Zpk1PRMQDbNZMifzKd8Heo=' 'sha256-WH1cA3H/12mosc1G/nB9T8ORTMpLfHUFw88it2zKIEI=' 'sha256-Fw4bR7z28fk/hSR5DV4ARwlde+lkVrttwacnvA/qiVk=' 'sha256-RBwT6CfW14MRVkGYKu5leBfBPu6D2xyfFZaPZ1WHlfc=' 'sha256-Z8WLtY/mUOZ0AhtFFILE7K3ROhbcdgy3zTboB/ZuReY='; style-src 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-SAD5w5hge2Q7lGl7gSNtMcAMfTN1yeroY9Ed6um4H/I='; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-K0TursbwisR8qPxarldCMoY9NR9+0zsQ2R2+lH2SooA=' 'sha256-0+nZKGanct1Yd5ltSaWM4Zpk1PRMQDbNZMifzKd8Heo=' 'sha256-cX829B1fs+aK7RqPtHVrPBU4BRia2fMRS6YdI1Yb1SI=' 'sha256-Fw4bR7z28fk/hSR5DV4ARwlde+lkVrttwacnvA/qiVk=' 'sha256-RBwT6CfW14MRVkGYKu5leBfBPu6D2xyfFZaPZ1WHlfc=' 'sha256-Z8WLtY/mUOZ0AhtFFILE7K3ROhbcdgy3zTboB/ZuReY='; style-src 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-SAD5w5hge2Q7lGl7gSNtMcAMfTN1yeroY9Ed6um4H/I='; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ic-git</title>
 <!--
@@ -746,14 +746,23 @@ const Objects = (() => {
   // A reader of checked objects over `get`, which answers an id with
   // bytes (or null) and is believed in nothing: read(oid, type) gives the
   // object's content, or throws. Commits and trees are kept, since one
-  // page asks for the same ones again; blobs are not.
-  function reader(get) {
+  // page asks for the same ones again; blobs are not. Up to `max` of them:
+  // past that the one asked for longest ago goes, and is read and checked
+  // again if it is asked for again. (Until 2026-12 every one read was
+  // kept until the page closed, however many views it went through.)
+  const KEPT_OBJECTS = 512;
+  function reader(get, max = KEPT_OBJECTS) {
     const kept = new Map();
     return async (oid, type) => {
       let reading = kept.get(oid);
-      if (!reading) {
+      if (reading) { kept.delete(oid); kept.set(oid, reading); }
+      else {
         reading = (async () => check(oid, isOid(oid) ? await get(oid) : null))();
-        if (type !== 'blob') { kept.set(oid, reading); reading.catch(() => kept.delete(oid)); }
+        if (type !== 'blob') {
+          kept.set(oid, reading);
+          reading.catch(() => { if (kept.get(oid) === reading) kept.delete(oid); });
+          if (kept.size > max) kept.delete(kept.keys().next().value);
+        }
       }
       const o = await reading;
       if (o.type !== type) throw refuse(oid + ' is a ' + o.type + ', not a ' + type);
