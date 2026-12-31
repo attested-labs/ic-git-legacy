@@ -69,8 +69,10 @@ const SiteHosts = (() => {
     } catch (_) { return null; }
   }
 
-  // The site hosts known: id -> { repo, since, cleared }. `cleared`: its
-  // origin's storage from before it was covered has been removed (cover).
+  // The site hosts known: id -> { repo, since, cleared, readAt }.
+  // `cleared`: its origin's storage from before it was covered has been
+  // removed (cover). `readAt`: when its controllers were last asked for
+  // again (reread).
   const known = new Map();
   let isLoaded = false;
   const ready = api.storage.local.get('siteHosts').then(r => {
@@ -229,21 +231,44 @@ const SiteHosts = (() => {
     return run;
   }
 
-  // Read the known hosts again (the refresh alarm): one whose certified
-  // state shows it is no longer the git canister's (deleted, its site's
-  // host turned off) is forgotten. One that serves no commit, runs another
-  // module than the recorded one, or could not be read, stays covered: its
-  // page is checked at every visit (verify with siteHost, which makes the
-  // same reads) and is stopped while any of them fails, where a host
-  // forgotten would load as any page does.
-  async function reread() {
+  // Ask who controls the known hosts again (the refresh alarm): one whose
+  // certified state shows it is no longer the git canister's (deleted, its
+  // site's host turned off) is forgotten. One that serves no commit, runs
+  // another module than the recorded one, or could not be read, stays
+  // covered: its page is checked at every visit (verify with siteHost,
+  // which reads its state, the module record and its certified answer)
+  // and is stopped while any of them fails, where a host forgotten would
+  // load as any page does.
+  //
+  // This is housekeeping, and costs what it must and no more. Only the
+  // controllers decide it, so only the canister's certified state is read
+  // (one request; until 2026-12 the whole of readSiteHost, seven, of
+  // which the rest was thrown away). A host is asked about once a day
+  // (REREAD_MS), counted from when it was learned or last asked, and at
+  // most REREAD_MAX hosts a run, the ones asked longest ago first: the
+  // list only grows -- forgetting a host for want of visits would uncover
+  // its origin -- and until 2026-12 every host ever seen was read in full
+  // every ten minutes for as long as the browser ran, which also told the
+  // IC's API and both registry endpoints, each time, every site host this
+  // browser had been to. A host that could not be read is asked about
+  // again in a day, like any other. A certificate that is stale forgets
+  // nothing: an old one, replayed, is the IC's word about another moment.
+  const REREAD_MS = 24 * 60 * 60_000, REREAD_MAX = 8;
+  async function reread(now = Date.now()) {
     await ready;
+    const last = h => h.readAt || h.since || 0;
+    const due = [...known.entries()].filter(([, h]) => now - last(h) >= REREAD_MS).sort((a, b) => last(a[1]) - last(b[1])).slice(0, REREAD_MAX);
+    if (!due.length) return;
     let gone = false;
-    for (const id of [...known.keys()]) {
-      const r = await Verifier.readSiteHost(id, config.options()).catch(() => null);
-      if (r && r.controllers && !(r.controllers.length === 1 && r.controllers[0] === Verifier.DEFAULTS.git)) { known.delete(id); gone = true; }
+    for (const [id, h] of due) {
+      const st = await Verifier.readCanisterState(id, config.options()).catch(() => null);
+      if (known.get(id) !== h) continue; // forgotten or learned again meanwhile
+      if (st && st.certified && !st.stale && !(st.controllers.length === 1 && st.controllers[0] === Verifier.DEFAULTS.git)) { known.delete(id); gone = true; }
+      // In place: cover() knows an entry it is clearing by the object.
+      else h.readAt = now;
     }
-    if (gone) { await save(); await cover(); }
+    await save();
+    if (gone) await cover();
   }
 
   // --- the site hosts of the pinned domains' repos ---
@@ -342,6 +367,6 @@ const SiteHosts = (() => {
     return run;
   }
 
-  return { ready: Promise.all([ready, hostsReady, namesReady]).then(() => {}), loaded, known, idOf, origin, domain, covers, at, pagePath, claims, setup, cover, learn, reread, rules, hostFor, resolve,
+  return { ready: Promise.all([ready, hostsReady, namesReady]).then(() => {}), loaded, known, idOf, origin, domain, covers, at, pagePath, claims, setup, cover, learn, reread, REREAD_MS, REREAD_MAX, rules, hostFor, resolve,
     zoneName, named, names, whyNot, name };
 })();

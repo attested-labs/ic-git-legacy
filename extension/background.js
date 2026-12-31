@@ -105,7 +105,7 @@ SiteHosts.setup({
 // From shared.js, as Firefox's worker has them.
 const { HOSTS, isSiteHost, own, PINNED_DOMAINS, DOMAINS, hostOfDomain, REFRESH_MINUTES, SITE_SANDBOX, sandboxed, twoRpcs,
   exclusive, load, save, PAGES, siteUrl, keyOf, siteOf, allowedKey, allowed, summary, shown, looks, answeredByWorker, checked,
-  nameAt, resolveRepo, settled } = Shared;
+  visited, nameAt, resolveRepo, settled } = Shared;
 const domainsOf = (host, repo) => DOMAINS().filter(d => d.repo === repo && hostOfDomain(d) === host).map(d => d.domain);
 // The domain a URL is at, pinned or learned, or undefined.
 const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS().find(d => o === 'https://' + d.domain); } catch (_) { return undefined; } };
@@ -113,11 +113,12 @@ const domainAt = href => { try { const o = new URL(href).origin; return DOMAINS(
 // every page kept for the sites it was and is goes, with its rules (two
 // pinned policies at one address would each refuse the other's scripts,
 // and a page kept from before the domain was the site's has no rule
-// there), to be checked again at the next visit.
-const forgetSites = repos => exclusive(async () => {
+// there), to be checked again at the next visit. With `host`, the sites
+// of these repos on that host alone (the refresh, for a site not in use).
+const forgetSites = (repos, host) => exclusive(async () => {
   const sites = await load();
   for (const [key, s] of Object.entries(sites)) {
-    if (!repos.includes(s.repo)) continue;
+    if (!repos.includes(s.repo) || (host && s.host !== host)) continue;
     if (s.ruleId) await unpin(s.ruleId);
     delete sites[key];
   }
@@ -467,6 +468,8 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     return { status: 'uncovered', ...(z && !SiteHosts.named(z) ? { site: { why: SiteHosts.whyNot(z) } } : {}) };
   }
   const { host, repo, path } = at, key = keyOf(host, repo, path);
+  // A page of the site is loading: the site is in use (Shared.inUse).
+  visited(host, repo);
   // What the tab may hear of the site: at a pinned domain or a site host,
   // never "open anyway", which would run there what no record attests.
   const sum = site => summary(site, own(at));

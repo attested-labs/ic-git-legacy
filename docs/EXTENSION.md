@@ -135,7 +135,8 @@ removed the first time it is learned.
   a zone the no-script policy, and Firefox holds it. The stop page says
   what the lookup found ("no site holds it", or the check that failed).
 - **How long an answer is kept.** Ten minutes for a name that is a
-  site's, then asked again behind the next visit and at each refresh;
+  site's, then asked again behind the next visit, and at each refresh
+  while its site is in use ("Both");
   thirty seconds for one that is not, so a name just given to a site is
   found at the next reload. An answer that could not be had (the git
   canister not reached) leaves what was known. At most 64 names are
@@ -228,9 +229,19 @@ site hosts are not pinned: each extension learns them, from 0.5.0
   no record, or no certified answer) keeps running
   nothing, with a "!" badge. A canister another controller holds is not
   read again for an hour; any other is read at the next page.
-- **Gone.** The ten-minute refresh reads the known ones again. It
+- **Gone.** The refresh asks who controls the known ones again: each
+  once a day, counted from when it was learned or last asked, eight a
+  run at most, the ones asked longest ago first, by one certified read
+  of the canister's state (`readCanisterState`). Until 2026-12 it read
+  every known host in full (`readSiteHost`, seven requests) every ten
+  minutes, for as long as the browser ran, and used only the
+  controllers; the list of known hosts only grows, since a host
+  forgotten for want of visits would be uncovered, so that cost grew
+  with every site host ever visited, and told the IC's API and both
+  registry endpoints the whole list each time. It
   forgets one the git canister no longer controls alone (the host was
-  deleted, or its site's host turned off). One the git canister still
+  deleted, or its site's host turned off), by a certificate that is not
+  stale. One the git canister still
   controls that no longer runs the recorded module stays covered: its
   page is checked at every visit by the same three checks, and is
   stopped while any fails, where a host forgotten would load as any
@@ -316,8 +327,8 @@ is:
   Firefox holds it. After that the page is kept as the entrypoint is,
   shown at once and checked again behind (Chrome), up to sixteen pages
   a site, the one checked longest ago going first. The ten-minute
-  refresh reads only entrypoints again; a kept page is checked again
-  when a tab next loads it.
+  refresh reads only entrypoints again, of the sites in use ("Both"); a
+  kept page is checked again when a tab next loads it.
 - **A page that moves its own address** (`history.pushState`, as an
   app's router does on every link) loads nothing: the page running is
   still the checked one, and at an origin of the site's own every
@@ -352,8 +363,9 @@ nothing there. So the page at the domain is checked where it is served:
   the same repo. A node that names no host, or another site's, sends
   the check to the git canister's own serving of the site, which is
   checked as ever.
-- The answer is kept across restarts and asked again every ten minutes,
-  at "Check again", and whenever it is older than that at a visit. When
+- The answer is kept across restarts and asked again every ten minutes
+  while the domain's site is in use ("Both"), at "Check again", and
+  whenever it is older than that at a visit. When
   it changes, Chrome forgets every page kept for the repo, and its
   rules: one left at the domain by the host it was at before, and a
   page checked at the site host's own address before the domain was its,
@@ -558,9 +570,9 @@ Two edges. A page run through the loader (`/site/ic-git-loader/`) under
 an extension calls as the loader's site, whose own list has no app
 canister, so its backend's calls are blocked: open a site directly under
 the extensions; the loader is for a browser without them. And a site's
-backend list is refreshed with the site, every ten minutes: an app
-canister created since is blocked until then, or until the next visit
-after a page change.
+backend list is refreshed with the site, every ten minutes while it is
+in use: an app canister created since is blocked until then, or until
+the next visit after a page change.
 
 What this cannot see: a call the page asks the wallet to make. OISY sends
 it from its own window, which neither extension observes; OISY's consent
@@ -650,6 +662,28 @@ decoded as other text.
   pinned domain changed hands. Both now do both.
 - Verified state is refreshed every ten minutes and rechecked on each
   visit; a failure is never reused -- the next visit checks again.
+- The refresh keeps current the sites in use, and no others. A site is
+  in use while a tab is at one of its pages (on a host under
+  `/site/<repo>/`, anywhere at its site host or at a domain it is served
+  at), or a page of it loaded in the last thirty minutes
+  (`Shared.inUse`; each worker marks a site as a page of it loads, in
+  `storage.session`). For each, every ten minutes: its entrypoint is
+  checked in full, and where its pinned domain or its name under a zone
+  is served is asked again. What is kept of any other site is dropped
+  at the refresh (in Chrome with its pinned rules), so its next visit is
+  a first visit: checked in full before anything of it is shown as
+  checked. Until 2026-12 every site kept was checked in full every ten
+  minutes until the browser closed, and every pinned domain and learned
+  name asked about, whether or not a tab would show any of them again.
+- How old a result a page may be shown on is unchanged, and no page is
+  shown on an older one for the refresh doing less. Chrome: a kept page
+  is shown at once and checked behind -- its bytes fetched again and
+  compared when its full check is under ten minutes old, checked in
+  full when it is older -- and any difference loads the tab again.
+  Firefox: a kept result over ten minutes old is not used; the page is
+  held and checked in full. While a site is in use the refresh keeps
+  its entrypoint's full check under ten minutes old, as it did for
+  every site; once it is not, nothing is kept of it to be old.
 - One check of a page reads a thing once. The core's `verify` and
   `checkBackends` are given one set of reads between them (`reads`, core
   1.9.0; `Shared.checked` makes it and drops it with the check): the

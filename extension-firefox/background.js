@@ -88,7 +88,7 @@ SiteHosts.setup({
 // entryUrl here (Shared.siteUrl).
 const { HOSTS, own, originOf, PINNED_DOMAINS, DOMAINS, REFRESH_MINUTES, SITE_SANDBOX, sandboxed, twoRpcs,
   exclusive, load, PAGES, siteUrl: entryUrl, keyOf, siteOf, allowedKey, allowed, summary, shown, looks, answeredByWorker, checked,
-  nameAt, resolveRepo, settled } = Shared;
+  visited, nameAt, resolveRepo, settled } = Shared;
 const ZONES = Verifier.DEFAULTS.zones;
 const domainOrigin = d => 'https://' + d.domain;
 // Every origin a site's page can be at, a zone's names as one pattern:
@@ -219,9 +219,11 @@ const entriesOf = (sites, host, repo) => Object.values(sites).filter(s => s.host
 // held for a page here -- no rule, as in Chrome -- so this is all of it.
 // Until 2026-12 this worker kept them: a page checked where the domain's
 // site was served before stayed, read again by nothing but the refresh.
-const forgetSites = repos => exclusive(async () => {
+// With `host`, the sites of these repos on that host alone (the refresh,
+// for a site not in use).
+const forgetSites = (repos, host) => exclusive(async () => {
   const sites = await load();
-  const gone = Object.keys(sites).filter(k => repos.includes(sites[k].repo));
+  const gone = Object.keys(sites).filter(k => repos.includes(sites[k].repo) && (!host || sites[k].host === host));
   if (!gone.length) return;
   for (const k of gone) delete sites[k];
   await browser.storage.session.set({ sites });
@@ -421,6 +423,8 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
   let policy = BLOCK;
   if (at !== null) {
     const { host, repo, path } = at;
+    // A page of the site is loading: the site is in use (Shared.inUse).
+    visited(host, repo);
     if (!own(at) && await allowed(d.tabId, keyOf(host, repo))) {
       // Run as the canister serves it: sandboxed, and nothing more. Not the
       // response's own header, which a raw host does not certify.

@@ -99,8 +99,9 @@ match, and let a verified page call only the canisters judged for it.
 - `storage`: to remember, for the browser session, which sites verified,
   with which policy, and which canisters each may call, so a verified page
   needs no second check.
-- `alarms`: to re-check verified sites every ten minutes, so a new record
-  takes effect without waiting for a visit.
+- `alarms`: to re-check the verified sites in use (a tab at one, or a
+  page of one loaded in the last half hour) every ten minutes, so a new
+  record takes effect without waiting for a visit.
 - `browsingData` (new in 0.4.0): to remove the service workers, and their
   caches, that a page at `ic-git.com` registered before the extension
   covered it. A worker there would answer the page's requests itself,

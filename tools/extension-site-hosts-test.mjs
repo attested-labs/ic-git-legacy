@@ -22,7 +22,9 @@
 //     one that could not be read is, as is one the git canister controls
 //     that runs another module than the recorded one; and reading the
 //     known ones again forgets one the git canister no longer controls
-//     alone, and keeps covered one whose module is not the recorded one;
+//     alone, and keeps covered one whose module is not the recorded one,
+//     at the cost of one certified read a host, each host once a day and
+//     no more than eight a run, the ones asked longest ago first;
 //   - each worker's own reading of a URL: Chrome's siteOf and Firefox's
 //     siteOf, held, claims and domainAt;
 //   - the manifests: the permissions, and the shared file loaded first.
@@ -104,12 +106,15 @@ function browserApi(store = {}) {
   };
 }
 // site-hosts.js, fresh, over `api`, with readSiteHost answering `answer(id)`.
-function siteHosts(api, answer = () => { throw new Error('no read'); }) {
-  const reads = [], given = [];
-  const V = { ...Verifier, readSiteHost: async (id, options) => { reads.push(id); given.push(options); return answer(id); } };
+// `state(id)`: what readCanisterState answers (reread); `states` and
+// `stateGiven` record those reads as `reads` and `given` do learn's.
+function siteHosts(api, answer = () => { throw new Error('no read'); }, state = () => { throw new Error('no state read'); }) {
+  const reads = [], given = [], states = [], stateGiven = [];
+  const V = { ...Verifier, readSiteHost: async (id, options) => { reads.push(id); given.push(options); return answer(id); },
+    readCanisterState: async (id, options) => { states.push(id); stateGiven.push(options); return state(id); } };
   api.tabs.open = api.open;
   const S = new Function('Verifier', 'chrome', 'browser', read('extension/site-hosts.js') + '\nreturn SiteHosts;')(V, api, undefined);
-  return { S, reads, given };
+  return { S, reads, given, states, stateGiven };
 }
 const hostAnswer = repo => () => ({ siteHost: true, repo, commit: 'c'.repeat(40), controllers: [Verifier.DEFAULTS.git], checks: [] });
 
@@ -388,27 +393,65 @@ await step('a canister that is not one is not read again for an hour; one that c
 });
 
 await step('reading the known hosts again forgets one the git canister no longer controls alone, and keeps one that could not be read or whose module is not the recorded one', async () => {
-  const third = 'qoctq-giaaa-aaaaa-aaaea-cai';
-  const store = { siteHosts: { [ID]: { repo: 'web', since: 1, cleared: true }, [OTHER]: { repo: 'app', since: 1, cleared: true }, [third]: { repo: 'x', since: 1, cleared: true } } };
+  const third = 'qoctq-giaaa-aaaaa-aaaea-cai', fourth = 'renrk-eyaaa-aaaaa-aaada-cai';
+  const store = { siteHosts: { [ID]: { repo: 'web', since: 1, cleared: true }, [OTHER]: { repo: 'app', since: 1, cleared: true }, [third]: { repo: 'x', since: 1, cleared: true }, [fourth]: { repo: 'y', since: 1, cleared: true } } };
   const api = browserApi(store);
-  const { S, given } = siteHosts(api, id => {
-    if (id === ID) return { siteHost: false, controllers: [], checks: [] };
-    // Still the git canister's, but not running the recorded module: a
-    // release under way, or a canister an earlier package took on the two
-    // other checks alone. Covered still, so its page is checked, and
-    // stopped, at every visit.
-    if (id === third) return { siteHost: false, controllers: [Verifier.DEFAULTS.git], checks: [{ id: 'H0', ok: false }] };
+  const certified = controllers => ({ certified: true, stale: false, controllers, moduleHash: 'ee'.repeat(32), checks: [] });
+  const { S, reads, states, stateGiven } = siteHosts(api, undefined, id => {
+    // Deleted: nobody controls it.
+    if (id === ID) return certified([]);
+    // Still the git canister's, whatever module it runs: a release under
+    // way, or a canister an earlier package took on the two other checks
+    // alone. Covered still, so its page is checked, and stopped, at every
+    // visit.
+    if (id === third) return certified([Verifier.DEFAULTS.git]);
+    // Another's by a certificate that is stale: an old one says nothing
+    // of now, and forgets nothing.
+    if (id === fourth) return { ...certified([ID]), stale: true };
     throw new Error('the gateway did not answer');
   });
   const OPTIONS = { providerOnly: true };
   S.setup({ options: () => OPTIONS });
   await S.reread();
-  assert.ok(given.length === 3 && given.every(o => o === OPTIONS), 'read without the worker\'s registry options');
+  assert.deepEqual(reads, [], 'the whole of readSiteHost was read for what the controllers alone decide');
+  assert.ok(states.length === 4 && stateGiven.every(o => o === OPTIONS), 'read without the worker\'s options');
   assert.ok(!S.covers('https://' + ID + '.icp0.io/'), 'a deleted host is still covered');
   assert.ok(S.covers('https://' + OTHER + '.icp0.io/'), 'an unreadable host was forgotten');
-  assert.ok(S.covers('https://' + third + '.icp0.io/'), 'a host whose module is not the recorded one was forgotten: its pages would load as any page does');
-  assert.deepEqual(Object.keys(store.siteHosts).sort(), [OTHER, third].sort());
+  assert.ok(S.covers('https://' + third + '.icp0.io/'), 'a host the git canister still controls was forgotten: its pages would load as any page does');
+  assert.ok(S.covers('https://' + fourth + '.icp0.io/'), 'a stale certificate forgot a host');
+  assert.deepEqual(Object.keys(store.siteHosts).sort(), [OTHER, third, fourth].sort());
   assert.ok(api.dynamic.length > 0 && api.dynamic.every(r => !JSON.stringify(r).includes(ID)), 'its rules are still there');
+  // That its storage was removed once stays said, so it is not removed again.
+  assert.ok(Object.values(store.siteHosts).every(h => h.cleared === true && h.readAt > 0), JSON.stringify(store.siteHosts));
+});
+
+await step('the known hosts are asked about once a day each and eight a run, the ones asked longest ago first, however many are known', async () => {
+  // Forty hosts, learned at different times, the last three within the day.
+  const DAY = 24 * 60 * 60_000, NOW = 100 * DAY;
+  const ids = Array.from({ length: 40 }, (_, i) => Verifier.DEFAULTS.git.replace(/^...../, 'h' + String(i).padStart(2, '0') + 'aa'));
+  const store = { siteHosts: Object.fromEntries(ids.map((id, i) => [id, { repo: 'r' + i, since: i >= 37 ? NOW - 1000 : NOW - (50 - i) * DAY, cleared: true }])) };
+  const api = browserApi(store);
+  const { S, reads, states } = siteHosts(api, undefined, () => ({ certified: true, stale: false, controllers: [Verifier.DEFAULTS.git], checks: [] }));
+  assert.deepEqual([S.REREAD_MS, S.REREAD_MAX], [DAY, 8]);
+  await S.reread(NOW);
+  assert.deepEqual(states, ids.slice(0, 8), 'the first run reads eight, the ones asked longest ago');
+  // The refresh comes every ten minutes: each run takes the next eight,
+  // until every host due has been asked, and then none.
+  for (let run = 1; run < 8; run++) await S.reread(NOW + run * 600_000);
+  assert.deepEqual(states, ids.slice(0, 37), 'each host due was asked once, and none learned within the day');
+  assert.equal(new Set(states).size, states.length);
+  await S.reread(NOW + 9 * 600_000);
+  await S.reread(NOW + DAY - 2000);
+  assert.equal(states.length, 37, 'a host was asked about twice within a day');
+  // A day on, the first are due again, and the three learned yesterday.
+  await S.reread(NOW + DAY + 1);
+  assert.deepEqual(states.slice(37), [...ids.slice(37), ...ids.slice(0, 5)], 'a day later, the ones asked longest ago again');
+  assert.deepEqual(reads, []);
+  assert.equal(Object.keys(store.siteHosts).length, 40, 'a host was forgotten for want of visits: its origin would be uncovered');
+  // What is asked survives a worker started again.
+  const again = siteHosts(api, undefined, () => ({ certified: true, stale: false, controllers: [Verifier.DEFAULTS.git], checks: [] }));
+  await again.S.reread(NOW + DAY + 2);
+  assert.deepEqual(again.states, ids.slice(5, 8), 'a worker started again asks about hosts already asked, or not about the three still due');
 });
 
 // Each worker's definitions, after site-hosts.js and shared.js, knowing ID
