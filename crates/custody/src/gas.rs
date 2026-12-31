@@ -481,18 +481,27 @@ impl Book {
     }
 
     /// Credit the markup's surplus on `ledger` back to the balances it came
-    /// from, in proportion to the markup each has paid. An entry in the
-    /// book: no ledger transfer, no fee. Returns what was credited. The
-    /// canister asks first whether every cost the markup pays for is booked.
-    /// Every balance is read before any is written, so one that cannot be
-    /// read credits none.
+    /// from, in proportion to the markup each has paid and not had back
+    /// (`markup - credited`), and to none more than that. By all the markup
+    /// ever paid (until 2026-12) a balance already made whole was credited
+    /// again out of what later payers paid. One credited more than it paid
+    /// under that rule keeps it and gets nothing until it has paid more.
+    /// Shares round down and what is left over stays in the surplus. An
+    /// entry in the book: no ledger transfer, no fee. Returns what was
+    /// credited. The canister asks first whether every cost the markup pays
+    /// for is booked. Every balance is read before any is written, so one
+    /// that cannot be read credits none.
     pub fn credit_surplus(&self, ledger: &Principal) -> Result<u128, String> {
         let mut t = self.totals(ledger)?;
         let surplus = t.surplus();
         let accounts = self.accounts(ledger)?;
-        let shares = pro_rata(surplus, &accounts.iter().map(|(_, a)| a.markup).collect::<Vec<_>>());
+        let unreturned: Vec<u128> = accounts.iter().map(|(_, a)| a.markup.saturating_sub(a.credited)).collect();
+        let shares = pro_rata(surplus, &unreturned);
         let mut given = 0u128;
-        for ((who, mut a), share) in accounts.into_iter().zip(shares) {
+        for (((who, mut a), share), most) in accounts.into_iter().zip(shares).zip(unreturned) {
+            // The shares are within what each is still out while the totals
+            // are the sum of the balances; the bound holds if they are not.
+            let share = share.min(most);
             if share > 0 {
                 a.available = a.available.saturating_add(share);
                 a.credited = a.credited.saturating_add(share);
@@ -642,15 +651,179 @@ mod tests {
         let l = p(8);
         BOOK.credit(&l, &p(9), 1_000).unwrap();
         BOOK.credit(&l, &p(10), 1_000).unwrap();
-        for (who, markup) in [(p(9), 10), (p(10), 30)] {
-            let mut a = BOOK.account(&l, &who).unwrap();
-            a.markup = markup;
-            BOOK.save(&l, &who, &a);
-        }
-        BOOK.save_totals(&l, &GasTotals { spent: 0, markup: 40, refill_costs: 0, credited: 0 });
+        pay(&l, &p(9), 10);
+        pay(&l, &p(10), 30);
         assert_eq!(BOOK.credit_surplus(&l).unwrap(), 40);
         assert_eq!((BOOK.account(&l, &p(9)).unwrap().available, BOOK.account(&l, &p(10)).unwrap().available), (1_010, 1_030));
         assert_eq!(BOOK.credit_surplus(&l).unwrap(), 0, "credited once");
+    }
+
+    /// Book `markup` as paid by `who` on `l`, as a settled charge does.
+    fn pay(l: &Principal, who: &Principal, markup: u128) {
+        let mut a = BOOK.account(l, who).unwrap();
+        a.markup += markup;
+        BOOK.save(l, who, &a);
+        let mut t = BOOK.totals(l).unwrap();
+        t.markup += markup;
+        BOOK.save_totals(l, &t);
+    }
+
+    /// What `who` has had back out of the surplus on `l`.
+    fn back(l: &Principal, who: &Principal) -> u128 {
+        BOOK.account(l, who).unwrap().credited
+    }
+
+    /// A payer already credited what it paid has no share of what others
+    /// pay later: by lifetime markup (until 2026-12) the second credit here
+    /// gave X 50 of Y's 100.
+    #[test]
+    fn a_surplus_goes_to_who_paid_it_and_not_again_to_who_had_it_back() {
+        let (l, x, y, z) = (p(40), p(41), p(42), p(43));
+        pay(&l, &x, 100);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(100));
+        pay(&l, &y, 100);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(100));
+        assert_eq!((back(&l, &x), back(&l, &y)), (100, 100), "X is not paid again, Y is not short");
+        assert_eq!(BOOK.account(&l, &y).unwrap().available, 100);
+        // A third: X pays again, Z for the first time, Y nothing.
+        pay(&l, &x, 30);
+        pay(&l, &z, 60);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(90));
+        assert_eq!((back(&l, &x), back(&l, &y), back(&l, &z)), (130, 100, 60));
+        assert_eq!(BOOK.credit_surplus(&l), Ok(0), "all returned, none to share");
+        assert_eq!(BOOK.totals(&l).unwrap(), GasTotals { spent: 0, markup: 290, refill_costs: 0, credited: 290 });
+    }
+
+    /// What refills cost is borne in proportion to what each is still out,
+    /// and a later surplus goes by what each is then out.
+    #[test]
+    fn a_refill_cost_is_shared_by_what_each_is_still_out() {
+        let (l, x, y) = (p(44), p(45), p(46));
+        pay(&l, &x, 100);
+        pay(&l, &y, 300);
+        let mut t = BOOK.totals(&l).unwrap();
+        t.refill_costs = 200;
+        BOOK.save_totals(&l, &t);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(200));
+        assert_eq!((back(&l, &x), back(&l, &y)), (50, 150));
+        // X pays 50 more: out 100 against Y's 150, of a surplus of 50.
+        pay(&l, &x, 50);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(50));
+        assert_eq!((back(&l, &x), back(&l, &y)), (70, 180));
+    }
+
+    /// Shares round down; what that leaves stays in the surplus for the
+    /// next credit, and is in no balance meanwhile.
+    #[test]
+    fn what_rounding_leaves_of_a_surplus_stays_in_it() {
+        let (l, who) = (p(47), [p(48), p(49), p(50)]);
+        for w in &who {
+            pay(&l, w, 5);
+        }
+        let mut t = BOOK.totals(&l).unwrap();
+        t.refill_costs = 5;
+        BOOK.save_totals(&l, &t);
+        assert_eq!(BOOK.totals(&l).unwrap().surplus(), 10);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(9), "3 each of 10");
+        assert_eq!(who.iter().map(|w| BOOK.account(&l, w).unwrap().available).collect::<Vec<_>>(), vec![3, 3, 3]);
+        assert_eq!(BOOK.totals(&l).unwrap().surplus(), 1);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(0), "1 among three is none each");
+        assert_eq!(BOOK.totals(&l).unwrap().surplus(), 1, "kept");
+        // The first pays 2 more: a surplus of 3 among 4, 2 and 2 still out.
+        pay(&l, &who[0], 2);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(1));
+        assert_eq!(who.iter().map(|w| BOOK.account(&l, w).unwrap().available).collect::<Vec<_>>(), vec![4, 3, 3]);
+        assert_eq!(BOOK.totals(&l).unwrap().surplus(), 2, "never in a balance, never lost");
+    }
+
+    /// A book as the rule before 2026-12 left it: X paid 100 and has had
+    /// 150 back, 50 of it Y's. Nothing is taken from X; it has no share
+    /// until what it has paid passes what it has had, and then only of the
+    /// part past it. Y's 50 are gone with the totals as they are: the
+    /// surplus is what was collected less what was credited, to whomever.
+    #[test]
+    fn a_balance_credited_more_than_it_paid_under_the_old_rule_waits() {
+        let (l, x, y) = (p(51), p(52), p(53));
+        let stored = |who: &Principal, markup: u128, credited: u128| {
+            let key = format!("gas:account:{}:{}", l.to_text(), who.to_text());
+            let json = format!(r#"{{"available":{credited},"deposited":0,"withdrawn":0,"created_ns":1,"reserved":0,"spent":0,"markup":{markup},"credited":{credited}}}"#);
+            TestHost.set(&key, json.into_bytes());
+        };
+        stored(&x, 100, 150);
+        stored(&y, 100, 50);
+        BOOK.save_totals(&l, &GasTotals { spent: 0, markup: 200, refill_costs: 0, credited: 200 });
+        assert_eq!(BOOK.credit_surplus(&l), Ok(0), "nothing to share, and no underflow");
+        pay(&l, &x, 20);
+        pay(&l, &y, 20);
+        // X is out nothing (120 paid, 150 had), Y 70, of a surplus of 40.
+        assert_eq!(BOOK.credit_surplus(&l), Ok(40));
+        assert_eq!((back(&l, &x), back(&l, &y)), (150, 90), "all of it to Y");
+        pay(&l, &x, 40);
+        // X is out 10 (160 paid, 150 had), Y 30, of a surplus of 40.
+        assert_eq!(BOOK.credit_surplus(&l), Ok(40));
+        assert_eq!((back(&l, &x), back(&l, &y)), (160, 120));
+        assert_eq!(BOOK.account(&l, &x).unwrap().available, 160, "what X had is still X's");
+    }
+
+    /// Totals that say more was collected than the balances paid (they are
+    /// two stored values) credit no balance past what it is out.
+    #[test]
+    fn a_share_is_never_more_than_the_balance_is_out() {
+        let (l, x) = (p(54), p(55));
+        pay(&l, &x, 10);
+        BOOK.save_totals(&l, &GasTotals { spent: 0, markup: 500, refill_costs: 0, credited: 0 });
+        assert_eq!(BOOK.credit_surplus(&l), Ok(10));
+        assert_eq!(back(&l, &x), 10);
+        assert_eq!(BOOK.credit_surplus(&l), Ok(0));
+    }
+
+    /// Any run of payments, refill costs and credits: a credit is never
+    /// more than the surplus, no balance has had back more than it paid,
+    /// what the balances had is what the totals say was credited, and that
+    /// with the refill costs is never more than the markup collected.
+    #[test]
+    fn no_run_of_payments_and_credits_gives_back_more_than_was_paid() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for run in 0..40u8 {
+            let l = Principal::from_slice(&[200, run]);
+            let who: Vec<Principal> = (0..1 + next(6) as u8).map(|i| Principal::from_slice(&[201, run, i])).collect();
+            for _ in 0..60 {
+                match next(10) {
+                    0..=5 => {
+                        let payer = next(who.len() as u64) as usize;
+                        let most = if next(4) == 0 { 1_000_000_000_000_000_000 } else { 50 };
+                        pay(&l, &who[payer], next(most) as u128);
+                    }
+                    6 => {
+                        // A refill's cost, of no more than the surplus: the
+                        // markup is set to cover what refills cost.
+                        let mut t = BOOK.totals(&l).unwrap();
+                        t.refill_costs += next(t.surplus().min(u64::MAX as u128 - 1) as u64 + 1) as u128;
+                        BOOK.save_totals(&l, &t);
+                    }
+                    _ => {
+                        let surplus = BOOK.totals(&l).unwrap().surplus();
+                        let before: Vec<u128> = who.iter().map(|w| BOOK.account(&l, w).unwrap().available).collect();
+                        let given = BOOK.credit_surplus(&l).unwrap();
+                        let after: Vec<u128> = who.iter().map(|w| BOOK.account(&l, w).unwrap().available).collect();
+                        assert!(given <= surplus, "run {run}: {given} of {surplus}");
+                        assert_eq!(after.iter().sum::<u128>() - before.iter().sum::<u128>(), given, "run {run}");
+                        assert!(surplus - given < who.len() as u128, "run {run}: only rounding is kept");
+                    }
+                }
+                let t = BOOK.totals(&l).unwrap();
+                let accounts = BOOK.accounts(&l).unwrap();
+                assert!(accounts.iter().all(|(_, a)| a.credited <= a.markup && a.available == a.credited), "run {run}");
+                assert_eq!(accounts.iter().map(|(_, a)| a.credited).sum::<u128>(), t.credited, "run {run}");
+                assert!(t.credited + t.refill_costs <= t.markup, "run {run}");
+            }
+        }
     }
 
     /// A stored value that does not decode is a refusal that names its key,

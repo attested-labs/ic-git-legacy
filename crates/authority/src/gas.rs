@@ -309,7 +309,8 @@ pub fn owed_on(ledger: &Principal) -> Result<u128, String> {
 }
 
 /// Credit the markup's surplus on the ledger in force back to the balances
-/// it came from, in proportion to the markup each has paid (section 4).
+/// it came from, in proportion to the markup each has paid and not had
+/// back (docs/EVM_GAS.md, sections 4 and 5).
 /// An entry in this canister's books: no ledger transfer, no fee. Returns
 /// what was credited.
 pub fn credit_surplus() -> Result<u128, String> {
