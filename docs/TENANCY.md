@@ -910,6 +910,8 @@ time), and for up to an hour when the cover does not stretch to a
 request (`insufficient balance for push`); `--no-push` stops once the
 tip is staged.
 
+Only what the commit being pushed reaches leaves the repository. Staging can find objects missing and name them, and the tool sends those; the answer is the network's (the canister's, or a gateway's in its place), so a name is taken only if it is an object's id, forty hex digits, and the commit reaches that object. An answer that asks for anything else -- a ref, a revision such as `<branch>:<path>`, an object of another branch, an id cut short or with more after it -- stops the run with `ic-stage: refused: the answer asks for "<name>", which is not an object <commit> reaches`, exit 1, and nothing that answer asks for is sent. The other answers are held the same way: `ic-have` picks among the ids it was asked about, and a part goes on from a place within its object. A refusal of this kind is not a fault to run again through: check the remote's URL first.
+
 The token can be given in `IC_GIT_TOKEN` in place of the URL, which
 keeps it out of the tool's command line as `ps` shows it; either way
 `git push` is given the URL without it, and the token as an

@@ -19,7 +19,12 @@
 //     that header to the remote's URL and to no other;
 //   - control characters and a direction override in every answer the tool
 //     prints or fails with (the advertisement, a refusal, a wait, a fault,
-//     an answer not understood, git's output): escaped.
+//     an answer not understood, git's output): escaped;
+//   - what an answer asks to be sent: objects the tip reaches are sent,
+//     those the canister's refs were taken to cover with them; a ref, a
+//     revision, an object of another branch, an id cut short or with more
+//     after it stop the run with nothing of the answer sent; a part goes
+//     on from a place in its object, and ic-have answers a bit an id.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -55,8 +60,26 @@ writeFileSync(join(repo, 'a.txt'), 'a\n');
 writeFileSync(join(repo, 'big.bin'), randomBytes(150_000));
 git(repo, 'add', '-A');
 git(repo, 'commit', '-qm', 'one');
+const ONE = git(repo, 'rev-parse', 'HEAD').trim();
+const A_BLOB = git(repo, 'rev-parse', 'HEAD:a.txt').trim();
+const BIG_BLOB = git(repo, 'rev-parse', 'HEAD:big.bin').trim();
+writeFileSync(join(repo, 'b.txt'), 'b\n');
+git(repo, 'add', '-A');
+git(repo, 'commit', '-qm', 'two');
 const TIP = git(repo, 'rev-parse', 'HEAD').trim();
+// What main does not reach, and no push of it carries: a branch of its own
+// history, with a file nobody published, and a stash.
+const SECRET = 'API_KEY=never-pushed-anywhere\n';
+const SECRET_BLOB = execFileSync(REAL_GIT, ['-C', repo, 'hash-object', '-w', '--stdin'], { input: SECRET, encoding: 'utf8' }).trim();
+const SECRET_TREE = execFileSync(REAL_GIT, ['-C', repo, 'mktree'], { input: `100644 blob ${SECRET_BLOB}\tsecret.txt\n`, encoding: 'utf8' }).trim();
+const SECRET_COMMIT = git(repo, 'commit-tree', '-m', 'private', SECRET_TREE).trim();
+git(repo, 'update-ref', 'refs/heads/private', SECRET_COMMIT);
+git(repo, 'update-ref', 'refs/stash', SECRET_COMMIT);
 const OBJECTS = git(repo, 'rev-list', '--objects', 'HEAD').split('\n').filter(Boolean).length;
+// What an honest upload of it asks, in order: the objects git lists before
+// the large one, the large one in two parts, the one listed after it (the
+// first commit's tree), the tip staged.
+const HONEST = ['advert', 'have', 'pack', 'part', 'part', 'pack', 'stage'];
 
 // The stand-in git.
 const bin = join(dir, 'bin');
@@ -106,7 +129,7 @@ const handler = (req, res) => {
   req.on('data', c => chunks.push(c));
   req.on('end', () => {
     const body = Buffer.concat(chunks);
-    const seen = { method: req.method, url: req.url, authorization: req.headers.authorization };
+    const seen = { method: req.method, url: req.url, authorization: req.headers.authorization, body };
     asked.push(seen);
     let a;
     if (req.method === 'GET') {
@@ -116,6 +139,8 @@ const handler = (req, res) => {
       const line = n ? body.subarray(4, n).toString().trim() : '';
       const payload = body.subarray(n ? n + 4 : 4);
       seen.kind = n ? line.split(' ')[0].replace(/^ic-/, '') : 'pack';
+      seen.line = line;
+      seen.payload = payload;
       a = (script[seen.kind] || []).shift() || { lines: honest(seen.kind, line, payload) };
     }
     res.writeHead(a.status || 200);
@@ -240,7 +265,7 @@ for (const [how, url, env] of [
     assert.match(r.out, /staged in 1 step\n/);
     assert.match(r.out, /To the remote\n/);
     assert.match(r.out, / {3}0000000\.\.1111111 {2}main -> main\n/, 'a line of git\'s is not as git wrote it');
-    assert.deepEqual(asked.map(a => a.kind || 'advert'), ['advert', 'have', 'pack', 'part', 'part', 'stage']);
+    assert.deepEqual(asked.map(a => a.kind || 'advert'), HONEST);
     assert.ok(asked.every(a => a.authorization === BASIC), 'a request went without the token');
     const plain = url.replace(`ic:${TOKEN}@`, '');
     const pushes = r.calls.filter(c => c.args.includes('push'));
@@ -341,6 +366,116 @@ await step('an answer that is no pkt-line: the tool stops, the answer escaped', 
   assert.equal(r.status, 1, r.out);
   held(r);
   assert.match(r.out, /^ic-upload: \\u001b\[K$/m);
+});
+
+// --- what an answer asks to be sent -------------------------------------------------
+const kinds = () => asked.map(a => a.kind || 'advert');
+// The objects of a pack the server was sent: each one's content.
+const inflate = (await import('node:zlib')).inflateSync;
+function packed(pack) {
+  const out = [];
+  let p = 12;
+  for (let i = pack.readUInt32BE(8); i > 0; i--) {
+    while (pack[p++] & 0x80);
+    const r = inflate(pack.subarray(p, pack.length - 20), { info: true });
+    out.push(r.buffer.toString('latin1'));
+    p += r.engine.bytesWritten;
+  }
+  return out;
+}
+// All the server was sent, as content: the packs' objects and the parts.
+const sentContent = () => asked.flatMap(a => a.kind === 'pack' ? packed(a.payload) : a.kind === 'part' ? [a.payload.toString('latin1')] : []);
+const says = names => ({ lines: ['unpack ok', `ic-stage ${TIP} missing ${names}`] });
+
+await step('the objects an answer finds missing are sent, and the tip is asked for again', async () => {
+  const r = await tool([URL4, 'main', '--no-push'], { stage: [says(`${A_BLOB} ${TIP} ${A_BLOB}`)] });
+  assert.equal(r.status, 0, r.out);
+  held(r);
+  assert.match(r.out, /the canister lacks 2 objects the tip reaches; sending them\n/);
+  assert.match(r.out, /staged in 2 steps\n/);
+  assert.deepEqual(kinds(), [...HONEST, 'pack', 'stage']);
+  const again = packed(asked[HONEST.length].payload);
+  assert.equal(again.length, 2);
+  assert.equal(again[0], 'a\n');
+  assert.match(again[1], /^tree [0-9a-f]{40}\nparent /);
+});
+
+await step('...an object the canister\'s refs were taken to cover among them, and one too large for a request', async () => {
+  // The canister offers the first commit, so only the second's objects are
+  // listed; it then finds two of the first's missing.
+  const advert = Buffer.concat([pkt('# service=git-receive-pack\n'), Buffer.from('0000'), pkt(`${ONE} refs/heads/main\0report-status\n`), Buffer.from('0000')]);
+  const r = await tool([URL4, 'main', '--no-push'], { advert: { status: 200, body: advert }, stage: [says(`${A_BLOB} ${BIG_BLOB}`)] });
+  assert.equal(r.status, 0, r.out);
+  held(r);
+  assert.match(r.out, / 3 objects reach the tip/);
+  assert.match(r.out, /staged in 2 steps\n/);
+  assert.deepEqual(kinds(), ['advert', 'have', 'pack', 'stage', 'pack', 'part', 'part', 'stage']);
+  assert.deepEqual(packed(asked[4].payload), ['a\n']);
+  assert.ok(asked[5].line.startsWith(`ic-part ${BIG_BLOB} blob 150000 0`), asked[5].line);
+});
+
+for (const [what, name] of [
+  ['a revision (<branch>:<path>)', 'private:secret.txt'],
+  ['a ref', 'refs/stash'],
+  ['a branch', 'private'],
+  ['HEAD', 'HEAD'],
+  ['a file of another branch, by its id', SECRET_BLOB],
+  ['a commit of another branch, by its id', SECRET_COMMIT],
+  ['a tree of another branch, by its id', SECRET_TREE],
+  ['an id cut short', A_BLOB.slice(0, 12)],
+  ['an id with a revision after it', `${SECRET_COMMIT}^{tree}`],
+  ['an id with a path after it', `${SECRET_COMMIT}:secret.txt`],
+  ['an id of the tip\'s with more after it', `${TIP}~0`],
+  ['an id in capitals', A_BLOB.toUpperCase()],
+  ['an id of 64 digits', SECRET_BLOB + '0'.repeat(24)],
+  ['an option', '--batch-all-objects'],
+  ['nothing between two spaces', `${A_BLOB}  ${TIP}`],
+  ['an object the tip reaches, then one it does not', `${A_BLOB} ${SECRET_BLOB}`],
+  ['an object the tip does not reach, then one it does', `${SECRET_BLOB} ${A_BLOB}`],
+  ['a name that moves a terminal', HOSTILE],
+]) {
+  await step(`an answer that asks for ${what}: the tool stops, and nothing it asks for is sent`, async () => {
+    const r = await tool([URL4, 'main'], { stage: [says(name)] });
+    assert.equal(r.status, 1, r.out);
+    held(r);
+    assert.match(r.out, new RegExp(`^ic-upload: ic-stage: refused: the answer asks for "[^\n]*", which is not an object ${TIP} reaches\\. Nothing it asks for was sent`, 'm'));
+    // Nothing after the answer: no object, no part, no push.
+    assert.deepEqual(kinds(), HONEST);
+    assert.ok(!sentContent().some(c => c.includes(SECRET.trim()) || c.includes(SECRET_BLOB) || c.includes(Buffer.from(SECRET_BLOB, 'hex').toString('latin1'))), 'an object of another branch was sent');
+    assert.equal(r.calls.filter(c => c.args.includes('push')).length, 0, 'git push ran');
+    // git was asked for nothing by that name.
+    for (const c of r.calls) assert.ok(!c.args.includes(name), JSON.stringify(c.args));
+  });
+}
+
+await step('a part goes on from a place in its object, and from no place past its end', async () => {
+  const back = await tool([URL4, 'main', '--no-push'], { part: [{ lines: ['unpack ok', `ic-part ${BIG_BLOB} held 50000`] }] });
+  assert.equal(back.status, 0, back.out);
+  assert.deepEqual(asked.filter(a => a.kind === 'part').map(a => `${a.line.split(' ')[4]}+${a.payload.length}`), ['0+100000', '50000+100000']);
+  for (const n of ['150001', '4294967296', '9'.repeat(40)]) {
+    const r = await tool([URL4, 'main'], { part: [{ lines: ['unpack ok', `ic-part ${BIG_BLOB} held ${n}`] }] });
+    assert.equal(r.status, 1, r.out);
+    held(r);
+    assert.match(r.out, new RegExp(`^ic-upload: ic-part: an answer not understood: ic-part ${BIG_BLOB} held ${n}$`, 'm'));
+    assert.equal(asked.filter(a => a.kind === 'part').length, 1);
+    assert.equal(r.calls.filter(c => c.args.includes('push')).length, 0, 'git push ran');
+  }
+  // The same place, said as a refusal.
+  const r = await tool([URL4, 'main'], { part: [{ lines: [`unpack ic-part ${BIG_BLOB}: held 999999 bytes, not 0`] }] });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /^ic-upload: ic-part: an answer not understood: held 999999$/m);
+});
+
+await step('ic-have answers a bit for each id asked about, no fewer and no more', async () => {
+  for (const bits of ['', 'f', 'ffff', 'fff', 'FF']) {
+    const r = await tool([URL4, 'main'], { have: [{ lines: ['unpack ok', `ic-have ${OBJECTS} ${bits}`] }] });
+    assert.equal(r.status, 1, bits + ': ' + r.out);
+    held(r);
+    assert.match(r.out, /^ic-upload: ic-have: an answer not understood: ic-have /m);
+    assert.deepEqual(kinds(), ['advert', 'have']);
+  }
+  const r = await tool([URL4, 'main'], { have: [{ lines: ['unpack ok', `ic-have 0${OBJECTS} ff`] }] });
+  assert.equal(r.status, 1, r.out);
 });
 
 // --- [::1] ----------------------------------------------------------------------------

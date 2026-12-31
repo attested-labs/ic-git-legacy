@@ -23,6 +23,12 @@
 //
 // Run it again after any failure: it asks the canister which objects it
 // lacks and sends only those. Needs node 18 and git; nothing else.
+//
+// Only what the commit being pushed reaches leaves the repository. The
+// canister says which objects it lacks, and an answer is the network's: one
+// that asks for anything else (another branch's object, a ref or revision
+// by name, an id cut short or with more after it) stops the run, exit 1,
+// with nothing of that answer sent.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -40,6 +46,9 @@ const HAVE_MAX = 50_000;
 // objects is cut here, well inside both, and any one object (at most
 // MAX_OBJECT, 64 MiB) still fits a batch of its own.
 const BATCH_INFLATED = 64 << 20;
+// An object's id, as this tool writes one and as it takes one: forty hex
+// digits, lower case, and nothing else.
+const OID = /^[0-9a-f]{40}$/;
 
 // What the tool prints comes in part from the network: what the canister,
 // or a gateway in its place, answered, and what git says a server said.
@@ -108,7 +117,10 @@ class Objects {
       this.waiting.shift()({ oid, type, content });
     }
   }
+  // `git cat-file --batch` takes any revision (a ref, <rev>:<path>), so
+  // only an id is written to it.
   read(oid) {
+    if (!OID.test(oid)) throw new Error(`git cat-file: ${shown(String(oid).slice(0, 80))} is not an object id`);
     return new Promise((resolve) => {
       this.waiting.push(resolve);
       this.proc.stdin.write(`${oid}\n`);
@@ -330,8 +342,10 @@ async function lacking(remote, oids) {
   for (let i = 0; i < oids.length; i += HAVE_MAX) {
     const chunk = oids.slice(i, i + HAVE_MAX);
     const line = await remote.send("ic-have", Buffer.concat(chunk.map((o) => Buffer.from(o, "hex"))));
-    const m = /^ic-have (\d+) ([0-9a-f]*)$/.exec(line);
-    if (!m || parseInt(m[1], 10) !== chunk.length) throw new Error(`ic-have: an answer not understood: ${line}`);
+    // A bit for each id asked about, in the order asked: the answer picks
+    // among those ids and nothing else, and is as long as they are many.
+    const m = /^ic-have (\d+) ((?:[0-9a-f]{2})*)$/.exec(line);
+    if (!m || m[1] !== String(chunk.length) || m[2].length !== 2 * Math.ceil(chunk.length / 8)) throw new Error(`ic-have: an answer not understood: ${line}`);
     const bits = Buffer.from(m[2], "hex");
     chunk.forEach((o, j) => bits[j >> 3] & (1 << (j & 7)) && out.push(o));
   }
@@ -366,8 +380,10 @@ async function sendParts(remote, obj, batch) {
       await sleep(BUSY_WAIT_MS);
       continue;
     }
+    // Where the canister says to go on from is a place in this object:
+    // past its end there is nothing of it to send.
     const held = /held (\d+)/.exec(line);
-    if (!held) throw new Error(`ic-part: an answer not understood: ${line}`);
+    if (!held || !(parseInt(held[1], 10) <= size)) throw new Error(`ic-part: an answer not understood: ${line}`);
     offset = parseInt(held[1], 10);
   }
 }
@@ -431,14 +447,45 @@ async function upload(remote, dir, oids, opts) {
   return { seconds: (Date.now() - started) / 1000, bytes };
 }
 
-async function stage(remote, dir, tip, opts) {
+// What the canister may be sent: the objects the tip reaches. Those listed
+// for the upload are known already; the rest of what the tip reaches (what
+// the canister's refs were taken to cover) is listed once, and only when
+// an answer names an object outside the first list.
+function reach(dir, tip, listed) {
+  const first = new Set(listed);
+  let all;
+  return (oid) => {
+    if (first.has(oid)) return true;
+    all ??= new Set(git(dir, ["rev-list", "--objects", tip]).toString().split("\n").filter(Boolean).map((l) => l.slice(0, 40)));
+    return all.has(oid);
+  };
+}
+
+// The objects an `ic-stage ... missing` answer names. The answer is the
+// network's, and what it names is read from this repository and sent: a
+// name is taken only if it is an object's id and the tip reaches that
+// object. Anything else (a ref, a revision such as <branch>:<path>, an id
+// cut short or with more after it, an object of another branch) would send
+// what this push does not carry, and stops the run before any of the
+// answer is sent.
+function missingOf(names, tip, reaches) {
+  const oids = [...new Set(names.split(" "))];
+  for (const name of oids) {
+    if (!OID.test(name) || !reaches(name)) {
+      throw new Error(`ic-stage: refused: the answer asks for "${shown(name.slice(0, 80))}", which is not an object ${tip} reaches. Nothing it asks for was sent: the remote, or a gateway in its place, asked for more of this repository than the push carries`);
+    }
+  }
+  return oids;
+}
+
+async function stage(remote, dir, tip, opts, reaches) {
   let refusals = 0;
   for (let step = 1; ; step++) {
     const line = await remote.send(`ic-stage ${tip}`, Buffer.alloc(0));
     if (line.endsWith(" staged")) return step;
     const missing = /^ic-stage [0-9a-f]{40} missing (.*)$/.exec(line);
     if (missing) {
-      const oids = missing[1].split(" ");
+      const oids = missingOf(missing[1], tip, reaches);
       console.log(`ic-upload: the canister lacks ${oids.length} objects the tip reaches; sending them`);
       await upload(remote, dir, oids, opts);
       continue;
@@ -520,7 +567,7 @@ async function main(argv) {
     console.log(`ic-upload: ${need.length} to send`);
     const up = await upload(remote, opts.dir, need, opts);
     console.log(`ic-upload: sent in ${up.seconds.toFixed(0)} s`);
-    const steps = await stage(remote, opts.dir, tip, opts);
+    const steps = await stage(remote, opts.dir, tip, opts, reach(opts.dir, tip, listed));
     console.log(`ic-upload: staged in ${steps} step${steps === 1 ? "" : "s"}`);
   } else {
     console.log("ic-upload: the canister has the tip already");
