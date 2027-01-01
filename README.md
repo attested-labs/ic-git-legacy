@@ -314,28 +314,21 @@ commit it actually came from rather than the branch tip (demo/README.md).
 
 ## License
 
-The Elastic License 2.0: LICENSE, for every version that carries it;
-NOTICE names the licensor. It is not an open source license, and it
-has no end date. The source is public, and anyone may read it, build
-it, change it, run it and pass it on. Rebuilding a module to compare
-its hash with what a canister runs needs nobody's permission.
+The PolyForm Shield License 1.0.0: LICENSE, for every version that
+carries it; NOTICE names the licensor. It is not an open source
+license, and it has no end date. The source is public, and anyone may
+read it, build it, change it, run it and pass it on, for any purpose
+but one: providing a product that competes with ic-git, or with
+anything its licensor provides using it. That needs permission,
+https://github.com/attested-labs/ic-git/issues.
 
-What it does not allow:
-
-- **Offering it as a service.** Nobody may provide ic-git to others as
-  a hosted or managed service that gives them a substantial part of
-  what it does: running the canisters (the authority, the git
-  canister, the governor, the site host) as a host for other people's
-  repos needs permission,
-  https://github.com/attested-labs/ic-git/issues.
-- **Removing its notices.** A copy passed on carries the license, and a
-  changed copy says it was changed.
-
-So the verifier (`core/`, `loader/`, the two extensions,
-`tools/verify.mjs`, `tools/pin-site.mjs`) may be used and embedded by
-any site or tool, with the license passed on beside it. Whoever uses
-ic-git as it is run here uses the console, the interfaces and the tools
-freely, and what they host stays theirs, under the license they choose.
+So rebuilding a module to compare its hash with what a canister runs
+needs nobody's permission. The verifier (`core/`, `loader/`, the two
+extensions, `tools/verify.mjs`, `tools/pin-site.mjs`) may be used and
+embedded by any site or tool. Whoever uses ic-git as it is run here
+uses the console, the interfaces and the tools freely, and what they
+host stays theirs, under the license they choose. A copy passed on
+carries the license, or its URL, and NOTICE's `Required Notice:` line.
 
 What was published before it, v0.3.31 the last release, carries
 Apache-2.0 (`licenses/Apache-2.0.txt`) and stays under it; so does

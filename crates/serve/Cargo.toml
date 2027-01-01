@@ -2,7 +2,7 @@
 name = "ic-git-serve"
 version = "0.1.0"
 edition = "2021"
-license = "Elastic-2.0"
+license = "PolyForm-Shield-1.0.0"
 publish = false
 description = "How an ic-git site is answered and certified, wherever it is served from: the git canister's /site/ and a site host (docs/LARGE_SITES.md, section 1)."
 

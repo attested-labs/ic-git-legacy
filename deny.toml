@@ -60,7 +60,7 @@ allow = [
 ]
 confidence-threshold = 0.8
 # The workspace crates are publish = false; they are under the
-# repository's license (LICENSE, Elastic-2.0; the demo Apache-2.0), and the
+# repository's license (LICENSE, PolyForm-Shield-1.0.0; the demo Apache-2.0), and the
 # check skips them as private either way.
 private = { ignore = true }
 

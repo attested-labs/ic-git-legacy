@@ -2,7 +2,7 @@
 name = "governor_canister"
 version = "0.3.0"
 edition = "2021"
-license = "Elastic-2.0"
+license = "PolyForm-Shield-1.0.0"
 publish = false
 
 [lib]

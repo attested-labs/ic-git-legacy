@@ -1,7 +1,11 @@
 ic-git
-Copyright (c) 2026 Jesse Glass
 
-Licensed under the Elastic License 2.0 (LICENSE). Jesse Glass is the
+Required Notice: Copyright (c) 2026 Jesse Glass (https://github.com/attested-labs/ic-git)
+
+Licensor Line of Business: ic-git, a host for git repositories and for the sites and canisters deployed from them, with the tools that verify what it serves (https://ic-git.com)
+
+Licensed under the PolyForm Shield License 1.0.0 (LICENSE,
+https://polyformproject.org/licenses/shield/1.0.0). Jesse Glass is the
 licensor.
 
 The versions published before this notice, v0.3.31 the last release among
