@@ -2,7 +2,7 @@
 name = "ic-evm-signer"
 version = "0.1.0"
 edition = "2021"
-license = "BUSL-1.1"
+license = "Elastic-2.0"
 publish = false
 description = "An EVM signer for an Internet Computer canister: threshold-ECDSA signing of EIP-1559 transactions, the nonce kept across sends, fee and balance reads and broadcasts through the EVM RPC canister, receipts that settle what a payer's gas balance held, and the signing account's float."
 

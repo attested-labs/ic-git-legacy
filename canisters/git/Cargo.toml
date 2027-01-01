@@ -2,7 +2,7 @@
 name = "git_canister"
 version = "0.1.0"
 edition = "2021"
-license = "BUSL-1.1"
+license = "Elastic-2.0"
 publish = false
 description = "ic-git's git canister (docs/CANISTER_SPLIT.md, phase 3 step 12c): the build for the new canister. Reaches the authority by messages."
 

@@ -2,7 +2,7 @@
 name = "ic-governor"
 version = "0.3.0"
 edition = "2021"
-license = "BUSL-1.1"
+license = "Elastic-2.0"
 publish = false
 description = "The rules of a governor canister: K-of-N votes on a target canister's upgrades, its approvers and its handover, with the ingress filter and the daily allowance that keep a canister nobody controls from being emptied."
 

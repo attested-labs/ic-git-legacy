@@ -1,0 +1,12 @@
+ic-git
+Copyright (c) 2026 Jesse Glass
+
+Licensed under the Elastic License 2.0 (LICENSE). Jesse Glass is the
+licensor.
+
+The versions published before this notice, v0.3.31 the last release among
+them, carry the Apache License, Version 2.0 (licenses/Apache-2.0.txt), and
+remain under it. demo/ remains under it too.
+
+Code from others keeps its own license: @noble/curves and @noble/hashes
+(MIT, (c) Paul Miller) in core/bls12-381.js and where that file is copied.

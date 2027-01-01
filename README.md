@@ -314,34 +314,34 @@ commit it actually came from rather than the branch tip (demo/README.md).
 
 ## License
 
-The Business Source License 1.1: LICENSE, for every version that
-carries it. It is not an open source license. The source is public, and
-anyone may read it, build it, change it and run it other than in
-production: rebuilding a module to compare its hash with what a
-canister runs is that, and needs nobody's permission. Each version
-becomes Apache-2.0 four years after it is published.
+The Elastic License 2.0: LICENSE, for every version that carries it;
+NOTICE names the licensor. It is not an open source license, and it
+has no end date. The source is public, and anyone may read it, build
+it, change it, run it and pass it on. Rebuilding a module to compare
+its hash with what a canister runs needs nobody's permission.
 
-Production use is what LICENSE's Additional Use Grant names:
+What it does not allow:
 
-- **Verifying.** The verifier (`core/`, `loader/`, the two extensions,
-  `tools/verify.mjs`, `tools/pin-site.mjs`) may be used, changed,
-  embedded and distributed by anyone, to check what a canister or a
-  site serves against its record on chain.
-- **Using an instance.** Whoever uses ic-git as it is run here (or by
-  someone with permission to run it) uses the console, the interfaces
-  and the tools freely, for their own repos, sites and canisters. What
-  they host stays theirs, under the license they choose.
-- **The demo** (`demo/`), for any use.
+- **Offering it as a service.** Nobody may provide ic-git to others as
+  a hosted or managed service that gives them a substantial part of
+  what it does: running the canisters (the authority, the git
+  canister, the governor, the site host) as a host for other people's
+  repos needs permission,
+  https://github.com/attested-labs/ic-git/issues.
+- **Removing its notices.** A copy passed on carries the license, and a
+  changed copy says it was changed.
 
-Running the canisters (the authority, the git canister, the governor,
-the site host), or a service built from them, in production needs
-permission: https://github.com/attested-labs/ic-git/issues.
+So the verifier (`core/`, `loader/`, the two extensions,
+`tools/verify.mjs`, `tools/pin-site.mjs`) may be used and embedded by
+any site or tool, with the license passed on beside it. Whoever uses
+ic-git as it is run here uses the console, the interfaces and the tools
+freely, and what they host stays theirs, under the license they choose.
 
 What was published before it, v0.3.31 the last release, carries
-Apache-2.0 (`licenses/Apache-2.0.txt`) and stays under it. The code this repository
-carries from others keeps its own license: `@noble/curves` and
-`@noble/hashes` (MIT) in `core/bls12-381.js` and where that file is
-copied.
+Apache-2.0 (`licenses/Apache-2.0.txt`) and stays under it; so does
+`demo/`, to be copied freely. The code this repository carries from
+others keeps its own license: `@noble/curves` and `@noble/hashes` (MIT)
+in `core/bls12-381.js` and where that file is copied.
 
 ## Reporting
 
